@@ -172,7 +172,7 @@ Apache-2.0 — see [`LICENSE`](LICENSE). Use, forking and contributions are allo
 
 ## Status
 
-Under active development. Not done: distributed runners (beyond the SSH daemon tunnel), Python-hook plugins.
+Actively developed and local-first. Remote daemon access over SSH and manifest-based plugins are supported.
 
 ## Authorized use
 
