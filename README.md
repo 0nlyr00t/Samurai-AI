@@ -1,19 +1,39 @@
 <p align="center">
-  <img src="src/samurai_ai/assets/samurai-logo.jpg" width="880" alt="Samurai AI — a samurai with a katana inside a red brush ring and the SAMURAI-AI wordmark">
+  <img src="src/samurai_ai/assets/samurai-logo.jpg" width="560" alt="Samurai AI — a samurai with a katana inside a red brush ring and the SAMURAI-AI wordmark">
 </p>
 
 <p align="center">
   <a href="README.ru.md">Русский</a> · <strong>English</strong>
 </p>
 
+<p align="center">
+  <a href="https://github.com/0nlyr00t/Samurai-AI/actions/workflows/ci.yml"><img src="https://github.com/0nlyr00t/Samurai-AI/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
+  <a href="https://github.com/0nlyr00t/Samurai-AI/releases/latest"><img src="https://img.shields.io/github/v/release/0nlyr00t/Samurai-AI" alt="Latest release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="Apache-2.0 license"></a>
+  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey" alt="macOS and Linux">
+</p>
+
 # Samurai AI
 
-A local harness for authorized attacking: red teaming, bug bounty, CTF/HTB, operation planning. An operation is run as a process — boundaries, plan, evidence, report — and the agent works inside that process instead of in an unbounded chat with tools.
+**An attacking harness for AI agents — from reconnaissance to exploitation.**
 
-TUI and CLI, state on the operator's machine, secrets in a local vault. Tools run in containers pinned by digest; out-of-scope calls and dangerous actions go through policy rather than through trust in the model.
+Samurai AI connects LLMs to offensive-security tools: reconnaissance, scanning, fuzzing, exploitation, and remote access. Built for **red teams, bug bounty hunters, security researchers, and CTF/HTB players**.
+
+TUI and CLI. Local state and secrets. Docker sandboxes, scope enforcement, and approvals for dangerous actions.
+
+## What it does
+
+- **Runs attack workflows:** bug bounty, CTF/HTB, red team, and operation planning.
+- **Uses real security tools:** Nmap, Nuclei, FFuf, WPScan, Subfinder, Shodan, Censys, SSH, SMB, RDP, ADB, and exploit tooling.
+- **Keeps the operator in control:** scope checks, R0–R4 approvals, pinned containers, and a full action journal.
+- **Works with your models:** OpenAI, Anthropic, Gemini, Ollama, and OpenAI-compatible endpoints.
 
 <p align="center">
-  <img src="src/samurai_ai/assets/samurai-tui.en.png" width="1080" alt="Samurai AI TUI: operation journal with agent steps, a finding and a waiting approval, plan progress 1/3">
+  <img src="src/samurai_ai/assets/samurai-demo.en.gif" width="1100" alt="Animated Samurai AI demo: the agent requests approval, runs a web probe, records evidence, and validates a finding">
+</p>
+
+<p align="center">
+  <sub>Demo: plan → approval → tool run → finding · <a href="src/samurai_ai/assets/samurai-tui.en.png">Static screenshot</a></sub>
 </p>
 
 ## Install
@@ -26,7 +46,7 @@ curl -fsSL https://raw.githubusercontent.com/0nlyr00t/Samurai-AI/main/install.sh
 
 The installer takes the latest release binary, checks its sha256 and, when `cosign` is installed, verifies the Sigstore signature bound to the release workflow identity; a mismatch aborts before anything is installed. It installs into `~/.local/bin` and adds that directory to PATH.
 
-- a specific release: `... | bash -s -- --ref v0.4.0`
+- a specific release: `... | bash -s -- --ref <tag>`
 - `--dry-run` — print the plan, change nothing
 - `--force-uv` — install from the tag via uv instead of the binary
 
@@ -34,7 +54,32 @@ Releases are built for linux-x86_64, linux-arm64, darwin-arm64 and windows-x86_6
 
 Update: `samurai update` (`--check` only reports). Verifying signatures: [`md/compatibility.md`](md/compatibility.md).
 
-## Uninstall
+## Quick start
+
+Check the environment and run a deterministic reconnaissance chain against your own machine. No model or API key is needed; Docker may pull the tool images on the first run.
+
+```bash
+samurai doctor
+samurai discover 127.0.0.1 --yes
+```
+
+For an AI-guided operation against a service running on your machine:
+
+```bash
+export OPENAI_API_KEY="your-key"
+printf '%s' "$OPENAI_API_KEY" | samurai secret add openai-api-key --stdin
+
+samurai run "Local lab" \
+  --mode ctf-htb \
+  --include 127.0.0.1 \
+  --task "Enumerate exposed services and summarize the attack surface" \
+  --model openai/gpt-4o-mini@v1
+```
+
+Prefer an interactive workflow? Run `samurai tui` to create and manage an operation from the terminal UI.
+
+<details>
+<summary><strong>Uninstall</strong></summary>
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/0nlyr00t/Samurai-AI/main/uninstall.sh | bash
@@ -42,7 +87,12 @@ curl -fsSL https://raw.githubusercontent.com/0nlyr00t/Samurai-AI/main/uninstall.
 
 Removes the binary, the PATH block, the state directory (`~/.config/samurai`) and the belt images. `--keep-state` keeps the state, `--yes` skips the question, `--dry-run` shows the plan; without a terminal it removes nothing silently.
 
+</details>
+
 ## Capabilities
+
+<details>
+<summary><strong>Explore the full feature list</strong></summary>
 
 **Operation.** An operation without an explicit target starts with an empty, fully denied scope — loopback is never included implicitly. Scope only widens with a confirmation: `scope add` asks when a rule really widens the boundary and stays silent when the target is already covered. Four modes (bug bounty, CTF/HTB, red team, operation planning), an audited lifecycle, include/exclude scope for domains, wildcards, URL origins and IP/CIDR, immutable evidence with SHA-256, findings from candidate to reported, snapshots, restore, fork, recovery reconciliation.
 
@@ -86,6 +136,8 @@ Removes the binary, the PATH block, the state directory (`~/.config/samurai`) an
 
 **Interface.** A TUI with a block-based feed: every tool run is a collapsible block with a status icon and the error in its header, click or Enter expands it; text is selectable and copyable at any time (Ctrl+C / Ctrl+Shift+C); task, finding, artifact and approval ids are clickable — an inline summary first, Enter opens the full detail screen; the status bar shows the turn clock, the tool in flight and the token total. Journal, plan, findings and access tabs, an action palette, boards and a key overlay; RU/EN; three themes; rebindable keys. A CLI with a stable exit-code contract.
 
+</details>
+
 ## How it works
 
 1. An operation fixes the mode, the goal and the scope.
@@ -109,6 +161,10 @@ Implementation detail and limits: [`md/capabilities.md`](md/capabilities.md) and
 - [`md/capabilities.md`](md/capabilities.md) — the full capability list and operator commands.
 - [`SECURITY.md`](SECURITY.md) — how to report a vulnerability.
 - [`Agent.md`](Agent.md) — development handoff.
+
+## Follow the project
+
+If this approach is useful to you, **star the repository** to follow new releases and help other security practitioners discover it. Feedback and contributions are welcome through [issues](https://github.com/0nlyr00t/Samurai-AI/issues) and pull requests.
 
 ## License
 

@@ -1,19 +1,39 @@
 <p align="center">
-  <img src="src/samurai_ai/assets/samurai-logo.jpg" width="880" alt="Samurai AI — самурай с катаной в красном росчерке-кольце и вордмарк SAMURAI-AI">
+  <img src="src/samurai_ai/assets/samurai-logo.jpg" width="560" alt="Samurai AI — самурай с катаной в красном росчерке-кольце и вордмарк SAMURAI-AI">
 </p>
 
 <p align="center">
   <strong>Русский</strong> · <a href="README.md">English</a>
 </p>
 
+<p align="center">
+  <a href="https://github.com/0nlyr00t/Samurai-AI/actions/workflows/ci.yml"><img src="https://github.com/0nlyr00t/Samurai-AI/actions/workflows/ci.yml/badge.svg" alt="Статус CI"></a>
+  <a href="https://github.com/0nlyr00t/Samurai-AI/releases/latest"><img src="https://img.shields.io/github/v/release/0nlyr00t/Samurai-AI" alt="Последний релиз"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="Лицензия Apache-2.0"></a>
+  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey" alt="macOS и Linux">
+</p>
+
 # Samurai AI
 
-Локальный харнесс для авторизованных атак: Red Team, Bug Bounty, CTF/HTB, планирование операций. Операция ведётся как процесс — границы, план, доказательства, отчёт, — и агент работает внутри этого процесса, а не в свободном чате с инструментами.
+**Атакующий харнесс для ИИ-агентов — от разведки до эксплуатации.**
 
-TUI и CLI, состояние на машине оператора, секреты в локальном vault. Инструменты исполняются в контейнерах с закреплённым digest; выход за scope и опасные действия проходят через политику, а не через доверие к модели.
+Samurai AI соединяет LLM с offensive-инструментами: разведка, сканирование, фаззинг, эксплуатация и удалённый доступ. Для **Red Team, участников bug bounty, исследователей безопасности и игроков CTF/HTB**.
+
+TUI и CLI. Локальное состояние и секреты. Docker-песочницы, контроль scope и подтверждение опасных действий.
+
+## Что внутри
+
+- **Атакующие сценарии:** bug bounty, CTF/HTB, Red Team и планирование операций.
+- **Настоящие security-инструменты:** Nmap, Nuclei, FFuf, WPScan, Subfinder, Shodan, Censys, SSH, SMB, RDP, ADB и exploit tooling.
+- **Контроль оператора:** проверка scope, одобрения R0–R4, закреплённые контейнеры и журнал всех действий.
+- **Любая подходящая модель:** OpenAI, Anthropic, Gemini, Ollama и OpenAI-compatible endpoints.
 
 <p align="center">
-  <img src="src/samurai_ai/assets/samurai-tui.ru.png" width="1080" alt="TUI Samurai AI: журнал операции с шагами агента, находкой и ожидающим одобрением, план 1/3">
+  <img src="src/samurai_ai/assets/samurai-demo.en.gif" width="1100" alt="Анимированное демо Samurai AI: агент запрашивает одобрение, запускает веб-проверку, сохраняет доказательство и подтверждает находку">
+</p>
+
+<p align="center">
+  <sub>Демо с английским интерфейсом: план → одобрение → запуск инструмента → находка · <a href="src/samurai_ai/assets/samurai-tui.ru.png">Статичный скриншот</a></sub>
 </p>
 
 ## Установка
@@ -26,7 +46,7 @@ curl -fsSL https://raw.githubusercontent.com/0nlyr00t/Samurai-AI/main/install.sh
 
 Установщик берёт бинарник последнего релиза, сверяет sha256 и, если установлен `cosign`, проверяет Sigstore-подпись с привязкой к identity release-workflow; расхождение — отказ до установки. Ставит в `~/.local/bin` и добавляет каталог в PATH.
 
-- конкретный релиз: `... | bash -s -- --ref v0.4.0`
+- конкретный релиз: `... | bash -s -- --ref <tag>`
 - `--dry-run` — показать план без изменений
 - `--force-uv` — поставить из тега через uv вместо бинарника
 
@@ -34,7 +54,32 @@ curl -fsSL https://raw.githubusercontent.com/0nlyr00t/Samurai-AI/main/install.sh
 
 Обновление: `samurai update` (`--check` — только проверка версии). Проверка подписей — [`md/compatibility.md`](md/compatibility.md).
 
-## Удаление
+## Быстрый старт
+
+Проверьте окружение и запустите детерминированную разведку на собственной машине. Модель и API-ключ не нужны; при первом запуске Docker может загрузить образы инструментов.
+
+```bash
+samurai doctor
+samurai discover 127.0.0.1 --yes
+```
+
+Для операции с ИИ-агентом против сервиса, запущенного на вашей машине:
+
+```bash
+export OPENAI_API_KEY="ваш-ключ"
+printf '%s' "$OPENAI_API_KEY" | samurai secret add openai-api-key --stdin
+
+samurai run "Local lab" \
+  --mode ctf-htb \
+  --include 127.0.0.1 \
+  --task "Найти открытые сервисы и описать поверхность атаки" \
+  --model openai/gpt-4o-mini@v1
+```
+
+Нужен интерактивный режим? Запустите `samurai tui`, чтобы создать операцию и управлять ей из терминального интерфейса.
+
+<details>
+<summary><strong>Удаление</strong></summary>
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/0nlyr00t/Samurai-AI/main/uninstall.sh | bash
@@ -42,7 +87,12 @@ curl -fsSL https://raw.githubusercontent.com/0nlyr00t/Samurai-AI/main/uninstall.
 
 Сносит бинарник, PATH-блок, состояние (`~/.config/samurai`) и образы белтов. `--keep-state` оставляет состояние, `--yes` не спрашивает, `--dry-run` показывает план; без терминала скрипт ничего не удаляет молча.
 
+</details>
+
 ## Возможности
+
+<details>
+<summary><strong>Открыть полный список возможностей</strong></summary>
 
 **Операция.** Без явной цели операция начинается с пустого fully denied scope — loopback не добавляется неявно. Scope расширяется только с подтверждением: `scope add` спрашивает, если правило действительно расширяет границы, и молчит, если цель уже покрыта. Четыре режима (Bug Bounty, CTF/HTB, Red Team, Operation Planning), проверяемый lifecycle, include/exclude scope для домена, wildcard, URL origin и IP/CIDR, неизменяемые доказательства с SHA-256, находки от кандидата до отчёта, снимки, откат, форк, сверка восстановления.
 
@@ -86,6 +136,8 @@ curl -fsSL https://raw.githubusercontent.com/0nlyr00t/Samurai-AI/main/uninstall.
 
 **Интерфейс.** TUI с лентой из блоков: прогон инструмента — свёрнутый блок со статусом и ошибкой в заголовке, клик или Enter раскрывает; текст выделяется и копируется в любой момент (`Ctrl+C` / `Ctrl+Shift+C`); id задач, находок, артефактов и одобрений кликабельны — сводка в ленте, Enter открывает полный экран деталей; строка состояния показывает часы хода, текущий инструмент и сумму токенов. Вкладки журнала, плана, находок и доступа, палитра действий, доски, оверлей клавиш; RU/EN; три темы; перебиндинг клавиш. CLI с устойчивым контрактом кодов возврата.
 
+</details>
+
 ## Как это устроено
 
 1. Операция фиксирует режим, цель и scope.
@@ -109,6 +161,10 @@ curl -fsSL https://raw.githubusercontent.com/0nlyr00t/Samurai-AI/main/uninstall.
 - [`md/capabilities.md`](md/capabilities.md) — полный перечень возможностей и операторские команды.
 - [`SECURITY.md`](SECURITY.md) — как сообщать об уязвимостях.
 - [`Agent.md`](Agent.md) — handoff для разработки.
+
+## Поддержать проект
+
+Если подход Samurai AI вам полезен, **поставьте репозиторию звезду**: так вы сможете следить за новыми релизами и поможете другим специалистам найти проект. Замечания и вклад приветствуются через [issues](https://github.com/0nlyr00t/Samurai-AI/issues) и pull request.
 
 ## Лицензия
 
