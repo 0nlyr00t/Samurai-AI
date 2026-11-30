@@ -816,7 +816,6 @@ class SamuraiApp(
             yield PlusButton("+", id="new-tab")
             yield Static(id="topbar-space")
             yield Static(id="brand")
-        yield Static(id="attack-map")
         yield Horizontal(id="operations-strip")
         yield Static(id="killchain")
         yield Static(id="welcome")
@@ -1927,15 +1926,11 @@ class SamuraiApp(
 
     def _scope_options(self) -> list[Option]:
         """One option per active include rule with its author and rationale."""
-        from samurai_ai.tui.killchain import hosts_in, scope_rows
+        from samurai_ai.tui.killchain import scope_rows
 
         if self.operation is None:
             return []
-        touched = hosts_in(
-            str(run.parameters.get("command", ""))
-            for run in self.execution.list_runs(self.operation.id)[-40:]
-            if run.exit_code == 0
-        )
+        touched = self._successful_run_hosts()
         scope = self.operation.scope
         rationales = self._scope_rationale_events()
         options: list[Option] = []
@@ -4591,9 +4586,21 @@ class SamuraiApp(
             pass
         return name in {entry.env_name.lower() for entry in CATALOGUE}
 
+    def _successful_run_hosts(self) -> set[str]:
+        """Hosts named by recent successful tools, across every parameter kind."""
+        from samurai_ai.tui.killchain import hosts_in
+
+        if self.operation is None:
+            return set()
+        return hosts_in(
+            json.dumps(run.parameters, ensure_ascii=False, default=str)
+            for run in self.execution.list_runs(self.operation.id)[-40:]
+            if run.exit_code == 0
+        )
+
     def _refresh_side_blocks(self) -> None:
-        """SCOPE: the operation's targets and whether work reached them. LOOT: secret names."""
-        from samurai_ai.tui.killchain import hosts_in, scope_rows
+        """TARGETS: responsive domain hosts. LOOT: secret names and access."""
+        from samurai_ai.tui.killchain import available_targets
 
         scope_block = self.query_one("#side-access", SideBlock)
         loot_block = self.query_one("#side-creds", SideBlock)
@@ -4603,40 +4610,22 @@ class SamuraiApp(
             scope_block.update("")
             loot_block.update("")
             return
-        # hosts the agent actually touched: a successful run against a target
-        # marks it, otherwise the block never moves
-        touched = hosts_in(
-            str(run.parameters.get("command", ""))
-            for run in self.execution.list_runs(self.operation.id)[-40:]
-            if run.exit_code == 0
-        )
-        rows = scope_rows(self.operation.scope, touched)
-        scope_block.row_ids = [f"scope:{row.rule}" for row in rows]
-        scope_block.entries = [
-            f"{row.rule} {row.note}".strip() + (" (excluded)" if row.excluded else "")
-            for row in rows
-        ]
+        targets = available_targets(self.operation.scope, self._successful_run_hosts())
+        scope_block.row_ids = [f"scope:{target}" for target in targets]
+        scope_block.entries = list(targets)
         lines = Text()
         lines.append(self.translator.t("side.access") + "\n", style=self.paint("dim accent"))
-        if not rows:
+        if not targets:
             lines.append(
                 self.translator.t("side.access-empty"), style=self.paint("dim text-faint")
             )
-        for row in rows[: SideBlock.LIMIT]:
-            if row.excluded:
-                lines.append("+ ", style=self.paint("risk-mid"))
-                lines.append(row.rule, style=self.paint("dim text-faint"))
-            else:
-                marker = "● " if row.hit else "○ "
-                token = "success" if row.hit else "dim text-faint"
-                lines.append(marker, style=self.paint(token))
-                lines.append(row.rule, style=self.paint("text" if row.hit else "dim"))
-            if row.note:
-                lines.append(f" {row.note}", style=self.paint("dim text-faint"))
+        for target in targets[: SideBlock.LIMIT]:
+            lines.append("● ", style=self.paint("success"))
+            lines.append(target, style=self.paint("text"))
             lines.append("\n")
-        if len(rows) > SideBlock.LIMIT:
+        if len(targets) > SideBlock.LIMIT:
             lines.append(
-                self.translator.t("side.more", left=len(rows) - SideBlock.LIMIT),
+                self.translator.t("side.more", left=len(targets) - SideBlock.LIMIT),
                 style=self.paint("accent"),
             )
         scope_block.update(lines)
@@ -4840,21 +4829,6 @@ class SamuraiApp(
     def _phase_label(self, phase: str) -> str:
         """Stage names stay English in every locale — they are terms of art."""
         return phase.replace("-", " ")
-
-    def _refresh_attack_map(self) -> None:
-        """The access graph, when there is more than one host to name."""
-        from samurai_ai.tui.killchain import attack_map
-
-        panel = self.query_one("#attack-map", Static)
-        if self.operation is None:
-            panel.display = False
-            return
-        rows = self._access_rows()
-        if len(rows) < 2:
-            panel.display = False
-            return
-        panel.display = True
-        panel.update("\n".join(attack_map(rows)))
 
     def _show_operations(self) -> None:
         """`/operations`: the full list — switch, rename or delete any of them.
@@ -5078,15 +5052,11 @@ class SamuraiApp(
     def _coverage_counts(self) -> tuple[int, int] | None:
         """(covered, total) over surface and check classes, for the rail."""
         from samurai_ai.tui.coverage import check_rows, summarise, surface_rows
-        from samurai_ai.tui.killchain import hosts_in, scope_rows
+        from samurai_ai.tui.killchain import scope_rows
 
         if self.operation is None:
             return None
-        touched = hosts_in(
-            str(run.parameters.get("command", ""))
-            for run in self.execution.list_runs(self.operation.id)[-40:]
-            if run.exit_code == 0
-        )
+        touched = self._successful_run_hosts()
         rules = scope_rows(self.operation.scope, touched)
         targets = [
             *[row.rule for row in rules if not row.excluded and not row.note],
@@ -5210,7 +5180,6 @@ class SamuraiApp(
     def _refresh_chrome(self) -> None:
         self._refresh_hint_bar()
         self._refresh_queue_bar()
-        self._refresh_attack_map()
         self._refresh_operations_strip()
         self._refresh_killchain()
         self._refresh_welcome()

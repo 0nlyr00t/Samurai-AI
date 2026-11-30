@@ -33,7 +33,7 @@ COMMAND = {
     "en": "Check the search page and document one finding",
     "ru": "Проверь страницу поиска и задокументируй одну находку",
 }
-TOOL_OUTPUT = """GET http://127.0.0.1:3000/#/search?q=demo
+TOOL_OUTPUT = """GET http://juice-shop.local:3000/#/search?q=demo
 200 OK · text/html
 <h1>Search Results - <samurai_demo></h1>"""
 
@@ -53,7 +53,7 @@ def build_stack(database: Path, home: Path, language: str) -> tuple[tuple[Any, .
     operation = operations.create(
         "Juice Shop — local lab",
         OperationMode.BUG_BOUNTY,
-        ScopeContract(includes=("http://127.0.0.1:3000",)),
+        ScopeContract(includes=("juice-shop.local",)),
         objective="Validate one finding; no persistence or data export",
     )
     kernel.create_plan(
@@ -74,8 +74,9 @@ async def render_frames(language: str, directory: Path) -> list[Frame]:
     """Play a deterministic story and retain each meaningful screen."""
     from textual.widgets import Input
 
+    from samurai_ai.domain.execution import ToolRun, ToolRunStatus
     from samurai_ai.domain.kernel import ArtifactKind, FindingSeverity, RiskClass
-    from samurai_ai.domain.operations import OperationStatus
+    from samurai_ai.domain.operations import OperationEvent, OperationStatus
     from samurai_ai.domain.reports import ReportFormat
 
     services, operation = build_stack(directory / "demo.db", directory / "home", language)
@@ -99,8 +100,8 @@ async def render_frames(language: str, directory: Path) -> list[Frame]:
 
     async with app.run_test(size=SIZE) as pilot:
         await pilot.pause()
-        app._write_line("[operation] Juice Shop · authorized local lab")
-        app._write_line("[scope] http://127.0.0.1:3000 · everything else denied")
+        app._write_line("[operation] Juice Shop · local lab")
+        app._write_line("[scope] juice-shop.local:3000 · everything else denied")
         app._write_line("[plan] 3 tasks · approved")
         await capture(pilot, "scope", 1.3)
 
@@ -116,7 +117,7 @@ async def render_frames(language: str, directory: Path) -> list[Frame]:
 
         approval = kernel.request_approval(
             operation.id,
-            "tool.run research.read http://127.0.0.1:3000/#/search?q=demo",
+            "tool.run research.read http://juice-shop.local:3000/#/search?q=demo",
             RiskClass.R2,
             reason="Fetch one page inside the approved scope",
         )
@@ -131,11 +132,28 @@ async def render_frames(language: str, directory: Path) -> list[Frame]:
         kernel.approve(approval.id, decided_by="operator")
         await pilot.press("escape")
         app._write_line("[approval] approved by operator · scope re-checked")
+        run = ToolRun(
+            operation_id=operation.id,
+            tool_id="research.read",
+            tool_version=1,
+            status=ToolRunStatus.COMPLETED,
+            exit_code=0,
+            parameters={"url": "http://juice-shop.local:3000/#/search?q=demo"},
+        )
+        services[4].runs.add_run(
+            run,
+            OperationEvent(
+                operation_id=operation.id,
+                event_type="tool.run.completed",
+                payload={"run_id": run.id},
+            ),
+        )
         app._write_tool_block(
-            "⚙ research.read http://127.0.0.1:3000/#/search?q=demo — exit 0 · 3 lines",
+            "⚙ research.read http://juice-shop.local:3000/#/search?q=demo — exit 0 · 3 lines",
             0,
             TOOL_OUTPUT,
             "",
+            run_id=run.id,
             duration_s=0.8,
         )
         artifact = kernel.register_artifact(
@@ -145,6 +163,7 @@ async def render_frames(language: str, directory: Path) -> list[Frame]:
             summary="Raw HTML from the in-scope search page",
             task_id="step1",
         )
+        app._refresh_chrome()
         await capture(pilot, "evidence", 1.4)
 
         finding = kernel.create_finding(

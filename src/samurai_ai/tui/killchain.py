@@ -12,6 +12,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
+from ipaddress import ip_address
 
 from samurai_ai.domain.graph import NodeKind, NodeState
 from samurai_ai.domain.kernel import PlanTask, TaskStatus
@@ -335,17 +336,6 @@ def access_rows(
     return list(found.values())
 
 
-def attack_map(rows: Iterable[AccessRow]) -> list[str]:
-    """An ASCII map of the access graph: host → level → finding → pivot."""
-    lines: list[str] = []
-    for row in rows:
-        icon = {"root": "☠", "user": "●", "read": "○"}.get(row.level, "○")
-        lines.append(f"{icon} {row.host}")
-        if row.note:
-            lines.append(f"   └─ {row.level} · {row.note}")
-    return lines
-
-
 def hosts_in(texts: Iterable[str]) -> set[str]:
     """Every host named anywhere in the texts, lower-cased."""
     return {host for text in texts for host in text_hosts(text)}
@@ -354,6 +344,22 @@ def hosts_in(texts: Iterable[str]) -> set[str]:
 def hosts_mentioned(text: str) -> list[str]:
     """Hosts in first-mention order — for presenting a task's targets."""
     return text_hosts(text)
+
+
+def available_targets(scope: ScopeContract, touched: Iterable[str]) -> list[str]:
+    """Return sorted in-scope domain names from successfully reached hosts."""
+    targets: list[str] = []
+    for host in sorted({item.lower() for item in touched}):
+        try:
+            ip_address(host)
+        except ValueError:
+            pass
+        else:
+            continue
+        if "*" in host or not scope.evaluate(host).allowed:
+            continue
+        targets.append(host)
+    return targets
 
 
 @dataclass(frozen=True)

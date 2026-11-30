@@ -4727,22 +4727,22 @@ class ChatController:
         command: str,
         mode: Any,
     ) -> Message:
-        """The guard refused: show what it was doing, let the agent decide, retry once.
+        """Let the scope agent handle a refusal without flooding the operator.
 
-        A refusal is the boundary working, so it reads as information. The scope
-        agent then decides without stopping the operator; only an unreachable
-        model in ask mode hands the call back as the prompt.
+        The complete guard error remains in the model feedback and execution
+        event. Only scope changes and actionable decisions appear in the TUI.
         """
-        journal = self.query_one("#journal", BlockJournal)
-        journal.write(Text(f"[scope] {exc}", style=self.paint("accent")))
         literal = getattr(exc, "literal", "")
         if not literal:
             return Message(role="user", content=f"[tool {call.name}] out of scope: {exc}")
         key = (self.operation.id if self.operation else "", literal.lower())
         if key in self._scope_declined:
             note = self.translator.t("scope.skipped-before", target=literal)
-            self._write_dim(note, process=False)
             return Message(role="user", content=f"[tool {call.name}] {note}")
+        # Malformed variables are model feedback, not operator scope decisions.
+        if str(getattr(exc, "detail", "")).startswith("invalid "):
+            self._scope_declined.add(key)
+            return Message(role="user", content=f"[tool {call.name}] out of scope: {exc}")
         target = literal.split("://")[-1].split("/")[0]
         included, reason = await self._decide_scope(target, exc, mode)
         if not included:
