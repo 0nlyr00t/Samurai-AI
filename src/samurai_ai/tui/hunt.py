@@ -19,6 +19,7 @@ from rich.text import Text
 from samurai_ai.domain.graph import NodeKind, NodeState
 from samurai_ai.domain.kernel import Finding, FindingStatus
 from samurai_ai.tui.journal import entity_span
+from samurai_ai.tui.todo import ordered_todo
 
 if TYPE_CHECKING:
     from samurai_ai.domain.kernel import PlanTask
@@ -161,7 +162,8 @@ class HuntController:
         lines: list[str | Text] = [
             Text(self.translator.t("hunt.title-stats"), style=self.paint("bold $accent"))
         ]
-        for title, status in getattr(self, "_turn_todo", []):
+        # open items first in their own order, finished ones sunk to the bottom
+        for title, status in ordered_todo(list(getattr(self, "_turn_todo", []))):
             mark = {"done": "✓", "in_progress": "▶"}.get(status, "·")
             token = {"done": "success", "in_progress": "risk-mid"}.get(status, "dim text-faint")
             lines.append(Text(f"{mark} {title}", style=self.paint(token)))

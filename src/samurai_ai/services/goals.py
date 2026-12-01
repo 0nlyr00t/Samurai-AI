@@ -1,8 +1,9 @@
 """Goal service: operator-owned objectives with a verifiable finish line.
 
-The budget is enforced here, not in the model: a goal blocks itself when it runs
-out of steps or wall-clock time, and the block reason says which limit hit. The
-clock only advances while a goal is active, so pausing stops it.
+The budget refills itself here, not in the model and not by the operator: a
+spent tranche buys the next one, on progress or as a counted grace, and only
+the operator's declared ceiling ends research on a limit. The clock only
+advances while a goal is active, so pausing stops it.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ from samurai_ai.domain.completion import CompletionCriterion, CompletionCriterio
 from samurai_ai.domain.goal import (
     DEFAULT_BUDGET_SECONDS,
     DEFAULT_BUDGET_STEPS,
+    BlockReason,
     Goal,
     GoalError,
     GoalState,
@@ -181,6 +183,45 @@ class GoalService:
             },
         )
 
+    def checkpoint(self, goal_id: str, *, advanced: bool, token: str) -> Goal:
+        """A spent tranche: buy the next one — never park on a budget.
+
+        Progress buys a full tranche; a dry stretch buys a grace tranche and
+        counts toward the stall guard (the chat layer turns that count into
+        re-plan nudges and, past its own limit, an honest stalled verdict).
+        The operator's declared ceiling is the one limit that ends research:
+        the goal enters the closing path instead of refilling.
+        """
+        goal = self.get(goal_id)
+        if goal.ceiling_reached:
+            return self.begin_finalization(goal_id)
+        expected = goal.version
+        self._accrue(goal)
+        if advanced:
+            goal.grant_tranche(token)
+            reason = "progress"
+        else:
+            goal.grant_grace_tranche()
+            reason = "no_progress"
+        self.restart_clock(goal.id)
+        return self._save(
+            goal,
+            expected,
+            "goal.tranche",
+            {
+                "index": goal.tranche_index,
+                "reason": reason,
+                "budget_steps": goal.budget_steps,
+                "budget_seconds": goal.budget_seconds,
+                "spent_steps": goal.spent_steps,
+                "checkpoints_without_progress": goal.checkpoints_without_progress,
+            },
+        )
+
+    def stall(self, goal_id: str, *, code: str, recovery: str) -> Goal:
+        """Park a run the grace tranches could not move — resumable, not lost."""
+        return self.block(goal_id, BlockReason.CHECKPOINT.value, code=code, recovery=recovery)
+
     def annotate_block(self, goal_id: str, *, code: str, recovery: str) -> Goal:
         """Add recovery metadata to an existing wait without another transition."""
         goal = self.get(goal_id)
@@ -225,16 +266,13 @@ class GoalService:
     # --- budget -----------------------------------------------------------
 
     def record_step(self, goal_id: str) -> Goal:
-        """Count one step; an exhausted cap enters finalization, never extends."""
+        """Count one step; exhaustion is the caller's checkpoint, not a stop."""
         goal = self.get(goal_id)
         if goal.state is not GoalState.ACTIVE:
             return goal
         expected = goal.version
         self._accrue(goal)
         goal.record_step()
-        if goal.exhausted:
-            self._save(goal, expected, "goal.step", {"spent_steps": goal.spent_steps})
-            return self.begin_finalization(goal.id)
         return self._save(goal, expected, "goal.step", {"spent_steps": goal.spent_steps})
 
     def extend(self, goal_id: str, *, steps: int, seconds: int) -> Goal:
@@ -245,6 +283,9 @@ class GoalService:
         expected = goal.version
         goal.budget_steps += steps
         goal.budget_seconds += seconds
+        goal.tranche_index += 1
+        goal.checkpoints_without_progress = 0
+        goal.last_advance_token = ""
         goal.resume()
         self.restart_clock(goal.id)
         return self._save(
@@ -265,6 +306,27 @@ class GoalService:
         if goal.state is not GoalState.BLOCKED:
             raise GoalError(f"cannot resume finalization from {goal.state.value}")
         return self.begin_finalization(goal_id)
+
+    def set_ceiling(
+        self, goal_id: str, *, steps: int | None, seconds: int | None
+    ) -> Goal:
+        """Declare the ceiling progress cannot buy past; ``None`` lifts it.
+
+        The tranche is a loop guard, not a limit: without a declared ceiling a
+        productive run would go on forever. Declared here, it is the operator's
+        decision and the journal says so.
+        """
+        goal = self.get(goal_id)
+        expected = goal.version
+        goal.hard_steps = steps
+        goal.hard_seconds = seconds
+        goal.touch()
+        return self._save(
+            goal,
+            expected,
+            "goal.ceiling",
+            {"hard_steps": steps or None, "hard_seconds": seconds or None},
+        )
 
     def restart_clock(self, goal_id: str) -> None:
         self._ticks[goal_id] = self.clock()

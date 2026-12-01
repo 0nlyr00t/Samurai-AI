@@ -267,6 +267,11 @@ class GraphService:
         ``confirmed`` only when a cited run actually executed or a cited artifact
         is bound to the harness (a tool wrote it, the operator supplied it);
         otherwise it is recorded as a ``claimed`` lead that cannot close an intent.
+
+        A bad artifact id refuses the whole fact — the model just got that id
+        back. A bad run id only costs its own citation and lands in
+        ``rejected_runs``: run ids are copied from long output, so one stale one
+        used to discard every summary of a closing round.
         """
         intent = self.get(node_id)
         if intent.kind is not NodeKind.INTENT:
@@ -290,14 +295,22 @@ class GraphService:
         if unknown:
             raise GraphInvariantError(f"unknown artifacts: {', '.join(unknown)}")
         proof_runs: list[str] = []
+        rejected_runs: list[dict[str, str]] = []
         for run_id in dict.fromkeys(run_ids):
             run = self.runs.get_run(run_id)
             if run is None or run.operation_id != intent.operation_id:
-                raise GraphInvariantError(f"unknown run: {run_id}")
-            if not run_is_proof(run, intent.operation_id):
-                raise GraphInvariantError(
-                    f"run {run_id} is {run.status.value}; only a finished run proves a fact"
+                rejected_runs.append(
+                    {"run_id": run_id, "reason": "no such run in this operation"}
                 )
+                continue
+            if not run_is_proof(run, intent.operation_id):
+                rejected_runs.append(
+                    {
+                        "run_id": run_id,
+                        "reason": f"run is {run.status.value}; only a finished run proves a fact",
+                    }
+                )
+                continue
             proof_runs.append(run_id)
         bound = sum(1 for artifact_id in artifact_ids if artifact_is_bound(known[artifact_id]))
         node = GraphNode(
@@ -309,6 +322,11 @@ class GraphService:
                 "summary": summary,
                 "artifact_ids": list(artifact_ids),
                 "run_ids": proof_runs,
+                # a stale or still-running id costs its own citation, not the
+                # whole fact: the summary is worth more than a bad reference, and
+                # a fact with no proof keeps the claim state that cannot close an
+                # intent anyway
+                "rejected_runs": rejected_runs,
                 "result": "negative" if negative else "success",
             },
         )

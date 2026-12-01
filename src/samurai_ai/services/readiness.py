@@ -110,7 +110,9 @@ class ReadinessService:
             goal_reached=self.goals.reached(operation_id),
             goal_state=goal.state.value if goal is not None else "",
             finalization_required=(
-                goal is not None and goal.block_reason == "finalization_required"
+                goal is not None
+                and goal.block_reason
+                in ("finalization_required", "checkpoint", "needs_operator")
             ),
             finalization_ready=snapshot.ready_to_complete,
             eligible_fact_ids=snapshot.eligible_fact_ids,

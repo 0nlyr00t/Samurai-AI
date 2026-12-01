@@ -43,7 +43,7 @@ from samurai_ai.domain.experiments import (
     ExperimentState,
     MetricDirection,
 )
-from samurai_ai.domain.goal import Goal, GoalError
+from samurai_ai.domain.goal import BlockReason, Goal, GoalError
 from samurai_ai.domain.graph import NodeKind, NodeState
 from samurai_ai.domain.kernel import (
     ApprovalStatus,
@@ -132,7 +132,7 @@ from samurai_ai.tui.journal import (  # noqa: F401
     entity_span,
 )
 from samurai_ai.tui.keymap import KeyMapController
-from samurai_ai.tui.killchain import AccessRow, LootEntry, task_phase
+from samurai_ai.tui.killchain import LootEntry, task_phase
 from samurai_ai.tui.palette import CommandProvider
 from samurai_ai.tui.progress import Stagnation, TerminalReason
 from samurai_ai.tui.screens import (
@@ -528,6 +528,9 @@ class SamuraiApp(
         self._ctx_tokens: int = 0
         #: None = decide on first fold (a model-written recollection when interactive)
         self._compact_narrative: bool | None = None
+        #: the fold's narrative written in the background as the window nears full
+        self._prefold_task: asyncio.Task[None] | None = None
+        self._prefold_narrative: str | None = None
         self._sent_tokens: int = 0
         self._recv_tokens: int = 0
         self._running_tools: int = 0
@@ -576,6 +579,8 @@ class SamuraiApp(
         self._compact_hud = False
         self._live_answer = None
         self._turn_todo: list[tuple[str, str]] = []
+        #: update_todo owns the checklist once called this turn; markdown then yields
+        self._todo_from_tool = False
         self._chat_history: list[Message] = []
         self._route_model: str | None = None
         self._handoff_shell_seen = False
@@ -2402,6 +2407,28 @@ class SamuraiApp(
                         return
                     self.goals.extend(self._current_goal_id(), steps=steps, seconds=seconds)
                     self._show_goal()
+                case "hard":
+                    # the one ceiling progress cannot buy past; 0 lifts it
+                    parts = rest.split()
+                    try:
+                        steps = int(parts[0]) if parts else 0
+                        seconds = int(parts[1]) if len(parts) > 1 else 0
+                    except ValueError:
+                        self._write_line("[goal] usage: /goal hard [steps] [seconds]")
+                        return
+                    goal = self.goals.set_ceiling(
+                        self._current_goal_id(),
+                        steps=steps or None,
+                        seconds=seconds or None,
+                    )
+                    self._write_dim(
+                        self.translator.t(
+                            "goal.ceiling",
+                            steps=goal.hard_steps or "-",
+                            seconds=goal.hard_seconds or "-",
+                        )
+                    )
+                    self._show_goal()
                 case "next":
                     if not rest:
                         self._write_line("[goal] " + self.translator.t("goal.need-text"))
@@ -2422,7 +2449,10 @@ class SamuraiApp(
             return
         if argument.strip() == "resume":
             goal = self._current_goal()
-            if goal is None or goal.block_reason != "finalization_required":
+            if goal is None or goal.block_reason not in (
+                BlockReason.FINALIZATION_REQUIRED.value,
+                BlockReason.CHECKPOINT.value,
+            ):
                 self._write_dim(self.translator.t("finalize.not-waiting"))
                 return
             if self._chat_busy:
@@ -2497,8 +2527,9 @@ class SamuraiApp(
         """True for messages the agent loop appended around an operator turn."""
         if message.role != "user":
             return True
-        content = str(message.content)
-        return content.startswith("[tool ") or content.startswith("[shell ")
+        # the same convention as is_operator_turn: harness notes open with a
+        # bracket or a tag, an operator's own text practically never does
+        return str(message.content).lstrip().startswith(("[", "<"))
 
     @staticmethod
     def _is_persisted(message: Message) -> bool:
@@ -2639,15 +2670,20 @@ class SamuraiApp(
             self._chat_history.append(Message(role="user", content=steered.text))
         self._refresh_queue_bar()
 
-    def _count_goal_step(self) -> None:
-        """One model request against the active goal; the cap enters finalization."""
+    def _count_goal_step(self) -> TerminalReason | None:
+        """One model request against the active goal; exhaustion buys, never stops.
+
+        A spent tranche refills itself on the spot (progress or counted grace);
+        only a run the grace could not move returns a stall verdict, and only
+        the operator's ceiling sends the goal down the closing path.
+        """
         goal = self._current_goal()
         if goal is None or goal.state.value != "active":
-            return
+            return None
         updated = self.goals.record_step(goal.id)
-        if updated.state.value == "finalizing":
-            self._write_line("[goal] " + self.translator.t("chat.finalization-required"))
-            self._refresh_chrome()
+        if updated.exhausted:
+            return self._auto_checkpoint(updated)
+        return None
 
     def _tool_is_read_only(self, tool_id: str) -> bool:
         try:
@@ -4599,7 +4635,7 @@ class SamuraiApp(
         )
 
     def _refresh_side_blocks(self) -> None:
-        """TARGETS: responsive domain hosts. LOOT: secret names and access."""
+        """TARGETS: responsive hosts with access levels. LOOT: flags and secrets."""
         from samurai_ai.tui.killchain import available_targets
 
         scope_block = self.query_one("#side-access", SideBlock)
@@ -4611,6 +4647,9 @@ class SamuraiApp(
             loot_block.update("")
             return
         targets = available_targets(self.operation.scope, self._successful_run_hosts())
+        # A confirmed fact may report an access level for a reached host; that
+        # level annotates the target row — it is situational context, not loot.
+        levels = {row.host: row.level for row in self._access_rows()}
         scope_block.row_ids = [f"scope:{target}" for target in targets]
         scope_block.entries = list(targets)
         lines = Text()
@@ -4622,6 +4661,9 @@ class SamuraiApp(
         for target in targets[: SideBlock.LIMIT]:
             lines.append("● ", style=self.paint("success"))
             lines.append(target, style=self.paint("text"))
+            level = levels.get(target)
+            if level:
+                lines.append(f" · {level}", style=self.paint("dim"))
             lines.append("\n")
         if len(targets) > SideBlock.LIMIT:
             lines.append(
@@ -4630,7 +4672,7 @@ class SamuraiApp(
             )
         scope_block.update(lines)
 
-        entries = self._loot_entries(self._access_rows())
+        entries = self._loot_entries()
         loot_block.row_ids = [entry.source_id for entry in entries]
         loot_block.entries = [entry.label for entry in entries]
         secrets = Text()
@@ -4640,7 +4682,7 @@ class SamuraiApp(
                 self.translator.t("side.creds-empty"), style=self.paint("dim text-faint")
             )
         for entry in entries[: SideBlock.LIMIT]:
-            mark = {"flag": "⚑ ", "secret": "· ", "access": "◆ "}.get(entry.kind, "· ")
+            mark = {"flag": "⚑ ", "secret": "· "}.get(entry.kind, "· ")
             secrets.append(mark, style=self.paint("success" if entry.kind == "flag" else "dim"))
             secrets.append(entry.label, style=self.paint("text"))
             if entry.used:
@@ -4686,12 +4728,14 @@ class SamuraiApp(
         ]
         return access_rows(facts, self.operation.scope)
 
-    def _loot_entries(self, access: list[AccessRow]) -> list[LootEntry]:
-        """LOOT as domain rows: flags, non-service secrets and reached hosts.
+    def _loot_entries(self) -> list[LootEntry]:
+        """LOOT as domain rows: flags and non-service secrets — nothing else.
 
-        Each row carries the id of what proves it, so a click reaches the
-        source instead of a copy of the shown string; secrets are listed by
-        name and their value stays masked until copied.
+        Reached hosts and access levels are situational context (they live on
+        the TARGETS board and the kill chain), not loot, so they never enter
+        this list. Each row carries the id of what proves it, so a click
+        reaches the source instead of a copy of the shown string; secrets are
+        listed by name and their value stays masked until copied.
         """
 
         if self.operation is None:
@@ -4721,17 +4765,6 @@ class SamuraiApp(
                     at=meta.created_at.strftime("%H:%M"),
                     secret=True,
                     used=self._secret_used(meta.name),
-                )
-            )
-        for row in access:
-            # _access_rows already contains only confirmed facts; ScopeRow.hit
-            # belongs to the scope board and does not exist on AccessRow
-            entries.append(
-                LootEntry(
-                    kind="access",
-                    label=f"{row.host} · {row.level}",
-                    source_id=f"fact:{row.node_id}" if row.node_id else "",
-                    level=row.level,
                 )
             )
         return entries

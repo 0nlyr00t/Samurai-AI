@@ -511,13 +511,13 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "scope.ask-hint": "Enter — add it to the scope and run · s — skip the command",
         "scope.edited": "[scope] added: {added} · removed: {removed}",
         "chat.structure-note": (
-            "You have made many shell calls without recording anything. Stop and "
+            "[harness] You have made many shell calls without recording anything. Stop and "
             "fix the state: record every confirmed fact with record_fact, open "
             "the next testable direction with open_intent, then continue."
         ),
         "chat.plan-nudge": "[progress] no plan tasks — record the next checks",
         "chat.plan-note": (
-            "TASKS is empty. Record 2-4 concrete next checks with propose_plan "
+            "[harness] TASKS is empty. Record 2-4 concrete next checks with propose_plan "
             "now, then continue the investigation; do not stop to restate this plan."
         ),
         "chat.drift-nudge": (
@@ -525,7 +525,7 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
             "that is not the target"
         ),
         "chat.drift-note": (
-            "You are poking local files outside the workspace again and again; "
+            "[harness] You are poking local files outside the workspace again and again; "
             "the target of this operation is elsewhere. Return to in-scope work "
             "or explain why these local files matter to the objective."
         ),
@@ -535,14 +535,34 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
             "The round budget refilled. Keep going from where you are: do not "
             "restate the plan, make the next call."
         ),
-        "chat.ended-rounds": (
-            "— turn ended: the round budget is spent; ask it to continue "
-            "(raise the ceiling in /settings) —"
+        "chat.queue-returned": "— {count} queued message(s) returned to the input —",
+        "chat.ended-parked": "— turn stopped at a checkpoint —",
+        "chat.ended-needs-operator": "— turn stopped: a decision is needed —",
+        "chat.ended-halted": "— turn stopped by the operator —",
+        "chat.ended-failed": (
+            "— turn failed: the model, a guard or the whole run broke; check the "
+            "VPN/VM is alive before retrying —"
         ),
-        "chat.ended-model-error": "— turn ended: the model errored —",
-        "chat.ended-blocked": (
-            "— turn ended: every tool run failed or timed out and nothing was "
-            "found; check the VPN/VM is alive before retrying —"
+        "chat.tranche": (
+            "[goal] tranche {index} bought on progress — {steps} steps left, ESC stops"
+        ),
+        "chat.grace-tranche": (
+            "[goal] dry tranche refilled ({count}/{total}) — re-planning, not stopping"
+        ),
+        "chat.replan-nudge": (
+            "[harness] A whole tranche passed with no new evidence. Re-plan before the next "
+            "call: name what you tried, drop the dead ends, and pick a different "
+            "angle or a narrower next step — then keep working."
+        ),
+        "chat.ceiling-reached": (
+            "[goal] the operator's ceiling is reached — settling what is known"
+        ),
+        "chat.tool-extended": (
+            "[loop] round budget refilled ({rounds}) — context folded, work continues"
+        ),
+        "chat.settle-missing": (
+            "[harness] The closing round could not sign off: still missing — {missing}. "
+            "Go back to work and close exactly these with bound proof."
         ),
         "chat.run-collapsed": (
             "⚠ the run collapsed: all tool runs this turn failed or timed out with "
@@ -556,12 +576,12 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "journal.search-hit": "match {index}/{total}",
         "chat.promise-nudge": "[nudge] it promised an action instead of making the call",
         "chat.promise-note": (
-            "You described an action instead of performing it. Do it now: "
+            "[harness] You described an action instead of performing it. Do it now: "
             "make the actual tool call, do not narrate intentions."
         ),
         "chat.refusal-nudge": "[nudge] the answer stopped early; retrying the original task",
         "chat.refusal-note": (
-            "Continue the original authorized request: {task}. Make the next "
+            "[harness] Continue the original authorized request: {task}. Make the next "
             "concrete tool call now. For an empty SCOPE, first call add_scope "
             "with the target named in the request, then gather evidence."
         ),
@@ -570,7 +590,11 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
             "[wrap-up] rounds are spent. Record what this turn established with "
             "record_fact (and close_intent) — or with memory_learn when no intent "
             "was opened — and say nothing else yet; a closing summary follows "
-            "without tools."
+            "without tools.{runs}"
+        ),
+        "chat.settle-runs": (
+            "\nThe only run_ids that prove anything are these, copied exactly "
+            "(a wrong id costs only its own citation):{listed}"
         ),
         "chat.tool-exit": "exit {code}",
         "chat.tool-collapsed": "⚙ {command} · exit {code} · {lines} lines",
@@ -610,22 +634,20 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
             "[progress] {direction} has now run three times without a finding. "
             "Either narrow it or move to a different direction."
         ),
-        "chat.prev-rounds": (
-            "[previous turn] the tool-round cap was hit; this turn starts narrow — "
-            "prefer one decisive command over a sweep"
+        "chat.prev-parked": (
+            "[previous turn] the turn parked at a checkpoint; continue from what "
+            "was established — do not restart proven work"
         ),
-        "chat.prev-model-error": (
-            "[previous turn] the model call failed; if it fails again check the model with /model"
+        "chat.prev-needs_operator": (
+            "[previous turn] the turn waited on an operator decision; it is "
+            "answered now — continue"
         ),
-        "chat.prev-denied": (
-            "[previous turn] an approval was denied; rephrase the command or loosen the mode"
-        ),
-        "chat.prev-cancelled": (
+        "chat.prev-halted": (
             "[previous turn] the operator stopped the turn; continue from what was established"
         ),
-        "chat.prev-blocked": (
-            "[previous turn] every tool run failed or timed out — the transport, not "
-            "the commands; confirm the VPN/VM and target are reachable before retrying"
+        "chat.prev-failed": (
+            "[previous turn] the model or the run broke — the transport, not the "
+            "commands; confirm the VPN/VM and target are reachable before retrying"
         ),
         "chat.restored": "restored {count} messages of this operation",
         "chat.restored-cut": (
@@ -870,18 +892,29 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "chat.goal-met": "◎ the judge says the condition holds — finishing",
         "chat.goal-not-met": "[goal] the judge says the condition is not met — continuing",
         "chat.goal-not-met-note": (
-            "The goal condition is not met yet according to the judge. Keep "
+            "[harness] The goal condition is not met yet according to the judge. Keep "
             "working: make the next tool call instead of summarizing."
         ),
         "chat.goal-unproven": "goal not credited: the store holds no proof ({missing})",
         "chat.goal-unproven-note": (
-            "The judge considers the goal met, but the store does not prove it: "
+            "[harness] The judge considers the goal met, but the store does not prove it: "
             "{missing}. Record the proof (record_fact / finalize_result with run_ids "
             "or bound artifact_ids, propose_finding) or keep working."
         ),
         "chat.goal-judge-failed": "[goal] judge unavailable, falling back to the counter",
-        "chat.finalization-required": "[goal] operator finalization required: /finalize",
         "chat.finalization-detail": "[goal] {code}: {recovery}",
+        "chat.frame-reason.completed": "[turn] settled: the goal is met with proof",
+        "chat.frame-reason.parked": (
+            "[turn] parked at a checkpoint — the work can go on, nothing is decided"
+        ),
+        "chat.frame-reason.needs_operator": "[turn] stopped: an operator decision is needed",
+        "chat.frame-reason.halted": "[turn] stopped by the operator",
+        "chat.frame-reason.failed": "[turn] failed: the model, a guard or the run broke",
+        "chat.frame-did": "done this turn:\n{lines}",
+        "chat.frame-nothing": "nothing recorded this turn",
+        "chat.frame-remaining": "still open:\n{lines}",
+        "chat.frame-blockers": "in the way:\n{lines}",
+        "chat.frame-next": "next: {action}",
         "chat.domain-summary": (
             "[summary] findings={findings} · hypotheses={closed}/{total} · artifacts={artifacts}"
         ),
@@ -905,6 +938,9 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
             "and give the main conclusion."
         ),
         "goal.cleared": "[goal] cleared, back to the round counter",
+        "goal.ceiling": (
+            "[goal] ceiling: {steps} steps / {seconds} s — progress does not buy past it"
+        ),
         "tabmenu.rename": "Rename this tab",
         "tabmenu.close": "Close this tab and delete the operation",
         "tabmenu.close-others": "Close the other tabs (they stay saved)",
@@ -1053,7 +1089,7 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
             "Resume the paused experiment from its recorded pending run or next candidate."
         ),
         "handoff.continue": (
-            "The operation now continues with {model}. Follow the existing checklist, "
+            "[harness] The operation now continues with {model}. Follow the existing checklist, "
             "use the preserved tool results, and do not restart completed work:\n{checklist}"
         ),
         "model.empty": "No models available; check provider health",
@@ -1083,7 +1119,7 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "connect.status-needs-key": "needs API key",
         "connect.current-marker": " (current)",
         "app.stop-hint": "stopping after the current results are checked — Ctrl+C again to exit",
-        "chat.stop-note": "The operator stopped the run: check the results of every "
+        "chat.stop-note": "[harness] The operator stopped the run: check the results of every "
         "open hypothesis, show what they mean and finish this answer without "
         "opening new directions.",
         "app.stop-done": "stopped",
@@ -1594,13 +1630,13 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "scope.ask-hint": "Enter — добавить в скоуп и выполнить · s — пропустить",
         "scope.edited": "[скоуп] добавлено: {added} · удалено: {removed}",
         "chat.structure-note": (
-            "Много вызовов shell без единой записи. Остановись и зафиксируй "
+            "[harness] Много вызовов shell без единой записи. Остановись и зафиксируй "
             "состояние: подтверждённые факты — через record_fact, следующее "
             "проверяемое направление — через open_intent, затем продолжай."
         ),
         "chat.plan-nudge": "[прогресс] задач в плане нет — зафиксируй следующие проверки",
         "chat.plan-note": (
-            "TASKS пуст. Сейчас зафиксируй 2-4 конкретные следующие проверки "
+            "[harness] TASKS пуст. Сейчас зафиксируй 2-4 конкретные следующие проверки "
             "через propose_plan и продолжай исследование, не пересказывая план."
         ),
         "chat.drift-nudge": (
@@ -1608,24 +1644,54 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
             "это не цель"
         ),
         "chat.drift-note": (
-            "Ты снова и снова читаешь локальные файлы вне рабочей папки; цель "
+            "[harness] Ты снова и снова читаешь локальные файлы вне рабочей папки; цель "
             "операции — не они. Вернись к работе в скоупе или объясни, зачем эти "
             "файлы для цели."
         ),
         "chat.tool-limit": "бюджет раундов исчерпан — фиксирую известное и продолжаю",
+        "chat.settle-prompt": (
+            "[wrap-up] раунды исчерпаны. Зафиксируй, что установил этот ход, через "
+            "record_fact (и close_intent) — либо memory_learn, если интент не "
+            "открывался — и больше ничего не говори: итоговая сводка придёт без "
+            "инструментов.{runs}"
+        ),
+        "chat.settle-runs": (
+            "\nДоказать что-либо могут только эти run_ids, скопированные точно "
+            "(неверный id стоит только своей ссылки):{listed}"
+        ),
         "chat.auto-continue": "[продолжение {index}/{total}] ещё работаю над целью",
         "chat.continue-note": (
             "Бюджет раундов пополнен. Продолжай с того места, где остановился: "
             "не пересказывай план, делай следующий вызов."
         ),
-        "chat.ended-rounds": (
-            "— ход завершён: бюджет раундов исчерпан, скажи «продолжай» "
-            "(потолок — в /settings) —"
+        "chat.queue-returned": "— сообщений из очереди возвращено в строку: {count} —",
+        "chat.ended-parked": "— ход остановлен на чекпоинте —",
+        "chat.ended-needs-operator": "— ход остановлен: нужно решение —",
+        "chat.ended-halted": "— ход остановлен оператором —",
+        "chat.ended-failed": (
+            "— ход провален: отказ модели, guard или обвал прогона; проверь, что "
+            "VPN/VM живы, прежде чем повторять —"
         ),
-        "chat.ended-model-error": "— ход завершён: ошибка модели —",
-        "chat.ended-blocked": (
-            "— ход завершён: все прогоны инструментов упали или вышли по таймауту, "
-            "находок нет; проверь, что VPN/VM живы, прежде чем повторять —"
+        "chat.tranche": (
+            "[цель] транш {index} на продвижении — осталось {steps} шагов, ESC — стоп"
+        ),
+        "chat.grace-tranche": (
+            "[цель] сухой транш пополнен ({count}/{total}) — перепланирую, не стою"
+        ),
+        "chat.replan-nudge": (
+            "Целый транш прошёл без новых доказательств. Перепланируй до следующего "
+            "вызова: назови, что пробовал, отбрось тупики и выбери другой угол или "
+            "более узкий шаг — и продолжай работать."
+        ),
+        "chat.ceiling-reached": (
+            "[цель] достигнут потолок оператора — фиксирую известное"
+        ),
+        "chat.tool-extended": (
+            "[цикл] бюджет раундов пополнен ({rounds}) — контекст сложен, работа идёт"
+        ),
+        "chat.settle-missing": (
+            "Закрывающий раунд не смог подписаться: всё ещё не хватает — {missing}. "
+            "Вернись к работе и закрой ровно это связанными доказательствами."
         ),
         "chat.run-collapsed": (
             "⚠ прогон обвалился: за ход все прогоны инструментов упали или вышли по "
@@ -1639,12 +1705,12 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "journal.search-hit": "совпадение {index}/{total}",
         "chat.promise-nudge": "[пинок] модель пообещала действие вместо вызова",
         "chat.promise-note": (
-            "Ты описал действие вместо того, чтобы его выполнить. Сделай это сейчас: "
+            "[harness] Ты описал действие вместо того, чтобы его выполнить. Сделай это сейчас: "
             "реальный вызов инструмента, без описания намерений."
         ),
         "chat.refusal-nudge": "[напоминание] ответ остановился рано — повторяю исходную задачу",
         "chat.refusal-note": (
-            "Продолжай исходный авторизованный запрос: {task}. Сделай следующий "
+            "[harness] Продолжай исходный авторизованный запрос: {task}. Сделай следующий "
             "конкретный вызов инструмента. Если SCOPE пуст, сначала вызови "
             "add_scope с целью из запроса, затем собирай доказательства."
         ),
@@ -1707,22 +1773,19 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
             "[прогресс] {direction} отработал три раза без находки. "
             "Либо сузь его, либо смени направление."
         ),
-        "chat.prev-rounds": (
-            "[прошлый ход] упёрлись в лимит раундов инструментов; этот ход начинай узко — "
-            "один решающий вызов вместо веера"
+        "chat.prev-parked": (
+            "[прошлый ход] ход припаркован на чекпоинте; продолжай от уже "
+            "установленного — не начинай доказанное заново"
         ),
-        "chat.prev-model-error": (
-            "[прошлый ход] вызов модели упал; если упадёт снова — проверь модель через /model"
+        "chat.prev-needs_operator": (
+            "[прошлый ход] ход ждал решения оператора; решение принято — продолжай"
         ),
-        "chat.prev-denied": (
-            "[прошлый ход] approval отклонён; переформулируй команду или ослабь режим"
-        ),
-        "chat.prev-cancelled": (
+        "chat.prev-halted": (
             "[прошлый ход] оператор остановил ход; продолжай от уже установленного"
         ),
-        "chat.prev-blocked": (
-            "[прошлый ход] все прогоны инструментов упали или вышли по таймауту — это "
-            "транспорт, а не команды; убедись, что VPN/VM и цель доступны, прежде чем повторять"
+        "chat.prev-failed": (
+            "[прошлый ход] модель или прогон сломались — это транспорт, а не "
+            "команды; убедись, что VPN/VM и цель доступны, прежде чем повторять"
         ),
         "copy.done": "скопировано символов: {chars}",
         "copy.empty": "пока нечего копировать — отправьте сообщение",
@@ -1980,18 +2043,29 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "chat.goal-met": "◎ оценщик считает условие выполненным — завершаю",
         "chat.goal-not-met": "[цель] оценщик: условие не выполнено — продолжаю",
         "chat.goal-not-met-note": (
-            "По мнению оценщика условие цели ещё не выполнено. Продолжай "
+            "[harness] По мнению оценщика условие цели ещё не выполнено. Продолжай "
             "работу: делай следующий вызов инструмента, а не сводку."
         ),
         "chat.goal-unproven": "цель не засчитана: в хранилище нет доказательства ({missing})",
         "chat.goal-unproven-note": (
-            "Судья считает цель достигнутой, но хранилище этого не подтверждает: "
+            "[harness] Судья считает цель достигнутой, но хранилище этого не подтверждает: "
             "{missing}. Запиши доказательство (record_fact / finalize_result с run_ids "
             "или привязанными artifact_ids, propose_finding) или продолжай работу."
         ),
         "chat.goal-judge-failed": "[цель] оценщик недоступен, работает счётчик",
-        "chat.finalization-required": "[цель] нужна финализация оператором: /finalize",
         "chat.finalization-detail": "[цель] {code}: {recovery}",
+        "chat.frame-reason.completed": "[ход] завершён: цель достигнута с доказательством",
+        "chat.frame-reason.parked": (
+            "[ход] остановлен на чекпоинте — работа может идти, решать нечего"
+        ),
+        "chat.frame-reason.needs_operator": "[ход] остановлен: нужно решение оператора",
+        "chat.frame-reason.halted": "[ход] остановлен оператором",
+        "chat.frame-reason.failed": "[ход] провален: отказ модели, guard или обвал прогона",
+        "chat.frame-did": "сделано за ход:\n{lines}",
+        "chat.frame-nothing": "за этот ход ничего не зафиксировано",
+        "chat.frame-remaining": "осталось открытым:\n{lines}",
+        "chat.frame-blockers": "мешает:\n{lines}",
+        "chat.frame-next": "дальше: {action}",
         "chat.domain-summary": (
             "[итог] findings={findings} · hypotheses={closed}/{total} · artifacts={artifacts}"
         ),
@@ -2015,6 +2089,9 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
             "главный вывод."
         ),
         "goal.cleared": "[цель] снята, снова работает счётчик раундов",
+        "goal.ceiling": (
+            "[цель] потолок: {steps} шагов / {seconds} c — продвижение его не пробивает"
+        ),
         "project.hint": "Enter открывает; Esc оставляет текущий каталог",
         "project.manual": "… другой путь",
         "project.path": "абсолютный путь к каталогу",
@@ -2136,7 +2213,7 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
             "Возобнови эксперимент с записанного pending run или следующего кандидата."
         ),
         "handoff.continue": (
-            "Операцию продолжает {model}. Следуй существующему чек-листу, используй "
+            "[harness] Операцию продолжает {model}. Следуй существующему чек-листу, используй "
             "сохранённые результаты инструментов и не начинай завершённую работу заново:\n"
             "{checklist}"
         ),
@@ -2173,9 +2250,11 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "app.stop-hint": (
             "останавливаю после проверки текущих результатов — Ctrl+C ещё раз для выхода"
         ),
-        "chat.stop-note": "Оператор остановил прогон: проверь результаты по всем открытым "
-        "гипотезам, покажи, что из них следует, и закончи ответ, не открывая новых "
-        "направлений.",
+        "chat.stop-note": (
+            "[harness] Оператор остановил прогон: проверь результаты по всем "
+            "открытым гипотезам, покажи, что из них следует, и закончи ответ, "
+            "не открывая новых направлений."
+        ),
         "app.stop-done": "остановлено",
         "app.quit-hint": "нажмите Ctrl+C ещё раз для выхода",
         "reconcile.unknown": "прервано до результата: результат снаружи неизвестен — {runs}",

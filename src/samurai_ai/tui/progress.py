@@ -26,16 +26,22 @@ _UUID_TOKEN = re.compile(r"\{?[0-9a-f]{8}(?:-[0-9a-f]{4,})+\}?\Z", re.IGNORECASE
 
 
 class TerminalReason(StrEnum):
-    """Why a turn stopped. Lives in the transcript as `chat.turn.end`."""
+    """Why a turn stopped. Lives in the transcript as `chat.turn.end`.
+
+    One value per operator story, because one ``blocked`` for six causes could
+    not be acted on: "a limit ran out, resume it" is not "a human is needed" is
+    not "it broke". See ``chat.frame-reason.*`` for how each reads.
+    """
 
     COMPLETED = "completed"
-    ROUNDS = "rounds"
-    MODEL_ERROR = "model-error"
-    DENIED = "denied"
-    CANCELLED = "cancelled"
-    #: the turn's tool runs all failed/timed out and nothing was found — the run
-    #: collapsed (dead VPN/VM, open circuit breaker), it did not "complete"
-    BLOCKED = "blocked"
+    #: a limit ran out with work open — resumable, nothing to decide
+    PARKED = "parked"
+    #: a human decision the harness cannot take: approval, blocker, dead judge
+    NEEDS_OPERATOR = "needs_operator"
+    #: a human stopped it: ESC, a declined call
+    HALTED = "halted"
+    #: provider, guard or a collapsed run — the work itself broke
+    FAILED = "failed"
 
 
 def direction(command: str) -> str | None:

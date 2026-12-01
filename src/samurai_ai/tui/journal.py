@@ -247,8 +247,10 @@ class LiveAnswerBlock(StreamBlock):
 class ToolBlock(Vertical):
     """A tool run: header line with a status icon plus a collapsible body.
 
-    A failed run speaks for itself — the header carries the last error line
-    and the body opens on its own, so a red ✗ never reads as a hang.
+    Every body starts collapsed so a burst of output never buries the
+    narrative; a failed run still speaks for itself — its header carries the
+    exit code and the error line, so a red ✗ never reads as a hang. The body
+    opens on click, ctrl+e or PgUp/PgDn.
     """
 
     DEFAULT_CSS = """
@@ -277,7 +279,8 @@ class ToolBlock(Vertical):
         self._body = body
         self._failed = failed
         self._body_style = body_style
-        self.expanded = failed if expanded is None else expanded
+        # collapsed by default, failures included — the header already says why
+        self.expanded = bool(expanded)
         self._page = 0
 
     def compose(self) -> ComposeResult:

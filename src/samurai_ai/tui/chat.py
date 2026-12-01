@@ -16,6 +16,7 @@ import subprocess
 import threading
 import time
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
@@ -53,11 +54,12 @@ from samurai_ai.domain.completion import decide as decide_completion
 from samurai_ai.domain.execution import (
     ApprovalRequiredError,
     SecretRedactor,
+    ToolRunStatus,
     ToolScopeError,
 )
 from samurai_ai.domain.experiments import ExperimentError, ExperimentState
 from samurai_ai.domain.genes import GeneError, GeneKind
-from samurai_ai.domain.goal import GoalState
+from samurai_ai.domain.goal import BlockReason, Goal, GoalState
 from samurai_ai.domain.graph import (
     GraphError,
     GraphInvariantError,
@@ -111,11 +113,13 @@ from samurai_ai.execution.native import MissingBinaryError
 from samurai_ai.i18n import Translator
 from samurai_ai.services import goal_judge, title_smith
 from samurai_ai.services.chat import ChatHistoryService, marker
+from samurai_ai.services.closure import ClosureService, TerminalReport, TurnOutcome
 from samurai_ai.services.finalization import ArtifactImportError, FinalizationService
 from samurai_ai.services.graph import GraphService
 from samurai_ai.services.memory import CampaignMemoryService
 from samurai_ai.services.tool_digest import summarize_for_model
 from samurai_ai.services.vault import VaultService
+from samurai_ai.services.work_ledger import WorkLedger
 from samurai_ai.tui.journal import (
     BlockJournal,
     ToolBlock,
@@ -125,6 +129,7 @@ from samurai_ai.tui.journal import (
 )
 from samurai_ai.tui.progress import Stagnation, TerminalReason
 from samurai_ai.tui.screens import AccessPromptScreen
+from samurai_ai.tui.todo import parse_markdown_todo
 
 if TYPE_CHECKING:
     from samurai_ai.services.ctf import CtfService
@@ -182,14 +187,31 @@ _REVIEWER_BATCH_CHARS = 24_000
 #: exists gets judged before it may end; this many times per turn at most
 _MAX_COMPLETION_JUDGES = 2
 _MAX_HYPOTHESIS_NUDGES = 2
+#: round-budget refills per turn: the cap is a loop guard, not a stop — past
+#: this many folds the turn settles honestly instead of burning the wallet
+_MAX_LOOP_EXTENSIONS = 5
+#: dry checkpoints before the stall guard parks the run (resumable, not lost)
+_MAX_STALL_CHECKPOINTS = 3
+#: closing-write attempts before "cannot close" becomes an operator question
+_MAX_SETTLE_RETRIES = 2
+#: finalization re-entries per turn: a model that keeps claiming "done" while
+#: the judge keeps refusing is a stuck run — park it honestly, don't spin
+_MAX_FINALIZATION_CYCLES = 3
 
 _BLOCK_RECOVERY = {
-    "budget_exhausted": "/goal extend 40 1800, then continue",
-    "judge_continue": "review the finish line and the missing proof",
+    "stalled": "continue — a fresh angle or a narrower next step gets the run moving",
+    "judge_continue": "say what the condition still needs, or continue the work",
     "judge_unavailable": "retry with /finalize resume",
-    "proof_missing": "record bound proof, then /finalize resume",
-    "work_open": "close the listed work, then /finalize resume",
+    "proof_missing": "record bound proof, then continue",
+    "work_open": "close the listed work, then continue",
 }
+
+#: the codes that mean "a limit", not "a human": a checkpoint may continue
+_CHECKPOINT_CODES = frozenset({"stalled"})
+#: the block reasons that mean "waiting", not "closed"
+_WAIT_REASONS = frozenset(
+    {BlockReason.CHECKPOINT.value, BlockReason.FINALIZATION_REQUIRED.value}
+)
 
 
 def _id_list(raw: object) -> tuple[str, ...]:
@@ -348,7 +370,7 @@ def _short_tool(tool_id: str, command: str) -> str:
 def _experiment_instruction(state: ExperimentState) -> str:
     best = str(state.best_metric) if state.best_metric is not None else "none"
     prefix = (
-        f"Bounded experiment {state.config.id}: metric={state.config.metric} "
+        f"[harness] Bounded experiment {state.config.id}: metric={state.config.metric} "
         f"direction={state.config.direction.value} best={best} "
         f"logged={state.logged_count}/{state.config.limit}. "
     )
@@ -489,6 +511,8 @@ class ChatController:
         _handoff_failed: bool
         _guard_matcher: StreamGuardMatcher | None
         _compact_narrative: bool | None
+        _prefold_task: asyncio.Task[None] | None
+        _prefold_narrative: str | None
         _guard_tool_reminders: dict[str, tuple[RuleMatch, ...]]
         _guard_text_reminders: tuple[RuleMatch, ...]
         _reviewer_runtimes: dict[str, _ReviewerRuntime]
@@ -525,6 +549,7 @@ class ChatController:
         _DIM_STYLE: str
         _last_ai_text: str | None
         _turn_todo: list[tuple[str, str]]
+        _todo_from_tool: bool
         _proposed_plan: tuple[str, list[dict[str, object]]] | None
         _last_user_text: str
         _live_answer: Any
@@ -568,7 +593,7 @@ class ChatController:
         def spawn_subagent(self, instruction: str, **kwargs: Any) -> Any: ...
         def _reusable_approval(self, tool_id: str) -> bool: ...
         def _drain_steering(self) -> None: ...
-        def _count_goal_step(self) -> None: ...
+        def _count_goal_step(self) -> TerminalReason | None: ...
         def _context_limit(self) -> int: ...
         def run_worker(self, *args: Any, **kwargs: Any) -> Any: ...
         def push_screen_wait(self, screen: Any) -> Any: ...
@@ -585,6 +610,9 @@ class ChatController:
         _drift_marks: Any
         _strategist_spawned_turn: bool
         _subagent_wait: tuple[str, asyncio.Event] | None
+        _turn_started_at: datetime | None
+        _terminal_code: str
+        _last_report: TerminalReport | None
 
     def action_steer(self) -> None:
         """Ctrl-S: inject into the running turn, or send when nothing runs."""
@@ -1365,15 +1393,41 @@ class ChatController:
                 self.translator.t("chat.open-hypotheses", count=coverage.unfinished),
                 process=False,
             )
-            return TerminalReason.BLOCKED
+            return TerminalReason.PARKED
+        if self._turn_collapsed(operation_id, runs_at_start, findings_at_start):
+            self._write_dim(self.translator.t("chat.run-collapsed"), process=False)
+            return TerminalReason.FAILED
+        return TerminalReason.COMPLETED
+
+    def _completion_verdict(
+        self, operation_id: str, runs_at_start: dict[str, int], findings_at_start: int
+    ) -> TerminalReason:
+        """The plain completion path: a goal whose proof is met gets its credit.
+
+        The judge path marks the goal on a STOP; a turn that needs no judge
+        (no concrete target, no tool work) completes right here — and a goal
+        whose deterministic demands are already met must not stay open.
+        """
+        reason = self._completion_reason(operation_id, runs_at_start, findings_at_start)
+        if reason is TerminalReason.COMPLETED:
+            goal = self.goals.current(operation_id)
+            if (
+                goal is not None
+                and not goal.state.terminal
+                and not self._missing_proof(operation_id)
+            ):
+                self._mark_goal_reached(operation_id)
+                self._write_dim(self.translator.t("chat.goal-met"))
+        return reason
+
+    def _turn_collapsed(
+        self, operation_id: str, runs_at_start: dict[str, int], findings_at_start: int
+    ) -> bool:
+        """Every run this turn failed or timed out with nothing new to show."""
         now = self._run_outcome_counts(operation_id)
         ran = sum(now[key] - runs_at_start.get(key, 0) for key in now)
         completed = now["completed"] - runs_at_start.get("completed", 0)
-        fresh_finding = self._finding_count() > findings_at_start
-        if ran > 0 and completed <= 0 and not fresh_finding:
-            self._write_dim(self.translator.t("chat.run-collapsed"), process=False)
-            return TerminalReason.BLOCKED
-        return TerminalReason.COMPLETED
+        return ran > 0 and completed <= 0 and self._finding_count() <= findings_at_start
 
     #: tools whose job starts after the foothold: their long prose is wasted on
     #: recon, and the whole block rides in every request
@@ -1745,13 +1799,14 @@ class ChatController:
 
     def _end_turn(self, reason: TerminalReason) -> None:
         self._last_turn_reason = reason
-        if reason is TerminalReason.MODEL_ERROR and self._last_user_text:
+        if reason is TerminalReason.FAILED and self._last_user_text:
             # a dead gateway must not cost the operator their question
             self._write_retry_offer()
         if reason in (
-            TerminalReason.ROUNDS,
-            TerminalReason.MODEL_ERROR,
-            TerminalReason.BLOCKED,
+            TerminalReason.PARKED,
+            TerminalReason.NEEDS_OPERATOR,
+            TerminalReason.FAILED,
+            TerminalReason.HALTED,
         ):
             # without a visible note the end of a turn reads as a freeze
             self._write_dim(self.translator.t(f"chat.ended-{reason.value}"), process=False)
@@ -1761,9 +1816,22 @@ class ChatController:
             OperationEvent(
                 operation_id=self.operation.id,
                 event_type="chat.turn.end",
-                payload={"reason": reason.value},
+                payload={"reason": reason.value, **self._report_payload()},
             )
         )
+
+    def _report_payload(self) -> dict[str, object]:
+        """The closing frame as machine detail beside the plain reason."""
+        report = getattr(self, "_last_report", None)
+        if report is None:
+            return {}
+        return {
+            "code": report.code,
+            "next_action": report.next_action,
+            "did": list(report.outcome.did),
+            "remaining": list(report.outcome.remaining),
+            "blockers": list(report.outcome.blockers),
+        }
 
     def _restore_chat(self) -> None:
         """Bring the operation's earlier turns back into the context and the journal."""
@@ -2087,6 +2155,8 @@ class ChatController:
         refused the prompt as too long. Returns whether anything was folded.
         """
         self._trim_chat_history()
+        if not force:
+            await self._maybe_prefold(operation_id)
         budget = self._context_budget()
         if not force and self._history_tokens() <= budget.compact_at:
             return False
@@ -2105,9 +2175,57 @@ class ChatController:
             # their calls, so there the brief stays mechanical
             self._compact_narrative = not self.is_headless
         if self._compact_narrative:
-            narrative = await self._fold_narrative(operation_id, folded)
+            narrative = await self._take_prefold() or await self._fold_narrative(
+                operation_id, folded
+            )
         self._apply_fold(operation_id, cut, narrative, reason="force" if force else "auto")
         return True
+
+    async def _maybe_prefold(self, operation_id: str) -> None:
+        """Write the fold's narrative in the background as the window nears full.
+
+        The summary is the one slow part of compacting; producing it before
+        the threshold trips means the next round never stalls on it (opencode's
+        background compaction). Below the band or with a task in flight this
+        does nothing.
+        """
+        if self._prefold_task is not None:
+            return
+        if self._compact_narrative is None:
+            self._compact_narrative = not self.is_headless
+        if not self._compact_narrative:
+            # headless drives count their calls: no background summary either
+            return
+        budget = self._context_budget()
+        if not budget.compact_at:
+            return
+        tokens = self._history_tokens()
+        if tokens <= int(budget.compact_at * 0.85) or tokens > budget.compact_at:
+            return
+        cut = compaction_cut(self._chat_history, budget.keep)
+        if cut <= 1:
+            return
+        folded = list(self._chat_history[1:cut])
+        self._prefold_task = asyncio.create_task(self._prefold(operation_id, folded))
+
+    async def _prefold(self, operation_id: str, folded: list[Message]) -> None:
+        try:
+            self._prefold_narrative = await self._fold_narrative(operation_id, folded)
+        except Exception:  # noqa: BLE001 - the fold falls back to a live summary
+            self._prefold_narrative = None
+
+    async def _take_prefold(self) -> str | None:
+        """The background narrative when it is ready; the task is consumed either way."""
+        task, self._prefold_task = self._prefold_task, None
+        if task is None:
+            narrative, self._prefold_narrative = self._prefold_narrative, None
+            return narrative
+        if not task.done():
+            task.cancel()
+            self._prefold_narrative = None
+            return None
+        narrative, self._prefold_narrative = self._prefold_narrative, None
+        return narrative
 
     def _fold_evidence(self, operation_id: str) -> str:
         if not operation_id:
@@ -2195,7 +2313,9 @@ class ChatController:
         self.query_one("#thinking", Static).display = False
 
     def _start_chat(self, text: str) -> None:
-        self._turn_todo: list[tuple[str, str]] = []  # a fresh checklist
+        # the checklist survives the turn boundary: TASKS keeps showing it
+        # until the model replaces it (update_todo or a fresh markdown plan)
+        self._todo_from_tool = False
         model_id = self._active_chat_model()
         if model_id is None:
             self._write_line("[error] " + self.translator.t("chat.no-model"))
@@ -2423,6 +2543,30 @@ class ChatController:
         self._shell_running = ""
         self._current_tool = ""
 
+    def _return_undelivered_steers(self) -> None:
+        """An aborted turn hands undelivered operator messages back to the input.
+
+        The queue owns a message until it is drained into the history; when ESC
+        ends the turn first, whatever the operator typed is not the next turn's
+        surprise context — it goes back to the input field for editing.
+        """
+        leftovers = [item.text for item in self._steer_queue if item.from_operator]
+        if not leftovers:
+            return
+        self._steer_queue = [
+            item for item in self._steer_queue if not item.from_operator
+        ]
+        command_input = self.query_one("#command-input", Input)
+        draft = "\n".join(leftovers)
+        command_input.value = (
+            f"{command_input.value}\n{draft}" if command_input.value else draft
+        )
+        self._write_dim(
+            self.translator.t("chat.queue-returned", count=len(leftovers)),
+            process=False,
+        )
+        self._refresh_queue_bar()
+
     async def _chat(self, text: str, model_id: str, approval_id: str | None) -> None:
         operation_id = self.operation.id if self.operation else ""
         self._chat_busy = True
@@ -2430,10 +2574,12 @@ class ChatController:
         self._stop_note_sent = False
         self._turn_started = time.monotonic()
         self._current_tool = ""
-        reason = TerminalReason.CANCELLED
+        reason = TerminalReason.HALTED
         try:
             reason = await self._chat_loop(text, model_id, approval_id)
         finally:
+            if reason is TerminalReason.HALTED:
+                self._return_undelivered_steers()
             if self._stop_requested:
                 # the window for the quit press counts from the stop, not from
                 # the moment the operator asked for it
@@ -2443,6 +2589,7 @@ class ChatController:
             self._subagent_wait = None
             if operation_id:
                 await self._drain_reviewer(operation_id)
+            self._deliver_terminal(operation_id, reason)
             self._end_turn(reason)
             self._chat_busy = False
             self._turn_started = None
@@ -2639,10 +2786,11 @@ class ChatController:
         if goal.state is GoalState.ACTIVE:
             goal = self.goals.begin_finalization(goal.id)
         return goal.state is GoalState.FINALIZING or (
-            goal.state is GoalState.BLOCKED and goal.block_reason == "finalization_required"
+            goal.state is GoalState.BLOCKED and goal.block_reason in _WAIT_REASONS
         )
 
     def _present_final_response(self, response: ChatResponse) -> None:
+        self._maybe_adopt_markdown_todo(response.text)
         self._remember(Message(role="assistant", content=response.text))
         self._trim_chat_history()
         if response.text.strip():
@@ -2652,6 +2800,59 @@ class ChatController:
             self._write_dim(self.translator.t("chat.empty-reply"))
         self._flush_guard_text_reminder()
 
+    def _auto_checkpoint(self, goal: Goal) -> TerminalReason | None:
+        """A spent tranche refills itself; only a real stall parks the run.
+
+        Progress buys a full tranche silently. A dry stretch buys a grace
+        tranche and the model gets a re-plan nudge — the operator is not a
+        budget service. The operator's own ceiling enters the closing path;
+        past the stall guard the run parks honestly, resumable by a message.
+        """
+        operation_id = goal.operation_id
+        token = self._ledger().advance_token(operation_id)
+        advanced = token != goal.last_advance_token
+        updated = self.goals.checkpoint(goal.id, advanced=advanced, token=token)
+        if updated.state is GoalState.FINALIZING:
+            # the operator's declared ceiling: the one limit that ends research
+            self._write_dim(self.translator.t("chat.ceiling-reached"), process=False)
+            self._refresh_chrome()
+            return None
+        if advanced:
+            self._write_dim(
+                self.translator.t(
+                    "chat.tranche", index=updated.tranche_index, steps=updated.steps_left
+                ),
+                process=False,
+            )
+            self._refresh_chrome()
+            return None
+        self._write_dim(
+            self.translator.t(
+                "chat.grace-tranche",
+                count=updated.checkpoints_without_progress,
+                total=_MAX_STALL_CHECKPOINTS,
+            ),
+            process=False,
+        )
+        self._remember(
+            Message(role="user", content=self.translator.t("chat.replan-nudge"))
+        )
+        self._refresh_chrome()
+        if updated.checkpoints_without_progress >= _MAX_STALL_CHECKPOINTS:
+            self.goals.stall(
+                updated.id, code="stalled", recovery=_BLOCK_RECOVERY["stalled"]
+            )
+            self._terminal_code = "stalled"
+            return TerminalReason.PARKED
+        return None
+
+    def _resume_goal_research(self, operation_id: str) -> None:
+        """Send a finalizing goal back to work with a refilled tranche."""
+        goal = self.goals.current(operation_id)
+        if goal is not None and goal.state is GoalState.FINALIZING:
+            token = self._ledger().advance_token(operation_id)
+            self.goals.checkpoint(goal.id, advanced=True, token=token)
+
     def _block_finalization(
         self,
         operation_id: str,
@@ -2659,32 +2860,29 @@ class ChatController:
         *,
         code: str = "work_open",
     ) -> TerminalReason:
+        """Park for a human decision; budgets and judges no longer park.
+
+        The closing path reaches here only when a person must decide — a dead
+        judge, work the model could not close in its bounded attempts. A spent
+        budget refills itself at the checkpoint instead of ever landing here.
+        """
         if response is not None:
             self._present_final_response(response)
         goal = self.goals.current(operation_id)
         if goal is not None:
-            if goal.exhausted and code == "work_open":
-                code = "budget_exhausted"
-            recovery = _BLOCK_RECOVERY[code]
             if goal.state is GoalState.BLOCKED:
-                self.goals.annotate_block(goal.id, code=code, recovery=recovery)
+                self.goals.annotate_block(
+                    goal.id, code=code, recovery=_BLOCK_RECOVERY[code]
+                )
             else:
                 self.goals.block(
                     goal.id,
-                    "finalization_required",
+                    BlockReason.NEEDS_OPERATOR.value,
                     code=code,
-                    recovery=recovery,
+                    recovery=_BLOCK_RECOVERY[code],
                 )
-        self._write_dim(self.translator.t("chat.finalization-required"), process=False)
-        self._write_dim(
-            self.translator.t(
-                "chat.finalization-detail",
-                code=code,
-                recovery=_BLOCK_RECOVERY[code],
-            ),
-            process=False,
-        )
-        return TerminalReason.BLOCKED
+        self._terminal_code = code
+        return TerminalReason.NEEDS_OPERATOR
 
     def _write_domain_summary(self, operation_id: str) -> None:
         coverage = self._hypothesis_coverage(operation_id)
@@ -2710,12 +2908,12 @@ class ChatController:
             )
         except GuardBlockedError:
             self._write_dim(self.translator.t("guard.blocked"), process=False)
-            return TerminalReason.BLOCKED
+            return TerminalReason.FAILED
         except Exception as exc:  # noqa: BLE001 - finalization reports, not retries
             self._write_line(f"[error] {exc}")
-            return TerminalReason.MODEL_ERROR
+            return TerminalReason.FAILED
         if response is None:
-            return TerminalReason.CANCELLED if self._stop_requested else TerminalReason.DENIED
+            return TerminalReason.HALTED if self._stop_requested else TerminalReason.HALTED
         self._count_usage(response.usage)
         self._add_cost(
             model_id,
@@ -2732,9 +2930,17 @@ class ChatController:
         response: ChatResponse,
         runs_at_start: dict[str, int],
         findings_at_start: int,
-    ) -> TerminalReason:
+    ) -> TerminalReason | None:
+        """Close the turn, or send it back to work — never wait on the operator.
+
+        ``None`` means the closing check found the work unfinished: the goal
+        returns to research with a refilled tranche and the turn continues.
+        """
         if response.tool_calls:
-            return self._block_finalization(operation_id, response)
+            # the closing answer still wants to write: back to work
+            self._present_final_response(response)
+            self._resume_goal_research(operation_id)
+            return None
         self._present_final_response(response)
         self._write_domain_summary(operation_id)
         if self._goal_requires_judgment(operation_id, 1):
@@ -2747,20 +2953,28 @@ class ChatController:
                 ) is TerminalReason.COMPLETED:
                     # remembered: the next turn must know what proof is missing
                     self._report_unproven(operation_id, remember=True)
-                return self._block_finalization(
-                    operation_id,
-                    code={
-                        CompletionDecision.CONTINUE: "judge_continue",
-                        CompletionDecision.UNPROVEN: "proof_missing",
-                        CompletionDecision.UNAVAILABLE: "judge_unavailable",
-                    }.get(decision, "work_open"),
+                if decision is CompletionDecision.UNAVAILABLE:
+                    # a dead judge cannot sign off: a human decision, not a budget
+                    return self._block_finalization(operation_id, code="judge_unavailable")
+                # CONTINUE or UNPROVEN: the finish line moved, not the operator
+                self._write_dim(self.translator.t("chat.goal-not-met"), process=False)
+                self._remember(
+                    Message(
+                        role="user",
+                        content=self.translator.t("chat.goal-not-met-note"),
+                    )
                 )
+                self._resume_goal_research(operation_id)
+                return None
         reason = self._completion_reason(operation_id, runs_at_start, findings_at_start)
         if reason is TerminalReason.COMPLETED:
             self._mark_goal_reached(operation_id)
             self._write_dim(self.translator.t("chat.goal-met"))
             return reason
-        return self._block_finalization(operation_id)
+        # open hypotheses or a collapsed run: an honest verdict with its frame,
+        # and the goal goes back to ACTIVE so the next message resumes research
+        self._resume_goal_research(operation_id)
+        return reason
 
     async def _settle_finalization(
         self, operation_id: str, model_id: str, reasoning: str | None
@@ -2780,13 +2994,55 @@ class ChatController:
         response: ChatResponse | None,
         runs_at_start: dict[str, int],
         findings_at_start: int,
-    ) -> TerminalReason:
-        """One write-only attempt, one conclusion, then a truthful verdict."""
+    ) -> TerminalReason | None:
+        """One write-only attempt, one conclusion, then a truthful verdict.
+
+        ``None`` means the closing path found the work unfinished: the goal
+        went back to research and the turn continues. A turn that re-enters
+        the closing path in circles (the model claims "done", the judge keeps
+        refusing) parks with the reason named — resumable, never spinning.
+        """
+        self._finalization_cycles += 1
+        if self._finalization_cycles > _MAX_FINALIZATION_CYCLES:
+            goal = self.goals.current(operation_id)
+            if goal is not None and goal.state is GoalState.FINALIZING:
+                missing = self._missing_proof(operation_id)
+                code = "proof_missing" if missing else "judge_continue"
+                self.goals.stall(goal.id, code=code, recovery=_BLOCK_RECOVERY[code])
+                self._terminal_code = code
+            return TerminalReason.PARKED
         ready, settled = await self._settle_finalization(
             operation_id, model_id, reasoning
         )
         if not ready:
-            return self._block_finalization(operation_id, response)
+            # the closing writes did not land: re-plan back to work, bounded —
+            # only a repeatedly unclosable turn becomes an operator question
+            self._settle_retries += 1
+            if self._settle_retries <= _MAX_SETTLE_RETRIES:
+                if response is not None:
+                    self._present_final_response(response)
+                self._remember(
+                    Message(
+                        role="user",
+                        content=self.translator.t(
+                            "chat.settle-missing",
+                            missing="; ".join(self._missing_proof(operation_id)) or "—",
+                        ),
+                    )
+                )
+                self._resume_goal_research(operation_id)
+                return None
+            # the closing writes never landed: park resumable with the open
+            # work named — a message resumes it, nothing here needs a decision
+            if response is not None:
+                self._present_final_response(response)
+            goal = self.goals.current(operation_id)
+            if goal is not None and goal.state is not GoalState.BLOCKED:
+                self.goals.stall(
+                    goal.id, code="work_open", recovery=_BLOCK_RECOVERY["work_open"]
+                )
+            self._terminal_code = "work_open"
+            return TerminalReason.PARKED
         if settled:
             # The premature conclusion predates the closing writes; get a fresh
             # one against the committed evidence instead.
@@ -2798,7 +3054,7 @@ class ChatController:
             if isinstance(final_response, TerminalReason):
                 return final_response
             if final_response is None:  # defensive: helper currently never returns None
-                return TerminalReason.MODEL_ERROR
+                return TerminalReason.FAILED
             response = final_response
         return await self._conclude_finalization(
             operation_id, model_id, response, runs_at_start, findings_at_start
@@ -2816,6 +3072,10 @@ class ChatController:
         self._strategist_spawned_turn = False
         self._turn_facts: list[str] = []
         self._missing_binary_tools = set()
+        # the window of runs this turn may cite; a stale window names old work
+        self._turn_started_at = datetime.now(UTC)
+        self._terminal_code = ""
+        self._last_report = None
         findings_at_start = self._finding_count()
         # the loop's own baseline moves with each finding (progress); the turn
         # baseline stays fixed so the collapse check can tell new evidence apart
@@ -2851,7 +3111,7 @@ class ChatController:
         current_goal = self.goals.current(operation_id)
         finalizing = current_goal is not None and (
             current_goal.state is GoalState.FINALIZING
-            or current_goal.block_reason == "finalization_required"
+            or current_goal.block_reason in _WAIT_REASONS
         )
         promise_nudges = 0
         refusal_nudges = 0
@@ -2861,14 +3121,29 @@ class ChatController:
         overflow_folded = False
         truncated_retries = 0
         blocker_nudges = 0
+        loop_extensions = 0
+        self._settle_retries = 0
+        self._finalization_cycles = 0
         self._remember(Message(role="user", content=text))
         self._begin_live_answer()
         while True:
             if rounds_left <= 0:
+                # the round cap is a loop guard, not a stop: the model only ever
+                # reaches it mid-work, so fold the window and refill the rounds
+                if loop_extensions < _MAX_LOOP_EXTENSIONS:
+                    loop_extensions += 1
+                    await self._maintain_context(operation_id, force=True)
+                    rounds_left = self._max_tool_rounds()
+                    self._write_dim(
+                        self.translator.t("chat.tool-extended", rounds=rounds_left),
+                        process=False,
+                    )
+                    continue
+                # past the guard: settle honestly instead of burning the wallet
                 self._write_dim(self.translator.t("chat.tool-limit"))
                 self._enter_finalization(operation_id)
                 finalizing = True
-                return await self._finish_finalization(
+                reason = await self._finish_finalization(
                     operation_id,
                     model_id,
                     reasoning,
@@ -2876,29 +3151,37 @@ class ChatController:
                     runs_at_start,
                     findings_at_start,
                 )
-            if current_goal is not None and current_goal.block_reason == "finalization_required":
+                if reason is None:
+                    finalizing = False
+                    rounds_left = self._max_tool_rounds()
+                    continue
+                return reason
+            if current_goal is not None and current_goal.block_reason in _WAIT_REASONS:
+                # a fresh operator message is the decision to continue: an
+                # exhausted budget buys a fresh tranche, the rest just wakes up
                 if current_goal.exhausted:
-                    # A spent goal budget still needs `/goal extend`; a chat
-                    # message must not silently buy another research allotment.
-                    return self._block_finalization(operation_id)
-                # A fresh operator message is an explicit decision to continue
-                # research with budget remaining. `/finalize resume` still
-                # enters the closing path before chat starts; this path returns
-                # the starved goal to work.
-                self.goals.resume(current_goal.id)
+                    current_goal = self.goals.extend(
+                        current_goal.id,
+                        steps=current_goal.tranche_steps,
+                        seconds=current_goal.tranche_seconds,
+                    )
+                else:
+                    self.goals.resume(current_goal.id)
                 current_goal = self.goals.current(operation_id)
                 finalizing = False
                 self._write_dim(self.translator.t("chat.goal-resumed"), process=False)
             rounds_left -= 1
             self._drain_steering()
             self._drain_background()
-            self._count_goal_step()
+            stalled = self._count_goal_step()
+            if stalled is not None:
+                return stalled
             if not finalizing and self._goal_finalizing(operation_id):
-                # the step cap tripped mid-turn: the research budget is spent,
-                # so the turn takes the bounded closing path right away instead
-                # of handing the model another round of research tools
+                # the operator's ceiling tripped mid-turn: the turn takes the
+                # bounded closing path right away instead of handing the model
+                # another round of research tools
                 finalizing = True
-                return await self._finish_finalization(
+                reason = await self._finish_finalization(
                     operation_id,
                     model_id,
                     reasoning,
@@ -2906,6 +3189,11 @@ class ChatController:
                     runs_at_start,
                     findings_at_start,
                 )
+                if reason is None:
+                    finalizing = False
+                    rounds_left = self._max_tool_rounds()
+                    continue
+                return reason
             tools = self._finalization_tool_specs() if finalizing else self._tool_specs()
             try:
                 response = await self._request_chat_completion(
@@ -2913,7 +3201,7 @@ class ChatController:
                 )
             except GuardBlockedError:
                 self._write_dim(self.translator.t("guard.blocked"), process=False)
-                return TerminalReason.BLOCKED
+                return TerminalReason.FAILED
             except Exception as exc:  # noqa: BLE001 - surfaced to the operator
                 if (
                     not overflow_folded
@@ -2927,14 +3215,14 @@ class ChatController:
                     continue
                 if not isinstance(exc, ProviderUnavailableError):
                     self._write_line(f"[error] {exc}")
-                    return TerminalReason.MODEL_ERROR
+                    return TerminalReason.FAILED
                 # a slow or sick gateway is the common case; the operator sees
                 # the attempt counter instead of a turn that silently dies
                 if exc.auth or not exc.transient or self._stop_requested:
                     # a refused key or a rejected request (HTTP 4xx) fails the
                     # same way every time: retrying only burns the operator's wait
                     self._write_line(f"[error] {exc}")
-                    return TerminalReason.MODEL_ERROR
+                    return TerminalReason.FAILED
                 pending: ProviderUnavailableError = exc
                 for attempt in range(1, self._MODEL_RETRY_ATTEMPTS + 1):
                     self._write_dim(
@@ -2952,19 +3240,19 @@ class ChatController:
                         break
                     except GuardBlockedError:
                         self._write_dim(self.translator.t("guard.blocked"), process=False)
-                        return TerminalReason.BLOCKED
+                        return TerminalReason.FAILED
                     except ProviderUnavailableError as retry_exc:
                         if retry_exc.auth or not retry_exc.transient or self._stop_requested:
                             self._write_line(f"[error] {retry_exc}")
-                            return TerminalReason.MODEL_ERROR
+                            return TerminalReason.FAILED
                         pending = retry_exc
                         if attempt == self._MODEL_RETRY_ATTEMPTS:
                             self._write_line(f"[error] {retry_exc}")
-                            return TerminalReason.MODEL_ERROR
+                            return TerminalReason.FAILED
                 else:
                     continue
             if response is None:
-                return TerminalReason.CANCELLED if self._stop_requested else TerminalReason.DENIED
+                return TerminalReason.HALTED if self._stop_requested else TerminalReason.HALTED
             self._count_usage(response.usage)
             self._add_cost(
                 model_id,
@@ -2975,7 +3263,7 @@ class ChatController:
             if not response.tool_calls:
                 if self._stop_requested:
                     self._present_final_response(response)
-                    return TerminalReason.CANCELLED
+                    return TerminalReason.HALTED
                 if self._steer_queue:
                     self._present_final_response(response)
                     continue
@@ -3003,7 +3291,7 @@ class ChatController:
                                 ids=", ".join(blocker.id for blocker in blockers),
                             )
                         )
-                        return TerminalReason.BLOCKED
+                        return TerminalReason.NEEDS_OPERATOR
                     blocker_nudges += 1
                     self._write_dim(self.translator.t("reviewer.gate-nudge"), process=False)
                     self._remember(
@@ -3034,23 +3322,14 @@ class ChatController:
                     )
                     continue
                 if (
-                    finalizing
-                    or self._goal_requires_judgment(operation_id, tool_calls_made)
-                    or not self._hypothesis_coverage(operation_id).complete
+                    not finalizing
+                    and promise_nudges < _MAX_PROMISE_NUDGES
+                    and _PROMISE_RE.search(response.text or "")
                 ):
-                    self._enter_finalization(operation_id)
-                    finalizing = True
-                    return await self._finish_finalization(
-                        operation_id,
-                        model_id,
-                        reasoning,
-                        response,
-                        runs_at_start,
-                        findings_at_start,
-                    )
-                self._present_final_response(response)
-                if promise_nudges < _MAX_PROMISE_NUDGES and _PROMISE_RE.search(response.text or ""):
+                    # a bare promise earns a nudge before any closing machinery:
+                    # the turn may not end on an intention instead of an action
                     promise_nudges += 1
+                    self._present_final_response(response)
                     self._write_dim(self.translator.t("chat.promise-nudge"))
                     self._remember(
                         Message(
@@ -3059,6 +3338,33 @@ class ChatController:
                         )
                     )
                     continue
+                if self._turn_collapsed(operation_id, runs_at_start, findings_at_start):
+                    # a turn whose runs all failed is broken, not closable: no
+                    # settle rounds over a dead transport
+                    self._present_final_response(response)
+                    self._write_dim(self.translator.t("chat.run-collapsed"), process=False)
+                    return TerminalReason.FAILED
+                if (
+                    finalizing
+                    or self._goal_requires_judgment(operation_id, tool_calls_made)
+                    or self._goal_proof_missing(operation_id)
+                    or not self._hypothesis_coverage(operation_id).complete
+                ):
+                    self._enter_finalization(operation_id)
+                    finalizing = True
+                    reason = await self._finish_finalization(
+                        operation_id,
+                        model_id,
+                        reasoning,
+                        response,
+                        runs_at_start,
+                        findings_at_start,
+                    )
+                    if reason is None:
+                        finalizing = False
+                        continue
+                    return reason
+                self._present_final_response(response)
                 if self._continue_hypothesis_review(operation_id, hypothesis_nudges):
                     hypothesis_nudges += 1
                     continue
@@ -3092,8 +3398,8 @@ class ChatController:
                     if decision is CompletionDecision.UNAVAILABLE:
                         # an unavailable judge must not invent goal completion
                         if not self.goals.reached(operation_id):
-                            return TerminalReason.BLOCKED
-                        return self._completion_reason(
+                            return TerminalReason.NEEDS_OPERATOR
+                        return self._completion_verdict(
                             operation_id, runs_at_start, findings_at_start
                         )
                     # CONTINUE or unclear: no sign-off without a clear STOP
@@ -3110,8 +3416,8 @@ class ChatController:
                     and self._goal_requires_judgment(operation_id, tool_calls_made)
                     and not self.goals.reached(operation_id)
                 ):
-                    return TerminalReason.BLOCKED
-                return self._completion_reason(
+                    return TerminalReason.PARKED
+                return self._completion_verdict(
                     operation_id, runs_at_start, findings_at_start
                 )
             if _cut_short(response.stop_reason):
@@ -3119,7 +3425,7 @@ class ChatController:
                 # may be truncated, so nothing from this answer runs
                 if truncated_retries >= _MAX_TRUNCATED_RETRIES:
                     self._write_line("[error] " + self.translator.t("chat.truncated-blocked"))
-                    return TerminalReason.MODEL_ERROR
+                    return TerminalReason.FAILED
                 truncated_retries += 1
                 if response.text.strip():
                     self._remember(Message(role="assistant", content=response.text))
@@ -3142,6 +3448,7 @@ class ChatController:
                 # folds into the turn's «thinking» block so the dialogue stays
                 self._end_live_answer()
                 self._write_dim(response.text.strip(), process=True)
+                self._maybe_adopt_markdown_todo(response.text)
             # every call of the round runs even when stopping: a stop is worth
             # nothing until the results are in and checked
             if finalizing:
@@ -3207,6 +3514,21 @@ class ChatController:
             # the strip reads the goal service, not the operation field: without
             # a mirrored goal the adopted condition stays invisible
             self.goals.create(self.operation.id, derived)
+
+    def _goal_proof_missing(self, operation_id: str) -> bool:
+        """An active goal with unmet proof demands may not sign off silently.
+
+        Judgment covers turns with a researched target; this covers the rest:
+        whenever the store deterministically lacks the goal's proof, the turn
+        takes the closing path (bounded) instead of reporting COMPLETED.
+        """
+        goal = self.goals.current(operation_id)
+        if goal is None or goal.state.terminal:
+            return False
+        try:
+            return bool(self._missing_proof(operation_id))
+        except Exception:  # noqa: BLE001 - a broken proof check must not gate
+            return False
 
     def _goal_requires_judgment(self, operation_id: str, tool_calls_made: int) -> bool:
         """A researched target needs proof; an incidental chat does not.
@@ -3300,7 +3622,14 @@ class ChatController:
         findings would otherwise die with the context window.
         """
         tools = self._finalization_tool_specs()
-        self._remember(Message(role="user", content=self.translator.t("chat.settle-prompt")))
+        self._remember(
+            Message(
+                role="user",
+                content=self.translator.t(
+                    "chat.settle-prompt", runs=self._settle_run_handles(operation_id)
+                ),
+            )
+        )
         try:
             response = await self._request_chat_completion(
                 operation_id, model_id, reasoning, tools, guard_rules=True
@@ -3313,17 +3642,53 @@ class ChatController:
         if response is None:
             return
         self._count_usage(response.usage)
-        calls = self._native_calls(response.tool_calls)
-        if calls or response.text.strip():
+        emitted = self._native_calls(response.tool_calls)
+        # the write-only boundary holds here too: a settle round must not run
+        # fresh research even when the model asks for it — the main loop
+        # applies the same filter to its own finalizing rounds
+        allowed = {spec.name for spec in tools}
+        rejected = [call for call in emitted if call.name not in allowed]
+        calls = [call for call in emitted if call.name in allowed]
+        if emitted or response.text.strip():
             self._remember(
                 Message(
                     role="assistant",
                     content=response.text if response.text.strip() else "",
-                    tool_calls=tuple(calls),
+                    tool_calls=tuple(emitted),
+                )
+            )
+        for call in rejected:
+            self._remember(
+                tool_result(
+                    call, f"[tool {call.name}] finalization does not allow new research"
                 )
             )
         for message in await self._run_round(calls):
             self._remember(message)
+
+    def _settle_run_handles(self, operation_id: str) -> str:
+        """The turn's own finished runs by id, so a closing citation can be copied.
+
+        Run ids are the one thing the model cannot reconstruct at wrap-up: they
+        live in output and in background-handoff notes, and a write-only round has
+        no way to look them up again. So it guesses — and one wrong id used to
+        discard the whole fact.
+        """
+        started = getattr(self, "_turn_started_at", None)
+        if started is None:
+            return ""
+        try:
+            runs = self.execution.list_runs(operation_id)
+        except Exception:  # noqa: BLE001 - the wrap-up must survive a read miss
+            return ""
+        lines = [
+            f"\n- {run.id} — `{_short_tool(run.tool_id, str(run.parameters.get('command', '')))}`"
+            for run in runs
+            if run.status is ToolRunStatus.COMPLETED and run.created_at >= started
+        ]
+        if not lines:
+            return ""
+        return self.translator.t("chat.settle-runs", listed="".join(lines[-12:]))
 
     def _add_cost(
         self,
@@ -4004,6 +4369,82 @@ class ChatController:
             content=f"[tool open_intent] {intent.id} open: {intent.text()} (parent {parent})",
         )
 
+    def _deliver_terminal(self, operation_id: str, reason: TerminalReason) -> None:
+        """Leave the operator a truthful frame, whatever the reason for the stop.
+
+        The model may already have said its summary — this frame is what survives
+        when it did not: what this turn got, what is still open, what blocks it,
+        and what to do next. Collected from the store, so a refused or truncated
+        closing round cannot take it along.
+        """
+        code = getattr(self, "_terminal_code", "")
+        self._terminal_code = ""
+        outcome = TurnOutcome((), (), ())
+        if operation_id:
+            try:
+                outcome = self._closure_service().collect(
+                    operation_id,
+                    since=getattr(self, "_turn_started_at", None),
+                    **self._terminal_blockers(operation_id),
+                )
+            except Exception:  # noqa: BLE001 - a closing frame never breaks the turn
+                outcome = TurnOutcome((), (), ())
+        report = TerminalReport(
+            reason=reason.value,
+            code=code,
+            outcome=outcome,
+            next_action=_BLOCK_RECOVERY.get(code, ""),
+        )
+        self._last_report = report
+        if reason is TerminalReason.COMPLETED and outcome.empty:
+            # an ordinary answered question is not a stop to explain
+            return
+        self._write_dim(self.translator.t(f"chat.frame-reason.{reason.value}"), process=False)
+        if outcome.did:
+            self._write_dim(
+                self.translator.t("chat.frame-did", lines="\n".join(outcome.did)),
+                process=False,
+            )
+        elif reason is not TerminalReason.COMPLETED:
+            self._write_dim(self.translator.t("chat.frame-nothing"), process=False)
+        if outcome.remaining:
+            self._write_dim(
+                self.translator.t(
+                    "chat.frame-remaining", lines="\n".join(outcome.remaining)
+                ),
+                process=False,
+            )
+        if outcome.blockers:
+            self._write_dim(
+                self.translator.t(
+                    "chat.frame-blockers", lines="\n".join(outcome.blockers)
+                ),
+                process=False,
+            )
+        if report.next_action:
+            self._write_dim(
+                self.translator.t("chat.frame-next", action=report.next_action),
+                process=False,
+            )
+
+    def _terminal_blockers(self, operation_id: str) -> dict[str, tuple[str, ...]]:
+        """The blocker lists the frame reads, empty when the snapshot fails."""
+        try:
+            snapshot = self._finalization_service().snapshot(operation_id)
+        except Exception:  # noqa: BLE001 - the frame degrades, it does not stop
+            return {}
+        return {
+            "missing_proof": snapshot.missing_proof,
+            "pending_approvals": snapshot.pending_approvals,
+            "pending_execution": snapshot.pending_execution,
+        }
+
+    def _closure_service(self) -> ClosureService:
+        return ClosureService(self.service, self.kernel, self.graph, self.ctf, self.execution)
+
+    def _ledger(self) -> WorkLedger:
+        return WorkLedger(self.kernel, self.graph)
+
     def _finalization_service(self) -> FinalizationService:
         """Build the service against the current workspace and trust boundary."""
         return FinalizationService(
@@ -4134,9 +4575,16 @@ class ChatController:
             if fact.state is NodeState.CLAIMED
             else ""
         )
+        # the citation that was refused is named, not swallowed: the fact is in,
+        # but the model has to know the id it copied does not prove anything
+        refused = cast("list[dict[str, str]]", fact.payload.get("rejected_runs") or [])
+        rejected = ""
+        if refused:
+            listed = "; ".join(f"{item['run_id']} ({item['reason']})" for item in refused)
+            rejected = f"; rejected run_ids: {listed}"
         return Message(
             role="user",
-            content=f"[tool record_fact] {fact.id} recorded for {intent.id}{claim}",
+            content=f"[tool record_fact] {fact.id} recorded for {intent.id}{claim}{rejected}",
         )
 
     def _graph_tasks(self) -> list[str]:
@@ -4276,11 +4724,29 @@ class ChatController:
             content=f"[tool resolve_review] {note_id} closed; open blockers left: {left}",
         )
 
+    def _maybe_adopt_markdown_todo(self, text: str) -> None:
+        """A markdown plan in the answer lands in TASKS unless the tool owns it.
+
+        The model often prints its plan instead of calling update_todo; the
+        operator reads that text as the plan, so the checklist adopts it. An
+        update_todo call this turn is the stronger source and locks the list.
+        """
+        if getattr(self, "_todo_from_tool", False):
+            return
+        items = parse_markdown_todo(text)
+        if not items:
+            return
+        self._turn_todo = items
+        refresh = getattr(self, "_refresh_ops_strip", None)
+        if refresh is not None:
+            refresh()
+
     async def _run_update_todo_tool(self, call: ToolCall) -> Message:
         """The model owns this checklist; the operator only reads it."""
         items = call.arguments.get("items")
         if not isinstance(items, list):
             return Message(role="user", content="[tool update_todo] items must be a list")
+        self._todo_from_tool = True
         checklist: list[tuple[str, str]] = []
         for entry in items[:8]:
             if not isinstance(entry, dict):
@@ -5096,11 +5562,13 @@ class ChatController:
         run_id: str | None = None,
         duration_s: float | None = None,
     ) -> None:
-        """A tool run as a collapsible block; a failure speaks and opens.
+        """A tool run as a collapsible block; a failure speaks from its header.
 
         A run that failed with nothing on stderr used to leave a bare line in
         the journal, which reads like a hang — so the header of a failed block
-        carries the last error line, or says outright that there was no output.
+        carries the exit code and the last error line, or says outright that
+        there was no output. The body itself starts collapsed like every other
+        block; the operator opens it on click or ctrl+e.
         """
         journal = self.query_one("#journal", BlockJournal)
         measured = format_duration(duration_s)
