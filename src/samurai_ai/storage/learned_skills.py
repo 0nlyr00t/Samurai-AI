@@ -100,6 +100,18 @@ class LearnedSkillRepository:
             rows = connection.execute(query, tuple(params)).fetchall()
         return [_skill(row) for row in rows]
 
+    def workspace_version(self, workspace: str) -> tuple[int, str]:
+        """Cheap change counter for routing caches, without loading all skills."""
+        with self.database.connect() as connection:
+            row = connection.execute(
+                """
+                SELECT COUNT(*) AS count, COALESCE(MAX(updated_at), '') AS latest
+                FROM learned_skills WHERE workspace = ?
+                """,
+                (workspace,),
+            ).fetchone()
+        return (int(row["count"]), str(row["latest"]))
+
     def set_status(
         self, skill_id: str, status: LearnedSkillStatus, now: str
     ) -> LearnedSkill | None:

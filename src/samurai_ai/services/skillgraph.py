@@ -14,6 +14,7 @@ from samurai_ai.domain.learned_skills import (
     LearnedSkill,
     LearnedSkillMode,
     LearnedSkillStatus,
+    _tokens,
 )
 from samurai_ai.domain.operations import OperationEvent
 from samurai_ai.domain.skillgraph import SkillEdgeKind, SkillOutcome, SkillRecommendation
@@ -44,10 +45,27 @@ class SkillGraphService:
         self.learned = learned
         self.graph = graph
         self.embeddings = embeddings
+        self._signatures: dict[str, tuple[int, str]] = {}
+        self._active: dict[str, list[LearnedSkill]] = {}
+        self._skill_tokens: dict[str, frozenset[str]] = {}
+        self._wanted_tokens: dict[str, frozenset[str]] = {}
 
     def sync_workspace(self, workspace: str) -> None:
-        for skill in self.learned.all(workspace):
+        version = self.learned.repo.workspace_version(workspace)
+        if self._signatures.get(workspace) == version:
+            return
+        skills = self.learned.all(workspace)
+        for skill in skills:
             self.graph.upsert_node(skill)
+            self._skill_tokens[skill.id] = _tokens(f"{skill.cue} {skill.title}")
+        self._active[workspace] = [
+            skill for skill in skills if skill.status is LearnedSkillStatus.ACTIVE
+        ]
+        self._signatures[workspace] = version
+
+    def _relevance(self, task_text: str, skill: LearnedSkill) -> int:
+        wanted = self._wanted_tokens.setdefault(task_text, _tokens(task_text))
+        return len(wanted & self._skill_tokens.get(skill.id, frozenset()))
 
     def link(
         self, workspace: str, source_id: str, target_id: str, kind: SkillEdgeKind
@@ -59,11 +77,11 @@ class SkillGraphService:
         self, workspace: str, task_text: str, *, limit: int = 3
     ) -> list[SkillRecommendation]:
         self.sync_workspace(workspace)
-        active = self.learned.repo.list(workspace, LearnedSkillStatus.ACTIVE)
+        active = self._active.get(workspace, [])
         baseline = sorted(
             active,
             key=lambda skill: (
-                skill.relevance_to(task_text),
+                self._relevance(task_text, skill),
                 skill.fitness.finding_rate,
                 skill.updated_at,
             ),
@@ -75,13 +93,15 @@ class SkillGraphService:
             workspace, [skill.id for skill in baseline]
         ):
             return [
-                SkillRecommendation(skill=skill, score=float(skill.relevance_to(task_text)))
+                SkillRecommendation(
+                    skill=skill, score=float(self._relevance(task_text, skill))
+                )
                 for skill in baseline[: max(1, min(limit, 20))]
             ]
 
         base = {
             skill.id: (
-                float(skill.relevance_to(task_text))
+                float(self._relevance(task_text, skill))
                 + skill.fitness.finding_rate
                 + self._recency(skill)
                 + self._embedding(task_text, skill)
@@ -123,7 +143,7 @@ class SkillGraphService:
             baseline,
             key=lambda skill: (
                 base[skill.id] + activation.get(skill.id, 0.0),
-                skill.relevance_to(task_text),
+                self._relevance(task_text, skill),
                 skill.fitness.finding_rate,
                 skill.updated_at,
             ),
