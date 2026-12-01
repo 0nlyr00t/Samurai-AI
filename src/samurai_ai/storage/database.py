@@ -961,6 +961,49 @@ CREATE UNIQUE INDEX IF NOT EXISTS learned_skills_identity
 ON learned_skills(workspace, sha256);
 """
 
+_MIGRATION_34 = """
+CREATE TABLE IF NOT EXISTS skill_nodes (
+    id TEXT PRIMARY KEY,
+    workspace TEXT NOT NULL,
+    status TEXT NOT NULL,
+    evidence TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS skill_nodes_workspace
+ON skill_nodes(workspace, status, id);
+
+CREATE TABLE IF NOT EXISTS skill_edges (
+    id TEXT PRIMARY KEY,
+    workspace TEXT NOT NULL,
+    source_id TEXT NOT NULL REFERENCES skill_nodes(id) ON DELETE CASCADE,
+    target_id TEXT NOT NULL REFERENCES skill_nodes(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    weight REAL NOT NULL CHECK(weight >= 0 AND weight <= 1),
+    success_count INTEGER NOT NULL DEFAULT 0,
+    failure_count INTEGER NOT NULL DEFAULT 0,
+    last_used_at TEXT,
+    updated_at TEXT NOT NULL,
+    UNIQUE(workspace, source_id, target_id, kind)
+);
+
+CREATE INDEX IF NOT EXISTS skill_edges_workspace
+ON skill_edges(workspace, source_id, target_id, kind);
+
+CREATE TABLE IF NOT EXISTS skill_outcomes (
+    id TEXT PRIMARY KEY,
+    workspace TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    skill_id TEXT NOT NULL REFERENCES skill_nodes(id) ON DELETE CASCADE,
+    success INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(workspace, run_id, skill_id)
+);
+
+CREATE INDEX IF NOT EXISTS skill_outcomes_workspace
+ON skill_outcomes(workspace, run_id, skill_id);
+"""
+
 _MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, _MIGRATION_1),
     (2, _MIGRATION_2),
@@ -995,6 +1038,7 @@ _MIGRATIONS: tuple[tuple[int, str], ...] = (
     (31, _MIGRATION_31),
     (32, _MIGRATION_32),
     (33, _MIGRATION_33),
+    (34, _MIGRATION_34),
 )
 
 
