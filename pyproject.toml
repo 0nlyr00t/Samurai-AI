@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "samurai-ai"
-version = "0.15.0"
+version = "0.16.0"
 description = "An attacking harness for AI agents: reconnaissance, scanning, exploitation, and remote access"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
