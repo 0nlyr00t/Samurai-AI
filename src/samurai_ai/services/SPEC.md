@@ -34,5 +34,7 @@ evidence и model calls при default retrieval.
 
 LearnedSkillService и evidence stores остаются владельцами содержимого и вердиктов.
 SkillGraph хранит только routing state в `skill_nodes`, `skill_edges`,
-`skill_outcomes`. Embeddings — optional extension, не dependency и не fallback.
+`skill_outcomes`. AgentOrchestrator опционально использует graph prompt вместо
+baseline и атрибутирует injected skills по agent.run.start; без graph старое
+поведение сохраняется. Embeddings — optional extension, не dependency и не fallback.
 PyTorch, cross-workspace sharing и policy learning не входят в первую версию.

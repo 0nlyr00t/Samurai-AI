@@ -8,7 +8,13 @@ from typing import Protocol
 
 from samurai_ai.domain.execution import ToolRunStatus
 from samurai_ai.domain.kernel import Finding
-from samurai_ai.domain.learned_skills import LearnedSkill, LearnedSkillStatus
+from samurai_ai.domain.learned_skills import (
+    DIGEST_MAX_SKILLS,
+    PROMPT_MAX_CHARS,
+    LearnedSkill,
+    LearnedSkillMode,
+    LearnedSkillStatus,
+)
 from samurai_ai.domain.operations import OperationEvent
 from samurai_ai.domain.skillgraph import SkillEdgeKind, SkillOutcome, SkillRecommendation
 from samurai_ai.services.learned_skills import CONFIRMED, LearnedSkillService
@@ -131,6 +137,36 @@ class SkillGraphService:
             )
             for skill in ranked[: max(1, min(limit, 20))]
         ]
+
+    def prompt_fragment(
+        self, workspace: str, task_text: str = ""
+    ) -> tuple[str, tuple[str, ...]]:
+        """Top-k graph-routed skills in the existing evidence-gated format."""
+        if self.learned.mode() is not LearnedSkillMode.INJECT:
+            return "", ()
+        ranked = self.route(workspace, task_text, limit=DIGEST_MAX_SKILLS)
+        if not ranked:
+            return "", ()
+        redactor = self.learned._redactor()
+        parts: list[str] = []
+        ids: list[str] = []
+        for recommendation in ranked:
+            skill = recommendation.skill
+            body = skill.body
+            if len(body) > PROMPT_MAX_CHARS:
+                body = body[:PROMPT_MAX_CHARS] + "…"
+            activation = (
+                f"\nActivated by: {', '.join(recommendation.activated_by)}"
+                if recommendation.activated_by
+                else ""
+            )
+            parts.append(
+                f"### Learned skill: {skill.title}\n"
+                f"When: {redactor.redact(skill.cue).text}{activation}\n"
+                f"{redactor.redact(body).text}"
+            )
+            ids.append(skill.id)
+        return "\n\n".join(parts), tuple(ids)
 
     def record_observed_outcome(
         self,

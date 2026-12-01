@@ -83,6 +83,7 @@ from samurai_ai.services.questions import (
     OperatorQuestionError,
     OperatorQuestionService,
 )
+from samurai_ai.services.skillgraph import SkillGraphService
 from samurai_ai.services.skills import SkillService
 from samurai_ai.storage.agents import AgentRunRepository, RunCheckpointRepository
 
@@ -304,6 +305,7 @@ class AgentOrchestrator:
         memory: CampaignMemoryService | None = None,
         skills: SkillService | None = None,
         learned_skills: LearnedSkillService | None = None,
+        skill_graph: SkillGraphService | None = None,
         genes: GeneService | None = None,
         impact: ImpactService | None = None,
         questions: OperatorQuestionService | None = None,
@@ -320,6 +322,7 @@ class AgentOrchestrator:
         self.memory = memory
         self.skills = skills
         self.learned_skills = learned_skills
+        self.skill_graph = skill_graph
         self.genes = genes
         self.impact = impact
         self.questions = questions
@@ -504,6 +507,7 @@ class AgentOrchestrator:
         """
         status = self._task_status(operation_id, run.task_id)
         if status is TaskStatus.DONE:
+            self._record_graph_outcome(run)
             run.finish(AgentRunStatus.COMPLETED)
             self.runs.finish(run)
             self._append(
@@ -520,6 +524,51 @@ class AgentOrchestrator:
             else f"task {run.task_id} not closed (still {reached})"
         )
         self._finish_failed(run, AgentRunStatus.FAILED, reason)
+
+    def _record_graph_outcome(self, run: AgentRun) -> None:
+        """Attribute the persisted run verdict to the graph-injected skills."""
+        if self.skill_graph is None or self.learned_skills is None or run.workspace is None:
+            return
+        try:
+            events = self.operations.events(run.operation_id)
+            start = next(
+                (
+                    event
+                    for event in events
+                    if event.event_type == "agent.run.start"
+                    and event.payload.get("run_id") == run.id
+                ),
+                None,
+            )
+            if start is None:
+                return
+            skill_ids = tuple(str(item) for item in start.payload.get("learned_skill_ids", []))
+            if not skill_ids:
+                return
+            candidates = [
+                item
+                for item in self.learned_skills.tool_runs.list_runs(run.operation_id)
+                if item.task_id == run.task_id and item.created_at >= run.created_at
+            ]
+            if not candidates:
+                return
+            tool_run = candidates[-1]
+            finding = None
+            for event in events:
+                if event.event_type != "agent.step":
+                    continue
+                finding_id = event.payload.get("finding_id")
+                if not finding_id:
+                    continue
+                candidate = self.kernel.get_finding_by_id(str(finding_id))
+                if candidate.status.value in {"validated", "reported"}:
+                    finding = candidate
+            for skill_id in skill_ids:
+                self.skill_graph.record_observed_outcome(
+                    run.workspace, tool_run.id, skill_id, finding=finding
+                )
+        except Exception:  # noqa: BLE001 - learning must never change the run verdict
+            return
 
     def _learn_from_run(
         self,
@@ -650,7 +699,12 @@ class AgentOrchestrator:
                 )
         if workspace is not None and self.learned_skills is not None:
             try:
-                learned, learned_ids = self.learned_skills.prompt_fragment(workspace, task_text)
+                if self.skill_graph is not None:
+                    learned, learned_ids = self.skill_graph.prompt_fragment(workspace, task_text)
+                else:
+                    learned, learned_ids = self.learned_skills.prompt_fragment(
+                        workspace, task_text
+                    )
             except Exception:  # noqa: BLE001 - learned skills must never block a run
                 learned, learned_ids = "", ()
             if learned:
@@ -1611,6 +1665,7 @@ class AgentOrchestrator:
         )
 
     def _finish_failed(self, run: AgentRun, status: AgentRunStatus, reason: str) -> None:
+        self._record_graph_outcome(run)
         if run.status is AgentRunStatus.RUNNING:
             run.finish(status)
             self.runs.finish(run)

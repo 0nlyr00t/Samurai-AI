@@ -124,6 +124,7 @@ from samurai_ai.services.recovery import (
 from samurai_ai.services.redteam import RedTeamService
 from samurai_ai.services.reports import ReportService
 from samurai_ai.services.settings import InvalidLocaleError, SettingsService
+from samurai_ai.services.skillgraph import SkillGraphService
 from samurai_ai.services.skills import SkillService
 from samurai_ai.services.swarm import SwarmService
 from samurai_ai.services.teamwork import TeamworkService
@@ -158,6 +159,7 @@ from samurai_ai.storage.recovery import RecoveryConflictError, RecoveryRepositor
 from samurai_ai.storage.redteam import RedTeamConflictError, RedTeamRepository
 from samurai_ai.storage.reports import ReportRepository
 from samurai_ai.storage.skill_gaps import SkillGapRepository
+from samurai_ai.storage.skillgraph import SkillGraphRepository
 from samurai_ai.storage.skills import SkillRepository
 from samurai_ai.storage.swarm import SwarmRunRepository
 from samurai_ai.storage.teamwork import TeamworkRepository
@@ -944,6 +946,7 @@ def _make_services(
     )
     questions = OperatorQuestionService(operations, QuestionRepository(database))
     ctf = CtfService(operations, kernel, CtfRepository(database), vault)
+    skill_graph = SkillGraphService(learned_skill_service, SkillGraphRepository(database))
     agents = AgentOrchestrator(
         models,
         kernel,
@@ -954,6 +957,7 @@ def _make_services(
         memory=memory_service,
         skills=skill_service,
         learned_skills=learned_skill_service,
+        skill_graph=skill_graph,
         genes=GeneService(GeneStore(genes_path())),
         impact=ImpactService(operations, kernel),
         questions=questions,
