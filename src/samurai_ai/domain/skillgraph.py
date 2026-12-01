@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from samurai_ai.domain.learned_skills import LearnedSkillStatus
+from samurai_ai.domain.learned_skills import LearnedSkill, LearnedSkillStatus
 
 
 class SkillEdgeKind(StrEnum):
@@ -41,6 +41,14 @@ class SkillEdge(BaseModel):
     failure_count: int = Field(default=0, ge=0)
     last_used_at: datetime | None = None
     updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+
+class SkillRecommendation(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    skill: LearnedSkill
+    score: float
+    activated_by: tuple[str, ...] = ()
 
 
 class SkillOutcome(BaseModel):

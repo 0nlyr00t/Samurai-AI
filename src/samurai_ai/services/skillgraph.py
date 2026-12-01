@@ -1,0 +1,144 @@
+"""Hybrid learned-skill routing with bounded spreading activation."""
+
+from __future__ import annotations
+
+import math
+from datetime import UTC, datetime
+from typing import Protocol
+
+from samurai_ai.domain.learned_skills import LearnedSkill, LearnedSkillStatus
+from samurai_ai.domain.skillgraph import SkillEdgeKind, SkillRecommendation
+from samurai_ai.services.learned_skills import LearnedSkillService
+from samurai_ai.storage.skillgraph import SkillGraphRepository
+
+
+class EmbeddingProvider(Protocol):
+    def similarity(self, left: str, right: str) -> float: ...
+
+
+_MULTIPLIER = {
+    SkillEdgeKind.DEPENDENCY: 1.0,
+    SkillEdgeKind.SEQUENCE: 0.85,
+    SkillEdgeKind.EVIDENCE: 0.75,
+    SkillEdgeKind.SEMANTIC: 0.5,
+}
+
+
+class SkillGraphService:
+    def __init__(
+        self,
+        learned: LearnedSkillService,
+        graph: SkillGraphRepository,
+        *,
+        embeddings: EmbeddingProvider | None = None,
+    ) -> None:
+        self.learned = learned
+        self.graph = graph
+        self.embeddings = embeddings
+
+    def sync_workspace(self, workspace: str) -> None:
+        for skill in self.learned.all(workspace):
+            self.graph.upsert_node(skill)
+
+    def link(
+        self, workspace: str, source_id: str, target_id: str, kind: SkillEdgeKind
+    ) -> None:
+        self.sync_workspace(workspace)
+        self.graph.link(workspace, source_id, target_id, kind)
+
+    def route(
+        self, workspace: str, task_text: str, *, limit: int = 3
+    ) -> list[SkillRecommendation]:
+        self.sync_workspace(workspace)
+        active = self.learned.repo.list(workspace, LearnedSkillStatus.ACTIVE)
+        baseline = sorted(
+            active,
+            key=lambda skill: (
+                skill.relevance_to(task_text),
+                skill.fitness.finding_rate,
+                skill.updated_at,
+            ),
+            reverse=True,
+        )
+        if not baseline:
+            return []
+        if self.embeddings is None and not self.graph.neighbors(
+            workspace, [skill.id for skill in baseline]
+        ):
+            return [
+                SkillRecommendation(skill=skill, score=float(skill.relevance_to(task_text)))
+                for skill in baseline[: max(1, min(limit, 20))]
+            ]
+
+        base = {
+            skill.id: (
+                float(skill.relevance_to(task_text))
+                + skill.fitness.finding_rate
+                + self._recency(skill)
+                + self._embedding(task_text, skill)
+            )
+            for skill in baseline
+        }
+        activation: dict[str, float] = {}
+        activated_by: dict[str, tuple[str, ...]] = {}
+        frontier = set(base)
+        for _depth in range(2):
+            edges = self.graph.neighbors(workspace, sorted(frontier))
+            if not edges:
+                break
+            next_frontier: set[str] = set()
+            for edge in edges:
+                candidates = []
+                if edge.source_id in frontier:
+                    candidates.append((edge.source_id, edge.target_id))
+                if edge.target_id in frontier:
+                    candidates.append((edge.target_id, edge.source_id))
+                for parent, child in candidates:
+                    if child not in base:
+                        continue
+                    contribution = (
+                        activation.get(parent, base[parent])
+                        * edge.weight
+                        * _MULTIPLIER[edge.kind]
+                    )
+                    if contribution <= activation.get(child, 0.0):
+                        continue
+                    activation[child] = contribution
+                    activated_by[child] = (*activated_by.get(parent, ()), parent)
+                    next_frontier.add(child)
+            frontier = next_frontier
+            if not frontier:
+                break
+
+        ranked = sorted(
+            baseline,
+            key=lambda skill: (
+                base[skill.id] + activation.get(skill.id, 0.0),
+                skill.relevance_to(task_text),
+                skill.fitness.finding_rate,
+                skill.updated_at,
+            ),
+            reverse=True,
+        )
+        return [
+            SkillRecommendation(
+                skill=skill,
+                score=base[skill.id] + activation.get(skill.id, 0.0),
+                activated_by=activated_by.get(skill.id, ()),
+            )
+            for skill in ranked[: max(1, min(limit, 20))]
+        ]
+
+    def _embedding(self, task_text: str, skill: LearnedSkill) -> float:
+        if self.embeddings is None:
+            return 0.0
+        similarity = self.embeddings.similarity(task_text, f"{skill.cue} {skill.title}")
+        return 4.0 * max(0.0, min(1.0, similarity))
+
+    @staticmethod
+    def _recency(skill: LearnedSkill) -> float:
+        age_days = max(
+            0.0,
+            (datetime.now(UTC) - skill.updated_at).total_seconds() / 86400.0,
+        )
+        return math.exp(-age_days / 30.0)
