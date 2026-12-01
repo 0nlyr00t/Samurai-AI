@@ -6,9 +6,12 @@ import math
 from datetime import UTC, datetime
 from typing import Protocol
 
+from samurai_ai.domain.execution import ToolRunStatus
+from samurai_ai.domain.kernel import Finding
 from samurai_ai.domain.learned_skills import LearnedSkill, LearnedSkillStatus
-from samurai_ai.domain.skillgraph import SkillEdgeKind, SkillRecommendation
-from samurai_ai.services.learned_skills import LearnedSkillService
+from samurai_ai.domain.operations import OperationEvent
+from samurai_ai.domain.skillgraph import SkillEdgeKind, SkillOutcome, SkillRecommendation
+from samurai_ai.services.learned_skills import CONFIRMED, LearnedSkillService
 from samurai_ai.storage.skillgraph import SkillGraphRepository
 
 
@@ -128,6 +131,54 @@ class SkillGraphService:
             )
             for skill in ranked[: max(1, min(limit, 20))]
         ]
+
+    def record_observed_outcome(
+        self,
+        workspace: str,
+        run_id: str,
+        skill_id: str,
+        *,
+        finding: Finding | None = None,
+    ) -> bool:
+        """Strengthen or weaken associations only from persisted run evidence."""
+        run = self.learned.tool_runs.get_run(run_id)
+        if run is None:
+            return False
+        success = bool(
+            run.status is ToolRunStatus.COMPLETED
+            and finding is not None
+            and finding.operation_id == run.operation_id
+            and finding.status in CONFIRMED
+        )
+        failed = run.status in {
+            ToolRunStatus.FAILED,
+            ToolRunStatus.CANCELLED,
+            ToolRunStatus.TIMEOUT,
+            ToolRunStatus.UNKNOWN,
+        }
+        if not success and not failed:
+            return False
+        recorded = self.graph.record_outcome(
+            SkillOutcome(
+                workspace=workspace,
+                run_id=run_id,
+                skill_id=skill_id,
+                success=success,
+            )
+        )
+        if recorded:
+            self.learned.operations.repository.append_event(
+                OperationEvent(
+                    operation_id=run.operation_id,
+                    event_type="skillgraph.outcome",
+                    payload={
+                        "run_id": run_id,
+                        "skill_id": skill_id,
+                        "success": success,
+                    },
+                )
+            )
+        return recorded
 
     def _embedding(self, task_text: str, skill: LearnedSkill) -> float:
         if self.embeddings is None:

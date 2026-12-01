@@ -4,7 +4,7 @@ import json
 from datetime import UTC, datetime
 
 from samurai_ai.domain.learned_skills import LearnedSkill, LearnedSkillStatus
-from samurai_ai.domain.skillgraph import SkillEdge, SkillEdgeKind, SkillNode
+from samurai_ai.domain.skillgraph import SkillEdge, SkillEdgeKind, SkillNode, SkillOutcome
 from samurai_ai.storage.database import Database
 
 
@@ -120,6 +120,56 @@ class SkillGraphRepository:
                 tuple(params),
             ).fetchall()
         return [_edge(row) for row in rows]
+
+
+    def record_outcome(self, outcome: SkillOutcome) -> bool:
+        """Apply one observed run outcome atomically, exactly once."""
+        now = datetime.now(UTC).isoformat()
+        delta = 0.10 if outcome.success else -0.15
+        with self.database.transaction() as connection:
+            cursor = connection.execute(
+                """
+                INSERT INTO skill_outcomes(id, workspace, run_id, skill_id, success, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(workspace, run_id, skill_id) DO NOTHING
+                """,
+                (
+                    outcome.id,
+                    outcome.workspace,
+                    outcome.run_id,
+                    outcome.skill_id,
+                    int(outcome.success),
+                    now,
+                ),
+            )
+            if (cursor.rowcount or 0) == 0:
+                return False
+            edges = connection.execute(
+                """
+                SELECT id, weight, success_count, failure_count FROM skill_edges
+                WHERE workspace = ? AND (source_id = ? OR target_id = ?)
+                """,
+                (outcome.workspace, outcome.skill_id, outcome.skill_id),
+            ).fetchall()
+            for edge in edges:
+                weight = min(1.0, max(0.0, float(edge["weight"]) + delta))
+                connection.execute(
+                    """
+                    UPDATE skill_edges
+                    SET weight = ?, success_count = ?, failure_count = ?,
+                        last_used_at = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        weight,
+                        int(edge["success_count"]) + int(outcome.success),
+                        int(edge["failure_count"]) + int(not outcome.success),
+                        now,
+                        now,
+                        edge["id"],
+                    ),
+                )
+        return True
 
 
 def _node(row: object) -> SkillNode:
