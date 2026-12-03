@@ -35,7 +35,21 @@ class CommandProvider(Provider):
 
     def _help(self, spec: CommandSpec) -> str:
         group = self.app.translator.t(f"palette.group.{spec.group}")
-        return f"{group} · {self._describe(spec)}"
+        recent, frequent = self._usage()
+        badges: list[str] = []
+        if frequent.get(spec.name, 0) > 1:
+            badges.append(self.app.translator.t("palette.frequent"))
+        if spec.name in recent:
+            badges.append(self.app.translator.t("palette.recent"))
+        prefix = " · ".join([group, *badges])
+        return f"{prefix} · {self._describe(spec)}"
+
+    def _usage(self) -> tuple[dict[str, int], dict[str, int]]:
+        recent = {
+            name: index
+            for index, name in enumerate(self.app._command_recent)
+        }
+        return recent, dict(self.app._command_frequency)
 
     def _callback(self, spec: CommandSpec) -> Any:
         app = self.app
@@ -46,26 +60,44 @@ class CommandProvider(Provider):
         return run
 
     async def discover(self) -> Hits:
-        for group in GROUPS:
-            for spec in COMMANDS:
-                if spec.group != group:
-                    continue
-                yield DiscoveryHit(
-                    display=self._label(spec),
-                    command=self._callback(spec),
-                    text=spec.name,
-                    help=self._help(spec),
-                )
+        recent, frequent = self._usage()
+        group_order = {group: index for index, group in enumerate(GROUPS)}
+        ordered = sorted(
+            COMMANDS,
+            key=lambda spec: (
+                0 if spec.name in recent else 1,
+                recent.get(spec.name, len(self.app._command_recent) + 1),
+                -frequent.get(spec.name, 0),
+                group_order.get(spec.group, len(GROUPS)),
+                spec.name,
+            ),
+        )
+        for spec in ordered:
+            yield DiscoveryHit(
+                display=self._label(spec),
+                command=self._callback(spec),
+                text=spec.name,
+                help=self._help(spec),
+            )
 
     async def search(self, query: str) -> Hits:
         matcher = self.matcher(query)
+        recent, frequent = self._usage()
         scored: list[tuple[float, CommandSpec]] = []
         for spec in COMMANDS:
             haystack = f"{spec.name} {self._describe(spec)}"
             score = matcher.match(haystack)
             if score > 0:
                 scored.append((score, spec))
-        for score, spec in sorted(scored, key=lambda pair: -pair[0]):
+        for score, spec in sorted(
+            scored,
+            key=lambda pair: (
+                -pair[0],
+                -frequent.get(pair[1].name, 0),
+                recent.get(pair[1].name, len(self.app._command_recent) + 1),
+                pair[1].name,
+            ),
+        ):
             yield Hit(
                 score,
                 matcher.highlight(self._label(spec)),

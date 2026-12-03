@@ -15,6 +15,10 @@ class ModelError(ValueError):
     pass
 
 
+class ModelCallStopped(ModelError):
+    """Cancellation before a provider attempt; routers must not retry or fall back."""
+
+
 class ModelNotFoundError(LookupError):
     pass
 

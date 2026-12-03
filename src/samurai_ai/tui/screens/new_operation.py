@@ -16,6 +16,7 @@ class NewOperationScreen(ModalScreen[tuple[str, str, str] | None]):
     }
     #newop-dialog {
         width: 56;
+        max-width: 96%;
         height: auto;
         padding: 1 2;
         border: solid $accent-alt;

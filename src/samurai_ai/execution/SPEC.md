@@ -113,6 +113,11 @@ Run завершается только после recovery/closing и пров�
 как interrupted с причиной и предлагает новый run. Subagent получает результат,
 но не privileged `admin/sessions/c2` execution; эти вызовы принадлежат родителю.
 
+`CircuitBreakerOpenError` не становится model-correctable command rejection:
+orchestrator прекращает run с typed `process circuit open` причиной вместо нового
+planning round. Parent получает terminal handback; восстановление transport и
+повторное действие принадлежат оператору, а не cooldown timer.
+
 ## Независимая рецензия
 
 Reviewer — governed model consumer, а не execution authority: его заметки не

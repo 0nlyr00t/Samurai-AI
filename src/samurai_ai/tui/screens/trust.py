@@ -16,6 +16,7 @@ class TrustDirectoryScreen(ModalScreen[str | None]):
     }
     #trust-dialog {
         width: 72;
+        max-width: 96%;
         height: auto;
         padding: 1 2;
         border: solid $accent-alt;

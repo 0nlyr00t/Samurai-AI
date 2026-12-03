@@ -29,7 +29,7 @@ TUI and CLI. Local state and secrets. Docker sandboxes, scope enforcement, and a
 - **Works with your models:** OpenAI, Anthropic, Gemini, Ollama, and OpenAI-compatible endpoints.
 
 <p align="center">
-  <img src="src/samurai_ai/assets/samurai-demo.en.gif" width="1100" alt="Animated Samurai AI demo: the agent requests approval, runs a web probe, records evidence, and validates a finding">
+  <img src="src/samurai_ai/assets/samurai-demo.en.gif" width="1100" alt="Animated Samurai AI demo: model health and metadata, read-only scope, approval, Evidence Chain, keyboard copy, F2 usage, ASCII mode, and a validated report">
 </p>
 
 <p align="center">

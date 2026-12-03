@@ -17,6 +17,7 @@ from samurai_ai.agents.budgets import BudgetExceededError
 from samurai_ai.agents.provider import ChatResponse
 from samurai_ai.domain.models import (
     CapabilityError,
+    ModelCallStopped,
     ModelError,
     ModelNotFoundError,
     ProviderUnavailableError,
@@ -49,13 +50,16 @@ class ModelRouter:
         candidates: list[str],
         invoke: Callable[[str], Awaitable[ChatResponse]],
         on_fallback: Callable[[str, str, str], None],
+        should_stop: Callable[[], bool] | None = None,
     ) -> ChatResponse:
         if not candidates:
             raise ModelError("model router requires at least one candidate")
         last_error: Exception | None = None
         for index, model_id in enumerate(candidates):
+            if should_stop is not None and should_stop():
+                raise ModelCallStopped("model call stopped")
             try:
-                return await self._invoke_with_retries(model_id, invoke)
+                return await self._invoke_with_retries(model_id, invoke, should_stop)
             except BudgetExceededError:
                 raise
             except (CapabilityError, ModelNotFoundError) as exc:
@@ -70,6 +74,8 @@ class ModelRouter:
                 else:
                     reason = "unavailable"
             if index + 1 < len(candidates):
+                if should_stop is not None and should_stop():
+                    raise ModelCallStopped("model call stopped")
                 on_fallback(model_id, candidates[index + 1], reason)
         assert last_error is not None
         raise last_error
@@ -78,9 +84,12 @@ class ModelRouter:
         self,
         model_id: str,
         invoke: Callable[[str], Awaitable[ChatResponse]],
+        should_stop: Callable[[], bool] | None = None,
     ) -> ChatResponse:
         attempts = self.max_retries + 1
         for attempt in range(attempts):
+            if should_stop is not None and should_stop():
+                raise ModelCallStopped("model call stopped")
             try:
                 return await invoke(model_id)
             except ProviderUnavailableError as exc:

@@ -61,6 +61,18 @@ def render_hints(
     shell_running: bool = False,
 ) -> str:
     """Render the useful keys for one context, localized and width-bounded."""
+    if context == "scope":
+        parts = [
+            f"{key} {translate(label_key)}"
+            for key, label_key in (
+                ("Enter", "hint.scope-details"),
+                ("x", "hint.scope-toggle"),
+                ("e", "hint.scope-edit"),
+                ("a", "hint.scope-add"),
+                ("Del", "hint.scope-remove"),
+            )
+        ]
+        return _fit(parts, width)
     if context == "modal":
         parts = [
             f"{keys.display_key(key)} {translate(label_key)}"

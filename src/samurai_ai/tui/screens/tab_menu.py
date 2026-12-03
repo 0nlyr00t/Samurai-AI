@@ -27,6 +27,7 @@ class TabMenuScreen(ModalScreen[str | None]):
     }
     #tabmenu-dialog {
         width: 48;
+        max-width: 96%;
         height: auto;
         padding: 1 2;
         border: solid $accent;

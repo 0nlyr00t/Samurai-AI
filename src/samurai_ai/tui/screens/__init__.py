@@ -10,6 +10,7 @@ from samurai_ai.tui.screens.inspector import InspectorScreen, Section
 from samurai_ai.tui.screens.key_capture import KeyCaptureScreen
 from samurai_ai.tui.screens.language import LanguagePromptScreen
 from samurai_ai.tui.screens.model_picker import (
+    MODEL_BACK,
     REASONING_LEVELS,
     ModelPickerScreen,
 )
@@ -29,6 +30,7 @@ __all__ = [
     "SessionDetailScreen",
     "SessionsScreen",
     "CUSTOM_ID",
+    "MODEL_BACK",
     "REASONING_LEVELS",
     "AccessPromptScreen",
     "ArgumentScreen",

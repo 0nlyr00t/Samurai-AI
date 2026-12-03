@@ -31,6 +31,7 @@ class ScopeAskScreen(ModalScreen[bool]):
     }
     #scope-ask {
         width: 78;
+        max-width: 96%;
         height: auto;
         margin-top: 2;
         padding: 1 2;

@@ -9,7 +9,8 @@ widgets on its own, so the block journal needs no selection overlay — a plain
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any, cast
 
 from rich.markdown import Markdown as RichMarkdown
 from rich.segment import Segment
@@ -22,6 +23,8 @@ from textual.content import Content
 from textual.geometry import Offset
 from textual.selection import Selection
 from textual.widgets import Markdown, Static
+
+from samurai_ai.tui.clipboard import ClipboardApp
 
 if TYPE_CHECKING:
     from textual.app import ComposeResult
@@ -176,6 +179,7 @@ class ToolHeader(SelectableBlock, can_focus=True):
 
     BINDINGS = [
         Binding("enter", "toggle_body", show=False),
+        Binding("c", "copy_block", show=False),
         Binding("pagedown", "next_page", show=False),
         Binding("pageup", "previous_page", show=False),
     ]
@@ -193,6 +197,11 @@ class ToolHeader(SelectableBlock, can_focus=True):
         block = self.parent
         if isinstance(block, ToolBlock):
             block.toggle()
+
+    def action_copy_block(self) -> None:
+        block = self.parent
+        if isinstance(block, ToolBlock):
+            block.copy_to_clipboard()
 
     def action_next_page(self) -> None:
         block = self.parent
@@ -273,8 +282,10 @@ class ToolBlock(Vertical):
         failed: bool = False,
         body_style: str = "",
         expanded: bool | None = None,
+        run_id: str | None = None,
     ) -> None:
         super().__init__()
+        self.run_id = run_id
         self._title = title
         self._body = body
         self._failed = failed
@@ -282,6 +293,12 @@ class ToolBlock(Vertical):
         # collapsed by default, failures included — the header already says why
         self.expanded = bool(expanded)
         self._page = 0
+
+    def copy_to_clipboard(self) -> None:
+        """Copy the source run command when known, else the visible block body."""
+        fallback = "\n".join(self._body) or str(self._title)
+        app = cast("ClipboardApp", self.app)
+        app.action_copy_block(self.run_id, fallback)
 
     def compose(self) -> ComposeResult:
         yield ToolHeader(self._render_title())
@@ -442,6 +459,7 @@ class BlockJournal(VerticalScroll, can_focus=False):
         #: written in that window started a second, orphaned block
         self._last_stream: StreamBlock | None = None
         self._follow_scheduled = False
+        self.follow_changed: Callable[[bool], None] | None = None
 
     # -- RichLog-compatible surface -------------------------------------
 
@@ -495,9 +513,10 @@ class BlockJournal(VerticalScroll, can_focus=False):
         failed: bool = False,
         body_style: str = "",
         expanded: bool | None = None,
+        run_id: str | None = None,
     ) -> ToolBlock:
         block = ToolBlock(
-            title, body, failed=failed, body_style=body_style, expanded=expanded
+            title, body, failed=failed, body_style=body_style, expanded=expanded, run_id=run_id
         )
         self.tool_blocks.append(block)
         self._mount(block)
@@ -553,7 +572,7 @@ class BlockJournal(VerticalScroll, can_focus=False):
         block = self.last_notice()
         if block is None:
             return None
-        self._follow = False
+        self._set_follow(False)
         self.call_after_refresh(lambda: self.scroll_to_widget(block, animate=False))
         return block
 
@@ -592,15 +611,22 @@ class BlockJournal(VerticalScroll, can_focus=False):
 
     def toggle_follow(self) -> bool:
         """Flip follow mode; returns the new state."""
-        self._follow = not self.follow
+        self._set_follow(not self.follow)
         if self._follow:
             self.content_changed()
         return self._follow
 
     def follow_end(self) -> None:
         """Jump to the tail and turn follow back on."""
-        self._follow = True
+        self._set_follow(True)
         self.content_changed()
+
+    def _set_follow(self, enabled: bool) -> None:
+        if self.follow == enabled:
+            return
+        self._follow = enabled
+        if self.follow_changed is not None:
+            self.follow_changed(enabled)
 
     def watch_scroll_y(self, old: float, new: float) -> None:
         """Follow the tail again once scrolled to the bottom; stop while reading up.
@@ -611,6 +637,6 @@ class BlockJournal(VerticalScroll, can_focus=False):
         """
         super().watch_scroll_y(old, new)
         try:
-            self._follow = new >= self.max_scroll_y - 1
+            self._set_follow(new >= self.max_scroll_y - 1)
         except Exception:  # noqa: BLE001 - a scroll update must never raise
             pass

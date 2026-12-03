@@ -2,7 +2,7 @@
 
     uv run python ops/demo_gif.py --lang en
 
-The operation, evidence, finding and report are real service objects in a
+The operation, models, evidence, finding and report are real service objects in a
 throwaway directory. No model, network, Docker or live target is used. Every
 frame comes from Textual's ``export_screenshot``; ffmpeg only assembles them.
 Requires ``rsvg-convert`` and ``ffmpeg`` on PATH.
@@ -71,20 +71,24 @@ def build_stack(database: Path, home: Path, language: str) -> tuple[tuple[Any, .
 
 
 async def render_frames(language: str, directory: Path) -> list[Frame]:
-    """Play a deterministic story and retain each meaningful screen."""
+    """Play the current interface, including Evidence Chain and keyboard paths."""
     from textual.widgets import Input
 
     from samurai_ai.domain.execution import ToolRun, ToolRunStatus
     from samurai_ai.domain.kernel import ArtifactKind, FindingSeverity, RiskClass
     from samurai_ai.domain.operations import OperationEvent, OperationStatus
     from samurai_ai.domain.reports import ReportFormat
+    from samurai_ai.tui.journal import ToolHeader
 
     services, operation = build_stack(directory / "demo.db", directory / "home", language)
     operations, kernel, settings = services[0], services[1], services[2]
     reports = services[10]
     settings.set_locale(language)
     settings.set_value("tui.trusted_dirs", json.dumps([str(Path.cwd())]))
+    settings.set_value("model.default", "openai/gpt-4o@v1")
+    services[5].add("openai-api-key", "demo-not-a-secret")
     app = build_app(services, operation.id)
+    app.theme = "samurai"
     app.title = "Samurai AI"
     app.sub_title = ""
     frames: list[Frame] = []
@@ -103,7 +107,31 @@ async def render_frames(language: str, directory: Path) -> list[Frame]:
         app._write_line("[operation] Juice Shop · local lab")
         app._write_line("[scope] juice-shop.local:3000 · everything else denied")
         app._write_line("[plan] 3 tasks · approved")
-        await capture(pilot, "scope", 1.3)
+        await capture(pilot, "setup", 1.0)
+
+        app.models.discover_models = lambda _provider_id: []  # type: ignore[method-assign]
+        app.run_worker(app._open_model_picker("openai"), exclusive=True)
+        await app.workers.wait_for_complete()
+        await capture(pilot, "model-metadata", 1.4)
+        await pilot.press("enter")
+        await pilot.pause()
+
+        await app._open_connect()
+        await capture(pilot, "provider-health", 1.2)
+        await pilot.press("escape")
+        await pilot.pause()
+
+        app._switch_view("view-ops")
+        await capture(pilot, "plan", 1.0)
+
+        app._switch_view("view-scope")
+        await pilot.press("enter")
+        await capture(pilot, "scope-read-only", 1.3)
+        await pilot.press("escape")
+        await pilot.press("x")
+        await pilot.pause()
+        app._scope_edit(add=["juice-shop.local"])
+        assert not app.operation or not app.operation.scope.excludes
 
         command_input = app.query_one("#command-input", Input)
         typing = (("typing-1", 14), ("typing-2", 31), ("typing-3", len(COMMAND[language])))
@@ -113,7 +141,7 @@ async def render_frames(language: str, directory: Path) -> list[Frame]:
         command_input.value = ""
         app._write_user_message(COMMAND[language])
         app._write_line("[agent] I will fetch one in-scope page and preserve the response.")
-        await capture(pilot, "proposal", 0.8)
+        await capture(pilot, "proposal", 0.7)
 
         approval = kernel.request_approval(
             operation.id,
@@ -125,9 +153,8 @@ async def render_frames(language: str, directory: Path) -> list[Frame]:
             "◆ Approval required · R2", "approval", approval.id, "research.read · review"
         )
         app._refresh_chrome()
-        await capture(pilot, "approval-journal", 0.9)
         app._inspect_full("approval", approval.id)
-        await capture(pilot, "approval-detail", 1.5)
+        await capture(pilot, "approval-detail", 1.3)
 
         kernel.approve(approval.id, decided_by="operator")
         await pilot.press("escape")
@@ -164,7 +191,7 @@ async def render_frames(language: str, directory: Path) -> list[Frame]:
             task_id="step1",
         )
         app._refresh_chrome()
-        await capture(pilot, "evidence", 1.4)
+        await capture(pilot, "evidence", 1.2)
 
         finding = kernel.create_finding(
             operation.id,
@@ -180,19 +207,34 @@ async def render_frames(language: str, directory: Path) -> list[Frame]:
             ref=finding.id,
             label="open finding",
         )
-        await capture(pilot, "candidate", 1.1)
+        await capture(pilot, "candidate", 1.0)
+        app._switch_view("view-bounty")
+        await capture(pilot, "evidence-view", 1.1)
         app._show_finding_detail(finding.id)
-        await capture(pilot, "finding-detail", 1.5)
+        await capture(pilot, "finding-detail", 1.4)
 
         kernel.validate_finding(finding.id)
         await pilot.press("escape")
         app._write_line(f"[finding] {finding.id} · validated · evidence={artifact.id[:12]}…")
         kernel.complete_task(operation.id, "step1")
-        for task_id in ("step2", "step3"):
-            kernel.start_task(operation.id, task_id)
-            kernel.complete_task(operation.id, task_id, force=True)
         app._refresh_chrome()
-        await capture(pilot, "validated", 0.9)
+        await capture(pilot, "validated-next-action", 1.0)
+
+        await pilot.press("f2")
+        await capture(pilot, "status-usage", 1.3)
+        await pilot.press("escape")
+        app._show_more_views()
+        await capture(pilot, "more-views", 1.0)
+        await pilot.press("escape")
+
+        app._switch_view("journal")
+        app.query_one(ToolHeader).focus()
+        await pilot.press("c")
+        await capture(pilot, "keyboard-copy", 0.9)
+
+        app._handle_command("/ascii")
+        await capture(pilot, "ascii-evidence-rail", 1.2)
+        app._handle_command("/ascii")
 
         for status in (
             OperationStatus.PLANNING,
@@ -201,6 +243,9 @@ async def render_frames(language: str, directory: Path) -> list[Frame]:
             OperationStatus.VERIFICATION,
         ):
             operations.transition(operation.id, status)
+        for task_id in ("step2", "step3"):
+            kernel.start_task(operation.id, task_id)
+            kernel.complete_task(operation.id, task_id, force=True)
         report = reports.generate(operation.id, format=ReportFormat.MARKDOWN)
         app.operation = operations.get(operation.id)
         app._show_reports()
@@ -208,7 +253,7 @@ async def render_frames(language: str, directory: Path) -> list[Frame]:
             f"✓ Report ready · Markdown · 1 validated finding · sha256 {report.sha256[:12]}…"
         )
         app._refresh_chrome()
-        await capture(pilot, "report", 2.7)
+        await capture(pilot, "report", 2.4)
         await pilot.press("ctrl+c")
 
     report_path = Path(reports.reports.report_root) / operation.id / f"{report.id}.md"
@@ -236,7 +281,6 @@ def encode(frames: list[Frame], output: Path, width: int, fps: int) -> None:
         )
         rasterized.append((png, duration))
         timeline.extend((f"file '{png.as_posix()}'", f"duration {duration:.2f}"))
-    # The concat demuxer ignores the final duration without a repeated last file.
     timeline.append(f"file '{rasterized[-1][0].as_posix()}'")
     concat = frames[0][0].parent / "timeline.txt"
     concat.write_text("\n".join(timeline) + "\n", encoding="utf-8")
