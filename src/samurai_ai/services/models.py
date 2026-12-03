@@ -129,7 +129,10 @@ class ModelService:
     def default_model(self) -> str | None:
         if self.settings is None:
             return None
-        return self.settings.get_setting("model.default")
+        value = self.settings.get_setting("model.default")
+        if value is None:
+            return None
+        return value.strip() or None
 
     def default_reasoning_effort(self) -> str | None:
         if self.settings is None:
@@ -162,6 +165,31 @@ class ModelService:
     def remove_endpoint(self, endpoint_id: str) -> None:
         if self.endpoints is None or not self.endpoints.delete(endpoint_id):
             raise ModelNotFoundError(f"model endpoint not found: {endpoint_id}")
+
+    def remove_endpoint_cascade(
+        self,
+        endpoint_id: str,
+        *,
+        repair_default: bool = False,
+        replacement: str | None = None,
+    ) -> None:
+        """Atomically remove custom models/endpoint and repair the persisted default."""
+        if self.endpoints is None:
+            raise ModelError("model endpoint persistence is not configured")
+        if repair_default and self.settings is None:
+            raise ModelError("model settings persistence is not configured")
+        if repair_default and replacement:
+            replacement_model, provider = self.resolve_model(replacement)
+            if provider.id == endpoint_id:
+                raise ModelError("replacement model must belong to another provider")
+            replacement = replacement_model.id
+        with self.endpoints.database.transaction():
+            if self.custom_models is not None:
+                for model in self.custom_models.list_all(endpoint_id):
+                    self.remove_model(model.id)
+            self.remove_endpoint(endpoint_id)
+            if repair_default and self.settings is not None:
+                self.settings.set_setting("model.default", replacement or "")
 
     def add_model(
         self,
@@ -232,7 +260,21 @@ class ModelService:
 
     def discover_models(self, provider_id: str) -> list[ModelDefinition]:
         provider = self.registry.get_provider(provider_id)
-        impl = self._build_provider(provider)
+        return self._discover_provider_models(provider, self._build_provider(provider))
+
+    def discover_endpoint(
+        self, provider: ProviderDefinition, api_key: str | None = None
+    ) -> list[ModelDefinition]:
+        """Discover an unsaved draft; an existing secret stays in the vault."""
+        if api_key is None and provider.secret_name:
+            impl = self._build_provider(provider)
+        else:
+            impl = self._make_provider(provider, api_key)
+        return self._discover_provider_models(provider, impl)
+
+    def _discover_provider_models(
+        self, provider: ProviderDefinition, impl: ProviderImpl
+    ) -> list[ModelDefinition]:
         if provider.api_family is ApiFamily.OLLAMA:
             discovered: list[ModelDefinition] = asyncio.run(impl.list_models())
             return discovered
@@ -317,6 +359,7 @@ class ModelService:
         extra_payload: dict[str, Any] | None = None,
         on_token: Callable[[str], None] | None = None,
         should_stop: Callable[[], bool] | None = None,
+        should_cancel: Callable[[], bool] | None = None,
         on_tool_delta: Callable[[ToolCallDelta], None] | None = None,
     ) -> ChatResponse:
         operation = self.operations.get(operation_id)
@@ -387,7 +430,11 @@ class ModelService:
         # primitive held on this worker thread, so a waiting caller blocks its
         # own thread, never the TUI event loop.
         with self._operation_gate(operation_id):
-            response = asyncio.run(active_router.complete(candidates, invoke, on_fallback))
+            response = asyncio.run(
+                active_router.complete(
+                    candidates, invoke, on_fallback, should_stop=should_cancel
+                )
+            )
         used_model, used_provider = self._resolve_model(response.model_id)
         payload: dict[str, Any] = {
             "model_id": response.model_id,

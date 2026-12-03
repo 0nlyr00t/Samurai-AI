@@ -21,7 +21,7 @@ _SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
         ("input-enter", "input-ctrlp", "input-help", "input-history", "input-shell"),
     ),
     ("help.section.streaming", ("stream-steer", "stream-stop")),
-    ("help.section.panels", ("panel-keys", "panel-esc", "panel-expand")),
+    ("help.section.panels", ("panel-keys", "panel-esc", "panel-expand", "panel-copy")),
     ("help.section.boards", ("board-open", "board-actions", "board-filter")),
 )
 
@@ -77,10 +77,13 @@ class HelpScreen(ModalScreen[None]):
         Binding("pageup", "page_up", show=False, priority=True),
     ]
 
-    def __init__(self, translator: Translator, keymap: dict[str, str]) -> None:
+    def __init__(
+        self, translator: Translator, keymap: dict[str, str], *, context: str = "idle"
+    ) -> None:
         super().__init__()
         self.translator = translator
         self.keymap = keymap
+        self.context = context
 
     def _label(self, line: str) -> str:
         """Board keys come from the live map, so the sheet never lies."""
@@ -92,10 +95,35 @@ class HelpScreen(ModalScreen[None]):
             findings=display_key(self.keymap.get("open_finding_board", "ctrl+f")),
         )
 
+    def _context_labels(self) -> list[str]:
+        if self.context == "scope":
+            return [
+                self.translator.t(
+                    "help.current-scope",
+                    details=self.translator.t("hint.scope-details"),
+                    toggle=self.translator.t("hint.scope-toggle"),
+                    edit=self.translator.t("hint.scope-edit"),
+                    add=self.translator.t("hint.scope-add"),
+                    remove=self.translator.t("hint.scope-remove"),
+                )
+            ]
+        if self.context == "running":
+            return [self._label("stream-steer"), self._label("stream-stop")]
+        return [
+            self.translator.t(
+                "help.current-idle",
+                status=display_key(self.keymap.get("show_status_inspector", "f2")),
+                next_action=display_key(self.keymap.get("next_action", "ctrl+y")),
+            )
+        ]
+
     def compose(self) -> ComposeResult:
         with Vertical(id="help-dialog"):
             yield Static(self.translator.t("help.title"), id="help-title")
             with VerticalScroll(id="help-body"):
+                yield Static(self.translator.t("help.section.current"), classes="help-section")
+                for line in self._context_labels():
+                    yield Static(line, classes="help-line")
                 for section_key, lines in _SECTIONS:
                     yield Static(self.translator.t(section_key), classes="help-section")
                     for line in lines:

@@ -80,6 +80,7 @@ from samurai_ai.domain.kernel import (
 from samurai_ai.domain.memory import MAX_MEMORY_TITLE_CHARS, MemoryKind
 from samurai_ai.domain.models import (
     ApiFamily,
+    ModelCallStopped,
     ModelCapability,
     ModelError,
     ModelNotFoundError,
@@ -109,6 +110,7 @@ from samurai_ai.domain.stream_rules import (
 from samurai_ai.domain.swarm import AgentSpecialization
 from samurai_ai.domain.traffic import TrafficError
 from samurai_ai.domain.workload import is_document_objective
+from samurai_ai.execution import CircuitBreakerOpenError
 from samurai_ai.execution.native import MissingBinaryError
 from samurai_ai.i18n import Translator
 from samurai_ai.services import goal_judge, title_smith
@@ -120,6 +122,9 @@ from samurai_ai.services.memory import CampaignMemoryService
 from samurai_ai.services.tool_digest import summarize_for_model
 from samurai_ai.services.vault import VaultService
 from samurai_ai.services.work_ledger import WorkLedger
+from samurai_ai.tui import keys
+from samurai_ai.tui.clipboard import ClipboardResult
+from samurai_ai.tui.code_blocks import code_blocks
 from samurai_ai.tui.journal import (
     BlockJournal,
     ToolBlock,
@@ -128,7 +133,7 @@ from samurai_ai.tui.journal import (
     format_duration,
 )
 from samurai_ai.tui.progress import Stagnation, TerminalReason
-from samurai_ai.tui.screens import AccessPromptScreen
+from samurai_ai.tui.screens import AccessPromptScreen, PickerScreen
 from samurai_ai.tui.todo import parse_markdown_todo
 
 if TYPE_CHECKING:
@@ -199,6 +204,7 @@ _MAX_SETTLE_RETRIES = 2
 _MAX_FINALIZATION_CYCLES = 3
 
 _BLOCK_RECOVERY = {
+    "process_circuit_open": "check_transport",
     "stalled": "continue — a fresh angle or a narrower next step gets the run moving",
     "judge_continue": "say what the condition still needs, or continue the work",
     "judge_unavailable": "retry with /finalize resume",
@@ -489,6 +495,7 @@ class ChatController:
         service: OperationService
         kernel: KernelService
         settings: SettingsService
+        keymap: dict[str, str]
         execution: ToolExecutionService
         experiments: ExperimentService
         ctf: CtfService
@@ -545,6 +552,7 @@ class ChatController:
         _missing_binary_tools: set[str]
         _session_allowed_tools: set[str]
         _background_results: list[Message]
+        _transport_fault: str | None
         _process_block: list[str]
         _DIM_STYLE: str
         _last_ai_text: str | None
@@ -582,6 +590,12 @@ class ChatController:
         def _log_shadow_lessons(self) -> None: ...
         def _refresh_chrome(self) -> None: ...
         def copy_to_clipboard(self, text: str) -> None: ...
+        def copy_result(self, text: str) -> ClipboardResult: ...
+        _clipboard_result: ClipboardResult | None
+        def clipboard_status_text(self, result: ClipboardResult, chars: int) -> str: ...
+        def push_screen(
+            self, screen: Any, callback: Any = None, wait_for_dismiss: bool = False
+        ) -> Any: ...
         def query_one(self, *args: Any, **kwargs: Any) -> Any: ...
         def call_from_thread(self, callback: Any, *args: Any) -> Any: ...
         size: Any
@@ -591,6 +605,7 @@ class ChatController:
         def _active_chat_model(self) -> str | None: ...
         def _experiment_status_text(self, state: ExperimentState) -> str: ...
         def spawn_subagent(self, instruction: str, **kwargs: Any) -> Any: ...
+        def stop_subagent(self, run_id: str | None = None) -> bool: ...
         def _reusable_approval(self, tool_id: str) -> bool: ...
         def _drain_steering(self) -> None: ...
         def _count_goal_step(self) -> TerminalReason | None: ...
@@ -652,11 +667,22 @@ class ChatController:
         """The queued rows above the input; hidden again once the queue empties."""
         bar = self.query_one("#queue-bar", Static)
         operator = [item.text for item in self._steer_queue if item.from_operator]
-        if not operator:
+        journal = self.query_one("#journal", BlockJournal)
+        if not operator and journal.follow:
             bar.display = False
             bar.update("")
             return
         rows = Text()
+        if not journal.follow:
+            rows.append(
+                self.translator.t(
+                    "journal.follow-off-marker",
+                    binding=keys.display_key(self.keymap.get("toggle_follow", "end")),
+                ),
+                style=self.paint("accent"),
+            )
+            if operator:
+                rows.append("\n")
         for position, text in enumerate(operator):
             if position:
                 rows.append("\n")
@@ -2578,6 +2604,8 @@ class ChatController:
         try:
             reason = await self._chat_loop(text, model_id, approval_id)
         finally:
+            if self._transport_fault is not None:
+                await self._drain_process_circuit_results()
             if reason is TerminalReason.HALTED:
                 self._return_undelivered_steers()
             if self._stop_requested:
@@ -2612,6 +2640,22 @@ class ChatController:
             else:  # pragma: no cover - the mixin may be used standalone
                 self.query_one("#command-input", Input).focus()
 
+    async def _drain_process_circuit_results(self) -> None:
+        """Settle parked results before the terminal event, without model calls."""
+        tracked = getattr(self, "_subagent_wait", None)
+        if tracked is not None:
+            run_id, ready = tracked
+            if not ready.is_set():
+                self.stop_subagent(run_id)
+        while self._background_results or self._running_tools > 0:
+            if self._background_results:
+                self._drain_background()
+                continue
+            await asyncio.sleep(0.05)
+        if tracked is not None:
+            await ready.wait()
+            self._subagent_wait = None
+
     def request_stop(self) -> None:
         """Stop once the results are in and the hypotheses have been checked.
 
@@ -2639,6 +2683,8 @@ class ChatController:
                 operation_id, model_id, reasoning, tools, max_tokens, messages, silent=silent
             )
         for attempt in range(_MAX_GUARD_RETRIES + 1):
+            if self._transport_fault is not None:
+                return None
             matcher.begin_attempt()
             response = await self._request_model_completion(
                 operation_id,
@@ -2665,6 +2711,8 @@ class ChatController:
                 self._record_guard_matches(
                     evaluation.interrupts, "retry" if can_retry else "blocked"
                 )
+                if self._transport_fault is not None:
+                    return None
                 if not can_retry:
                     names = ", ".join(
                         dict.fromkeys(match.rule.name for match in evaluation.interrupts)
@@ -2716,6 +2764,8 @@ class ChatController:
         else:
             outgoing = messages
         while True:
+            if self._transport_fault is not None:
+                return None
             try:
                 return await asyncio.to_thread(
                     self.models.chat,
@@ -2732,12 +2782,16 @@ class ChatController:
                         else self._guard_stream_token if guarded else self._stream_token
                     ),
                     should_stop=lambda: self._stop_requested
+                    or self._transport_fault is not None
                     or (
                         guarded
                         and bool(self._guard_matcher and self._guard_matcher.abort)
                     ),
+                    should_cancel=lambda: self._transport_fault is not None,
                     **delta_callback,
                 )
+            except ModelCallStopped:
+                return None
             except ApprovalRequiredError as exc:
                 approval = self.kernel.kernel.get_approval(exc.approval_id)
                 action = approval.action if approval is not None else ""
@@ -2907,11 +2961,17 @@ class ChatController:
                 operation_id, model_id, reasoning, (), guard_rules=True
             )
         except GuardBlockedError:
+            if (transport_terminal := self._process_circuit_terminal()) is not None:
+                return transport_terminal
             self._write_dim(self.translator.t("guard.blocked"), process=False)
             return TerminalReason.FAILED
         except Exception as exc:  # noqa: BLE001 - finalization reports, not retries
+            if (transport_terminal := self._process_circuit_terminal()) is not None:
+                return transport_terminal
             self._write_line(f"[error] {exc}")
             return TerminalReason.FAILED
+        if (transport_terminal := self._process_circuit_terminal()) is not None:
+            return transport_terminal
         if response is None:
             return TerminalReason.HALTED if self._stop_requested else TerminalReason.HALTED
         self._count_usage(response.usage)
@@ -2936,6 +2996,8 @@ class ChatController:
         ``None`` means the closing check found the work unfinished: the goal
         returns to research with a refilled tranche and the turn continues.
         """
+        if (transport_terminal := self._process_circuit_terminal()) is not None:
+            return transport_terminal
         if response.tool_calls:
             # the closing answer still wants to write: back to work
             self._present_final_response(response)
@@ -2945,6 +3007,8 @@ class ChatController:
         self._write_domain_summary(operation_id)
         if self._goal_requires_judgment(operation_id, 1):
             verdict = await self._judge_goal(operation_id, model_id)
+            if (transport_terminal := self._process_circuit_terminal()) is not None:
+                return transport_terminal
             decision = decide_completion(verdict, self._missing_proof(operation_id))
             if decision is not CompletionDecision.COMPLETE:
                 # a collapsed run explains itself better than missing proof
@@ -3002,6 +3066,8 @@ class ChatController:
         the closing path in circles (the model claims "done", the judge keeps
         refusing) parks with the reason named — resumable, never spinning.
         """
+        if (transport_terminal := self._process_circuit_terminal()) is not None:
+            return transport_terminal
         self._finalization_cycles += 1
         if self._finalization_cycles > _MAX_FINALIZATION_CYCLES:
             goal = self.goals.current(operation_id)
@@ -3014,6 +3080,8 @@ class ChatController:
         ready, settled = await self._settle_finalization(
             operation_id, model_id, reasoning
         )
+        if (transport_terminal := self._process_circuit_terminal()) is not None:
+            return transport_terminal
         if not ready:
             # the closing writes did not land: re-plan back to work, bounded —
             # only a repeatedly unclosable turn becomes an operator question
@@ -3076,6 +3144,7 @@ class ChatController:
         self._turn_started_at = datetime.now(UTC)
         self._terminal_code = ""
         self._last_report = None
+        self._transport_fault = None
         findings_at_start = self._finding_count()
         # the loop's own baseline moves with each finding (progress); the turn
         # baseline stays fixed so the collapse check can tell new evidence apart
@@ -3127,6 +3196,8 @@ class ChatController:
         self._remember(Message(role="user", content=text))
         self._begin_live_answer()
         while True:
+            if (transport_terminal := self._process_circuit_terminal()) is not None:
+                return transport_terminal
             if rounds_left <= 0:
                 # the round cap is a loop guard, not a stop: the model only ever
                 # reaches it mid-work, so fold the window and refill the rounds
@@ -3203,6 +3274,8 @@ class ChatController:
                 self._write_dim(self.translator.t("guard.blocked"), process=False)
                 return TerminalReason.FAILED
             except Exception as exc:  # noqa: BLE001 - surfaced to the operator
+                if (transport_terminal := self._process_circuit_terminal()) is not None:
+                    return transport_terminal
                 if (
                     not overflow_folded
                     and is_context_overflow(str(exc))
@@ -3213,6 +3286,8 @@ class ChatController:
                     overflow_folded = True
                     rounds_left += 1
                     continue
+                if (transport_terminal := self._process_circuit_terminal()) is not None:
+                    return transport_terminal
                 if not isinstance(exc, ProviderUnavailableError):
                     self._write_line(f"[error] {exc}")
                     return TerminalReason.FAILED
@@ -3225,6 +3300,8 @@ class ChatController:
                     return TerminalReason.FAILED
                 pending: ProviderUnavailableError = exc
                 for attempt in range(1, self._MODEL_RETRY_ATTEMPTS + 1):
+                    if (transport_terminal := self._process_circuit_terminal()) is not None:
+                        return transport_terminal
                     self._write_dim(
                         self.translator.t(
                             "chat.model-retry",
@@ -3233,15 +3310,21 @@ class ChatController:
                         )
                     )
                     await asyncio.sleep(self._retry_delay(attempt, pending))
+                    if (transport_terminal := self._process_circuit_terminal()) is not None:
+                        return transport_terminal
                     try:
                         response = await self._request_chat_completion(
                             operation_id, model_id, reasoning, tools, guard_rules=True
                         )
                         break
                     except GuardBlockedError:
+                        if (transport_terminal := self._process_circuit_terminal()) is not None:
+                            return transport_terminal
                         self._write_dim(self.translator.t("guard.blocked"), process=False)
                         return TerminalReason.FAILED
                     except ProviderUnavailableError as retry_exc:
+                        if (transport_terminal := self._process_circuit_terminal()) is not None:
+                            return transport_terminal
                         if retry_exc.auth or not retry_exc.transient or self._stop_requested:
                             self._write_line(f"[error] {retry_exc}")
                             return TerminalReason.FAILED
@@ -3252,6 +3335,8 @@ class ChatController:
                 else:
                     continue
             if response is None:
+                if (transport_terminal := self._process_circuit_terminal()) is not None:
+                    return transport_terminal
                 return TerminalReason.HALTED if self._stop_requested else TerminalReason.HALTED
             self._count_usage(response.usage)
             self._add_cost(
@@ -3261,6 +3346,8 @@ class ChatController:
                 response.usage.cached_tokens,
             )
             if not response.tool_calls:
+                if (transport_terminal := self._process_circuit_terminal()) is not None:
+                    return transport_terminal
                 if self._stop_requested:
                     self._present_final_response(response)
                     return TerminalReason.HALTED
@@ -3377,6 +3464,8 @@ class ChatController:
                     # judge may agree, otherwise the turn ends on a promise
                     completion_judges += 1
                     verdict = await self._judge_goal(operation_id, model_id)
+                    if (transport_terminal := self._process_circuit_terminal()) is not None:
+                        return transport_terminal
                     decision = decide_completion(verdict, self._missing_proof(operation_id))
                     if decision in (
                         CompletionDecision.COMPLETE,
@@ -3449,6 +3538,16 @@ class ChatController:
                 self._end_live_answer()
                 self._write_dim(response.text.strip(), process=True)
                 self._maybe_adopt_markdown_todo(response.text)
+            if (transport_terminal := self._process_circuit_terminal()) is not None:
+                # The fault arrived while the model was answering: pair, never execute.
+                for call in calls:
+                    self._remember(
+                        tool_result(
+                            call,
+                            f"[tool {call.name}] not executed: process circuit open",
+                        )
+                    )
+                return transport_terminal
             # every call of the round runs even when stopping: a stop is worth
             # nothing until the results are in and checked
             if finalizing:
@@ -3464,6 +3563,8 @@ class ChatController:
             for message in await self._run_round(calls):
                 tool_calls_made += 1
                 self._remember(message)
+            if (transport_terminal := self._process_circuit_terminal()) is not None:
+                return transport_terminal
             model_id, reasoning = self._apply_model_handoff(
                 operation_id, model_id, reasoning, checklist_ready=checklist_ready
             )
@@ -3643,6 +3744,22 @@ class ChatController:
             return
         self._count_usage(response.usage)
         emitted = self._native_calls(response.tool_calls)
+        if self._transport_fault is not None:
+            if emitted or response.text.strip():
+                self._remember(
+                    Message(
+                        role="assistant",
+                        content=response.text if response.text.strip() else "",
+                        tool_calls=tuple(emitted),
+                    )
+                )
+            for call in emitted:
+                self._remember(
+                    tool_result(
+                        call, f"[tool {call.name}] not executed: process circuit open"
+                    )
+                )
+            return
         # the write-only boundary holds here too: a settle round must not run
         # fresh research even when the model asks for it — the main loop
         # applies the same filter to its own finalizing rounds
@@ -3875,6 +3992,10 @@ class ChatController:
 
         async def one(call: ToolCall) -> Message:
             async with gate:
+                if self._transport_fault is not None:
+                    return tool_result(
+                        call, f"[tool {call.name}] not executed: process circuit open"
+                    )
                 return await self._run_chat_tool(call)
 
         return list(await asyncio.gather(*(one(call) for call in calls)))
@@ -3911,6 +4032,20 @@ class ChatController:
             native.append(call.model_copy(update={"id": fresh}))
         return native
 
+    def _record_process_circuit_open(self, tool_name: str, error: Exception) -> None:
+        """Latch one terminal transport fault; parallel calls share one notice."""
+        if self._transport_fault is not None:
+            return
+        self._transport_fault = f"{tool_name}: {error}"
+        self._write_error(f"[error] {tool_name}: {error}")
+
+    def _process_circuit_terminal(self) -> TerminalReason | None:
+        """A breaker rejection needs a live transport check, not another model round."""
+        if self._transport_fault is None:
+            return None
+        self._terminal_code = "process_circuit_open"
+        return TerminalReason.NEEDS_OPERATOR
+
     async def _run_chat_tool_result(self, call: ToolCall) -> Message:
         handler = self._CHAT_TOOL_HANDLERS.get(call.name)
         if handler is None:
@@ -3926,6 +4061,16 @@ class ChatController:
             )
         try:
             result: Message = await getattr(self, handler)(call)
+        except CircuitBreakerOpenError as exc:
+            # The process host is unavailable: no model-driven retry can repair it.
+            self._record_process_circuit_open(call.name, exc)
+            return Message(
+                role="user",
+                content=(
+                    f"[tool {call.name}] transport halted: {exc}. "
+                    "No automatic retry; the operator must check the VPN/VM."
+                ),
+            )
         except Exception as exc:  # noqa: BLE001 - one tool must not lose the turn
             # the model gets the failure as a result and can correct itself; an
             # escaping exception used to take the whole worker down instead
@@ -4422,8 +4567,13 @@ class ChatController:
                 process=False,
             )
         if report.next_action:
+            action = (
+                self.translator.t("chat.process-circuit-next")
+                if code == "process_circuit_open"
+                else report.next_action
+            )
             self._write_dim(
-                self.translator.t("chat.frame-next", action=report.next_action),
+                self.translator.t("chat.frame-next", action=action),
                 process=False,
             )
 
@@ -5217,6 +5367,11 @@ class ChatController:
                 role="user",
                 content=f"[tool {call.name}] out of scope — {reason}: {exc}",
             )
+        if self._transport_fault is not None:
+            return Message(
+                role="user",
+                content=f"[tool {call.name}] not executed: process circuit open",
+            )
         self._scope_declined.discard(key)
         self._extend_scope([target], author="agent", record=False)
         holder: dict[str, str] = {}
@@ -5242,6 +5397,8 @@ class ChatController:
             )
         except ToolScopeError as again:
             return Message(role="user", content=f"[tool {call.name}] out of scope: {again}")
+        except CircuitBreakerOpenError:
+            raise
         except Exception as again:  # noqa: BLE001 - fed back to the model
             self._write_line(f"[error] {again}")
             return Message(role="user", content=f"[tool {call.name}] error: {again}")
@@ -5467,6 +5624,19 @@ class ChatController:
                     Message(role="user", content=f"[tool {label}] out of scope: {exc}")
                 )
                 return
+            except CircuitBreakerOpenError as exc:
+                tool_name, _, _short = label.partition(": ")
+                self._record_process_circuit_open(tool_name, exc)
+                self._background_results.append(
+                    Message(
+                        role="user",
+                        content=(
+                            f"[tool {label}] transport halted: {exc}. "
+                            "No automatic retry; the operator must check the VPN/VM."
+                        ),
+                    )
+                )
+                return
             except Exception as exc:  # noqa: BLE001 - one tool must not lose the turn
                 self._write_line(f"[error] {exc}")
                 self._background_results.append(
@@ -5597,6 +5767,7 @@ class ChatController:
             body.splitlines() if body else [],
             failed=failed,
             body_style=self.paint(self._DIM_STYLE),
+            run_id=run_id,
         )
         self._current_tool = ""
 
@@ -5757,11 +5928,50 @@ class ChatController:
         self._refresh_chrome()
 
     def _copy_last(self, what: str = "text") -> None:
-        """`/copy` takes the last answer; `/copy code` only its code block."""
-        text = self._last_ai_code if what.strip() == "code" else self._last_ai_text
+        """`/copy` takes the last answer; `/copy code` picks its code block."""
+        if what.strip() == "code":
+            blocks = code_blocks(self._last_ai_text or "")
+            if not blocks:
+                self._write_dim(self.translator.t("copy.code-empty"))
+                return
+            if len(blocks) > 1:
+                self._copy_code_choices = blocks
+                picks = [
+                    (
+                        str(index),
+                        f"code {index + 1}",
+                        next((line for line in block.splitlines() if line.strip()), "")[:72],
+                    )
+                    for index, block in enumerate(blocks)
+                ]
+                self.push_screen(
+                    PickerScreen(
+                        self.translator,
+                        "copy.code-title",
+                        "copy.code-hint",
+                        "copy.code-empty",
+                        picks,
+                    ),
+                    self._on_copy_code_picked,
+                )
+                return
+            text: str | None = blocks[0]
+        else:
+            text = self._last_ai_text
         if not text:
-            key = "copy.code-empty" if what == "code" else "copy.empty"
-            self._write_dim(self.translator.t(key))
+            self._write_dim(self.translator.t("copy.empty"))
             return
         self.copy_to_clipboard(text)
-        self._write_dim(self.translator.t("copy.done", chars=len(text)))
+        result = self._clipboard_result or ClipboardResult("headless", confirmed=False)
+        self._write_dim(self.clipboard_status_text(result, len(text)))
+
+    def _on_copy_code_picked(self, choice: str | None) -> None:
+        if choice is None:
+            return
+        index = int(choice)
+        if not 0 <= index < len(self._copy_code_choices):
+            return
+        text = self._copy_code_choices[index]
+        self.copy_to_clipboard(text)
+        result = self._clipboard_result or ClipboardResult("headless", confirmed=False)
+        self._write_dim(self.clipboard_status_text(result, len(text)))

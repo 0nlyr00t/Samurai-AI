@@ -25,7 +25,30 @@ TUI показывает ход управляемой операции и ос�
 Статус-бар имеет бюджет ширины. Второстепенная телеметрия сокращается и
 исчезает раньше часов хода, текущего инструмента, заполнения контекста и
 счётчика важных событий. Статический хвост строки нельзя считать приоритетным:
-важность задаётся сегменту явно.
+важность задаётся сегменту явно. Primary содержит permission, model/reasoning,
+nonzero context, elapsed/tool и notices; cwd, tokens, cache, cost и version
+остаются доступны в read-only F2 Status/Usage inspector.
+
+Next Action выбирает один существующий объект по приоритету approval → blocker →
+required validation → ready gate → todo. Click/Ctrl+Y открывает Inspector, board
+или view этого объекта и никогда не выполняет approval, gate или phase mutation.
+
+Основной selector содержит Journal, Plan, Evidence, Scope и Loot. More открывает
+существующие ATT&CK, Bounty, Tasks/Hypotheses, Coverage и dynamic Swarm без
+второго pane store; прежние команды и view ids сохраняются. Tab state хранит
+выбранный specialized view, а active tab различается bold/underline, не только
+цветом. Название операции живёт в operations strip и не заменяет Journal.
+
+Модальные экраны ограничены 96% ширины терминала. На узком экране model/reasoning
+переходит из двух колонок в вертикальный layout; длинные RU-строки и model id не
+выходят за границы диалога. Адаптация меняет только представление, не выбор.
+
+Обычный текст имеет контраст не ниже 4.5:1 на `surface`, `panel` и `panel-alt`
+во всех built-in темах. Выделение использует отдельные `selection`/
+`selection-text` tokens, поэтому high-contrast режим не ставит белый текст на
+белый фон. Custom themes получают те же fallback tokens и contrast diagnostics.
+Built-in `samurai` добавляет ink/steel/copper/jade и доступна через `/theme`;
+`dark` остаётся default и сохранённый выбор пользователя не перезаписывается.
 
 Находка, захваченный секрет и ошибка принадлежат одному notice-контуру:
 выделенный блок журнала, счётчик `⚑` и переход `/last`. Ошибка не должна
@@ -36,11 +59,31 @@ approvals или inspector.
 Journal follow действует и при mount, и при updates уже существующих
 Stream/LiveAnswer/Tool blocks: после layout один coalesced scroll удерживает live
 tail. Ручная прокрутка вверх отключает follow и streaming не сдвигает viewport;
-возврат на bottom включает его снова.
+возврат на bottom включает его снова. `Ctrl+T` принадлежит только plan board,
+`End` переключает follow; marker `follow off · End` виден и при пустой steer-
+очереди. Default/effective keymap не допускает двух действий на одной клавише,
+конфликтные overrides получают явную диагностику.
+
+Setup checklist вычисляется из trust, успешного model resolve + healthy provider,
+open operation + scope и первого prompt текущей операции. Показаны только
+незавершённые шаги, input не блокируется. Empty primary views предлагают конкретный
+следующий action. Help сначала показывает текущий контекст, затем полный reference.
+Palette recent/frequent использует отдельный recorder всех slash/palette invokes,
+а не deduplicated shell history.
 
 Selection copy превращает leading `shell.exec ` tool label в paste-ready command;
 остальной выделенный текст копируется без изменений. Inspector `C` использует
-исходные command parameters, а не display text.
+исходные command parameters, а не display text. `C` на ToolHeader тоже берёт
+команду по `run_id` из governed run record; `/copy code` при нескольких fenced
+blocks открывает picker, а при одном копирует его сразу.
+
+Clipboard результат различает подтверждённый native backend, отправленный без
+подтверждения OSC52, headless no-op и error. Базовый Textual `copy_to_clipboard`
+сохраняет прежний `None` contract и последний результат для mocks/embedders;
+`copy_result` предоставляет структурированные данные новым вызовам.
+
+Provider API keys вводятся в masked field и вставляются туда же: built-in prompt
+и custom endpoint не показывают символы секрета и не пишут его в журнал.
 
 При захвате мыши терминал не видит выделение, поэтому Cmd+C не работает: TUI
 копирует выделение при отпускании кнопки и показывает короткий toast. Копирование
@@ -128,6 +171,31 @@ drafts). `model.call` пишет `key_scope` без значения ключа;
 независимой вспомогательной ролью. Смена модели не меняет approvals, scope,
 бюджет, доказательства и правила завершения.
 
+Custom endpoint проходит через draft: discovery использует временный provider и
+не меняет endpoint, vault, custom models или default model. Существующий id
+требует повторного подтверждения тем же неизменным набором полей; пустой key при
+замене сохраняет прежний secret. Постоянная запись происходит только после
+выбора модели или явного manual fallback. Ошибка commit восстанавливает снимок
+прежнего endpoint, secret и default model, а первичная ошибка discovery остаётся
+на экране вместе с ручным продолжением.
+
+`/model` сразу открывает модели active/default provider, а `/connect` управляет
+providers, credentials и health. После сохранения ключа открываются модели того
+же provider. Discovery видим и отменяем; Back сохраняет draft. Сохранённый ключ
+не означает healthy: connectivity имеет отдельные состояния и generation guard
+против stale workers. Suspended picker получает результат под временным overlay.
+
+Model metadata показывается только для curated static definitions. Custom и
+discovered-only registrations имеют unknown capabilities/price вместо выдуманных
+guarantees. Fuzzy filter не меняет routing. Reasoning levels — запросы с
+provider-dependent поддержкой; Ollama `off` явно отключает thinking.
+
+Удаление custom provider атомарно удаляет его custom models и endpoint и при
+необходимости чинит persisted default выбранной заменой/reset; temporary route
+проверяется независимо. Пустой default читается как отсутствие модели. Удаление
+provider не удаляет vault secret автоматически: ownership нельзя вывести из имени,
+поэтому credential сохраняется до явного отдельного удаления оператором.
+
 ## Правила генерации
 
 Явные правила операции проверяют текст и аргументы tool calls без скрытых
@@ -181,12 +249,25 @@ run record. Провал раскрывается сам и начинается
 работу. На узком терминале текущая фаза и счётчик сохраняются, а второстепенные
 описания отбрасываются.
 
+Evidence Rail добавляет к `PhaseView` агрегированные candidate/validated, фактическое
+число artifacts и stale по существующему `_evidence_stale`. Findings не получают
+фазу по догадке: их summary не присваивается этапу, а ссылки открывают реальные
+finding/artifact records. Candidate/validated/blocked дублируются знаком и текстом,
+missing остаётся явным. Основной chrome использует тонкие rails; modal type, focus
+и selection сохраняются. Rail получает keyboard focus, Left/Right выбирает entry,
+Enter и mouse открывают тот же read-only Inspector.
+
+Compact renderer сохраняет localized candidate/validated/blocked/missing, ART,
+stale и counter в пределах терминала. Secondary phase/reason prose сокращается;
+ASCII использует `...`, Unicode — `…`. `/ascii` или `SAMURAI_ASCII=1` включает
+ASCII markers, `tui.ascii` сохраняет явный выбор и имеет приоритет над env.
+
 ## SWARM
 
-Динамическая вкладка `SWARM` после LOOT появляется при первом child session и
-остаётся доступной для завершённых runs в рамках операции. Она показывает
-active/total, run status, specialization, task и последнюю note; member link ведёт
-в SessionDetail. Без children вкладка скрыта, активный view возвращается в chat.
+Swarm открывается через More при наличии child sessions и сохраняет завершённые runs
+в рамках операции. Он показывает active/total, run status, specialization, task и
+последнюю note; member link ведёт в SessionDetail. Без children активный Swarm view
+возвращается в Journal, а More больше не предлагает этот pane.
 
 Explicit `agent_spawn` оставляет parent turn активным до handback и затем
 автоматически продолжает model loop с результатом child. Agent link в chat сразу
@@ -237,6 +318,11 @@ Auto-added правило показывает автора, короткую п
 и время. `operation.scope.auto` остаётся единственным журналом: payload содержит
 `decision`, `target`, `reason`, `author`, `finding_ids`, `artifact_ids`, но не тела
 секретов. Полная причина доступна в меню правила; узкая строка только сокращается.
+Enter/click открывает только read-only Inspector с details/rationale и не пишет
+событие даже при повторном Enter. Mutation menu остаётся на правом click;
+мутации с клавиатуры требуют явных `x` exclude/restore, `e` edit, `a` add или
+Delete remove и используют прежние governed service paths. Refresh сохраняет
+выбранное правило по id, чтобы фоновый рендер не превращал следующую клавишу в no-op.
 Operator exclude скрывает активную цель, но не стирает аудит и запрещает повторное
 автодобавление. Явный `/scope add` или restore записывает новый include от
 `operator`, поэтому прежняя agent-запись не присваивает действие пользователя.
@@ -279,6 +365,25 @@ Tool calls хранятся в истории как родные пары call/
 эффекты и записи остаются, событие `chat.rewind` фиксирует ветку. `/undo` и
 `/rewind` считают только сообщения, имеющие сохранённую строку, поэтому чистый
 вызов или brief в памяти не удаляют чужие старые записи.
+
+## Process circuit breaker
+
+`CircuitBreakerOpenError` — terminal fault process transport для текущего хода, а
+не model-correctable tool rejection. Параллельные вызовы раунда дописывают
+сопряжённые tool results, после чего loop останавливается до handoff, compaction
+и следующего model request. Ход получает `needs_operator`, код
+`process_circuit_open` и `next_action=check_transport`; повторные ошибки того же
+хода не создают новые notices.
+
+Background fault пробуждает drain и действует по тому же правилу. Отдельный
+`should_cancel` доходит до ModelRouter, поэтому backoff, fallback, guard retry,
+judge и finalization не открывают новый provider attempt и не исполняют поздние
+writes; operator ESC сохраняет заключительный round через прежний `should_stop`.
+Subagent завершает run и передаёт один handback; по сохранённой причине parent
+останавливается. Перед terminal event parent без model calls дожидается parked
+results и tracked child handback. Cooldown не возобновляет работу: требуется
+новое явное сообщение/команда оператора после проверки VPN/VM. Обычный nonzero
+exit и validation error остаются обратной связью модели.
 
 ## Финализация
 

@@ -28,6 +28,7 @@ from samurai_ai.domain.kernel import (
 from samurai_ai.domain.subagent_report import SubagentReport, build_report
 from samurai_ai.domain.swarm import AgentSpecialization
 from samurai_ai.domain.workload import is_document_objective
+from samurai_ai.execution import CircuitBreakerOpenError
 
 #: A subagent hands back what it learned, not a transcript.
 _SPAWN_MAX_NOTES = 8
@@ -67,6 +68,7 @@ class SessionController:
         def _remember(self, message: Message) -> None: ...
         def _write_dim(self, message: str, *, process: bool = True) -> None: ...
         def _refresh_chrome(self) -> None: ...
+        def _record_process_circuit_open(self, tool_name: str, error: Exception) -> None: ...
         def run_worker(self, *args: Any, **kwargs: Any) -> Any: ...
 
         # App methods with generic signatures: typed loosely so the mixin fits
@@ -201,6 +203,11 @@ class SessionController:
             self._write_line(f"[subagent] {error}")
             self._hand_back(spawn, self.translator.t("subagent.no-result", error=error))
         else:
+            circuit_fault = self._subagent_process_circuit_fault(run)
+            if circuit_fault is not None:
+                self._record_process_circuit_open(
+                    "subagent", CircuitBreakerOpenError(circuit_fault)
+                )
             key = (
                 "subagent.finished"
                 if run.status is AgentRunStatus.COMPLETED
@@ -233,6 +240,22 @@ class SessionController:
                 status=run.status.value,
             )
         self._refresh_chrome()
+
+    def _subagent_process_circuit_fault(self, run: AgentRun) -> str | None:
+        """Recover the typed terminal reason persisted by the child runner."""
+        try:
+            events = self.service.repository.events(run.operation_id)
+        except Exception:  # noqa: BLE001 - handback must survive a journal read miss
+            return None
+        for event in reversed(events):
+            payload = event.payload
+            if (
+                event.event_type == "agent.run.finish"
+                and payload.get("run_id") == run.id
+            ):
+                reason = str(payload.get("reason", ""))
+                return reason if reason.startswith("process circuit open:") else None
+        return None
 
     def _subagent_report(self, run: AgentRun) -> SubagentReport | None:
         """The run as the store records it; None when a lookup fails."""

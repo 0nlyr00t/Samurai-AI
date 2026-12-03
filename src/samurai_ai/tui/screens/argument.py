@@ -20,6 +20,7 @@ class ArgumentScreen(ModalScreen[str | None]):
     }
     #argument-dialog {
         width: 64;
+        max-width: 96%;
         height: auto;
         padding: 1 2;
         border: solid $accent;
@@ -33,11 +34,19 @@ class ArgumentScreen(ModalScreen[str | None]):
 
     BINDINGS = [Binding("escape", "cancel", show=False)]
 
-    def __init__(self, translator: Translator, label: str, *, initial: str = "") -> None:
+    def __init__(
+        self,
+        translator: Translator,
+        label: str,
+        *,
+        initial: str = "",
+        secret: bool = False,
+    ) -> None:
         super().__init__()
         self.translator = translator
         self.label = label
         self.initial = initial
+        self.secret = secret
 
     def compose(self) -> ComposeResult:
         with Vertical(id="argument-dialog"):
@@ -46,6 +55,7 @@ class ArgumentScreen(ModalScreen[str | None]):
                 value=self.initial,
                 placeholder=self.translator.t("palette.placeholder"),
                 id="argument-input",
+                password=self.secret,
             )
 
     def on_mount(self) -> None:

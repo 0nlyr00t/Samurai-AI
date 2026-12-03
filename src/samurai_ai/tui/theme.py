@@ -34,6 +34,8 @@ TOKENS: tuple[str, ...] = (
     "risk-low",
     "risk-mid",
     "risk-high",
+    "selection",
+    "selection-text",
 )
 
 #: Tokens that carry meaning for the operator; a theme may not leave them out.
@@ -48,15 +50,31 @@ REQUIRED: tuple[str, ...] = (
     "danger",
 )
 
-#: Text/background pairs whose contrast we report on load.
+#: Normal text must remain readable on every surface a widget can use.
+TEXT_CONTRAST_TOKENS: tuple[str, ...] = (
+    "text",
+    "text-dim",
+    "text-faint",
+    "accent",
+    "accent-alt",
+    "success",
+    "warning",
+    "danger",
+    "risk-low",
+    "risk-mid",
+    "risk-high",
+)
+BACKGROUND_TOKENS: tuple[str, ...] = ("surface", "panel", "panel-alt")
 CONTRAST_PAIRS: tuple[tuple[str, str], ...] = (
-    ("text", "surface"),
-    ("text", "panel"),
-    ("text-dim", "surface"),
-    ("accent", "surface"),
+    *(
+        (foreground, background)
+        for foreground in TEXT_CONTRAST_TOKENS
+        for background in BACKGROUND_TOKENS
+    ),
+    ("selection-text", "selection"),
 )
 
-MIN_CONTRAST = 3.0
+MIN_CONTRAST = 4.5
 
 _HEX = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
 
@@ -68,7 +86,7 @@ BUILTIN: dict[str, dict[str, str]] = {
         "border": "#30507a",
         "text": "#e6edf3",
         "text-dim": "#8b949e",
-        "text-faint": "#6b7280",
+        "text-faint": "#84909c",
         "accent": "#4fa8ff",
         "accent-alt": "#63e6be",
         "success": "#51cf66",
@@ -77,6 +95,8 @@ BUILTIN: dict[str, dict[str, str]] = {
         "risk-low": "#a9e34b",
         "risk-mid": "#ffa94d",
         "risk-high": "#ff6b6b",
+        "selection": "#30507a",
+        "selection-text": "#e6edf3",
     },
     "light": {
         "surface": "#f6f7f9",
@@ -85,15 +105,17 @@ BUILTIN: dict[str, dict[str, str]] = {
         "border": "#9ab0c8",
         "text": "#12161b",
         "text-dim": "#4b5563",
-        "text-faint": "#6b7280",
-        "accent": "#1f6feb",
+        "text-faint": "#5b6472",
+        "accent": "#1859c9",
         "accent-alt": "#0b7285",
-        "success": "#1a7f37",
-        "warning": "#9a6700",
+        "success": "#176b32",
+        "warning": "#825400",
         "danger": "#b32222",
-        "risk-low": "#1a7f37",
-        "risk-mid": "#9a6700",
+        "risk-low": "#176b32",
+        "risk-mid": "#825400",
         "risk-high": "#b32222",
+        "selection": "#9ab0c8",
+        "selection-text": "#12161b",
     },
     "high-contrast": {
         "surface": "#000000",
@@ -111,6 +133,27 @@ BUILTIN: dict[str, dict[str, str]] = {
         "risk-low": "#b6f06a",
         "risk-mid": "#ffb454",
         "risk-high": "#ff5c5c",
+        "selection": "#5bc8ff",
+        "selection-text": "#000000",
+    },
+    "samurai": {
+        "surface": "#0b0d10",
+        "panel": "#11151a",
+        "panel-alt": "#171c22",
+        "border": "#34414a",
+        "text": "#eee9dd",
+        "text-dim": "#abb2b5",
+        "text-faint": "#899297",
+        "accent": "#dfb66d",
+        "accent-alt": "#8db7c7",
+        "success": "#70d2ae",
+        "warning": "#f0c66d",
+        "danger": "#ff7c79",
+        "risk-low": "#70d2ae",
+        "risk-mid": "#f0c66d",
+        "risk-high": "#ff7c79",
+        "selection": "#34414a",
+        "selection-text": "#eee9dd",
     },
 }
 
@@ -190,7 +233,7 @@ def build_theme(name: str, palette: dict[str, str], *, dark: bool) -> Theme:
 
 
 def builtin_theme(name: str) -> Theme:
-    return build_theme(name, BUILTIN[name], dark=name == "dark")
+    return build_theme(name, BUILTIN[name], dark=name != "light")
 
 
 def clean_name(raw: str) -> str:

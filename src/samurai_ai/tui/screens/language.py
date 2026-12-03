@@ -14,6 +14,7 @@ class LanguagePromptScreen(ModalScreen[str]):
     }
     #language-dialog {
         width: 52;
+        max-width: 96%;
         height: auto;
         padding: 1 2;
         border: solid $accent-alt;

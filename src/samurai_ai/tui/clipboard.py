@@ -14,9 +14,29 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Callable, Mapping
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Protocol
 
 Command = tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ClipboardResult:
+    """What the app actually knows about one clipboard delivery attempt."""
+
+    backend: str
+    confirmed: bool
+    error: str = ""
+
+
+class ClipboardApp(Protocol):
+    _clipboard_result: ClipboardResult | None
+
+    def copy_to_clipboard(self, text: str) -> None: ...
+    def copy_result(self, text: str) -> ClipboardResult: ...
+    def clipboard_status_text(self, result: ClipboardResult, chars: int) -> str: ...
+    def action_copy_block(self, run_id: str | None, fallback: str) -> None: ...
+
 
 _TIMEOUT_SECONDS = 2
 
@@ -66,4 +86,4 @@ def copy_native(
     return None
 
 
-__all__ = ["copy_native", "native_commands"]
+__all__ = ["ClipboardApp", "ClipboardResult", "copy_native", "native_commands"]

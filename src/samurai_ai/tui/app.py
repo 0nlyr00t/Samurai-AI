@@ -28,6 +28,7 @@ from textual.widgets import (
     Tabs,
 )
 from textual.widgets.option_list import Option
+from textual.worker import NoActiveWorker, get_current_worker
 
 from samurai_ai import __version__
 from samurai_ai.agents.context import COMPACTED_MARK, build_branch_note, is_operator_turn
@@ -49,6 +50,7 @@ from samurai_ai.domain.kernel import (
     ApprovalStatus,
     Artifact,
     ArtifactKind,
+    FindingStatus,
     GateStatus,
     KernelError,
     RiskClass,
@@ -57,7 +59,12 @@ from samurai_ai.domain.kernel import (
 from samurai_ai.domain.learned_skills import LearnedSkillMode
 from samurai_ai.domain.lessons import LessonMode
 from samurai_ai.domain.models import ModelError, ModelNotFoundError, parse_model_id
-from samurai_ai.domain.operations import Operation, OperationEvent, OperationMode
+from samurai_ai.domain.operations import (
+    Operation,
+    OperationEvent,
+    OperationMode,
+    OperationStatus,
+)
 from samurai_ai.domain.permission import (
     PermissionMode,
     PermissionRuleError,
@@ -118,8 +125,10 @@ from samurai_ai.storage.traffic import TrafficRepository
 from samurai_ai.tui import keys, preferences
 from samurai_ai.tui.boards import BoardController
 from samurai_ai.tui.chat import ChatController, SteerItem
-from samurai_ai.tui.clipboard import copy_native
+from samurai_ai.tui.clipboard import ClipboardResult, copy_native
+from samurai_ai.tui.code_blocks import code_blocks
 from samurai_ai.tui.commands import CommandSpec, command_path, find_command
+from samurai_ai.tui.glyphs import glyph
 from samurai_ai.tui.graph_board import GraphBoardController
 from samurai_ai.tui.hints import GENERIC_MODAL_HINTS, context_for, render_hints
 from samurai_ai.tui.hunt import REFRESH_SECONDS as HUNT_REFRESH_SECONDS
@@ -132,10 +141,12 @@ from samurai_ai.tui.journal import (  # noqa: F401
     entity_span,
 )
 from samurai_ai.tui.keymap import KeyMapController
-from samurai_ai.tui.killchain import LootEntry, task_phase
+from samurai_ai.tui.killchain import EvidenceSummary, LootEntry, PhaseState, task_phase
+from samurai_ai.tui.next_action import NextAction, choose_next_action
 from samurai_ai.tui.palette import CommandProvider
 from samurai_ai.tui.progress import Stagnation, TerminalReason
 from samurai_ai.tui.screens import (
+    MODEL_BACK,
     REASONING_LEVELS,
     AccessPromptScreen,
     ArgumentScreen,
@@ -147,6 +158,7 @@ from samurai_ai.tui.screens import (
     ModelPickerScreen,
     NewOperationScreen,
     OperationsScreen,
+    PickerScreen,
     ProjectPickerScreen,
     Section,
     SettingsScreen,
@@ -154,6 +166,7 @@ from samurai_ai.tui.screens import (
     TrustDirectoryScreen,
 )
 from samurai_ai.tui.screens.attach import AttachScreen
+from samurai_ai.tui.screens.discovery import discovery_error_text
 from samurai_ai.tui.screens.scope_menu import ScopeMenuScreen
 from samurai_ai.tui.screens.sessions import SessionDetailScreen, SessionsScreen
 from samurai_ai.tui.sessions import SessionController
@@ -169,7 +182,9 @@ from samurai_ai.tui.theme import (
 )
 from samurai_ai.tui.themes import ThemeController
 from samurai_ai.tui.widgets import (
+    EvidenceRail,
     HistoryInput,
+    NextActionButton,
     OperationTab,
     PlusButton,
     ScopeList,
@@ -209,6 +224,7 @@ class SamuraiApp(
     App[None],
 ):
     COMMANDS = {CommandProvider}
+    AUTO_FOCUS = "#command-input"
 
     CSS = """
     Screen {
@@ -217,8 +233,8 @@ class SamuraiApp(
         color: $text;
     }
     .screen--selection {
-        background: $border;
-        color: $text;
+        background: $selection;
+        color: $selection-text;
     }
     #topbar {
         height: 2;
@@ -226,11 +242,13 @@ class SamuraiApp(
     }
     #view-tabs {
         width: auto;
-        /* room for all six tabs (Loot is the last) plus the new-tab + button;
-           the chat tab label is clamped so one long title cannot eat the row */
+        /* five primary views plus the More selector, never the operation title */
         max-width: 72%;
         height: 2;
         background: $panel;
+    }
+    #view-tabs Tab.view-current {
+        text-style: bold underline;
     }
     #topbar-space {
         width: 1fr;
@@ -262,6 +280,11 @@ class SamuraiApp(
         background: $panel-alt;
         display: none;
     }
+    #killchain:focus {
+        background: $selection;
+        color: $selection-text;
+        text-style: bold;
+    }
     #views {
         width: 1fr;
         height: 100%;
@@ -269,13 +292,13 @@ class SamuraiApp(
     #journal, #view-ops, #view-bounty {
         height: 1fr;
         padding: 0 1;
-        border: solid $border;
+        border-left: solid $border;
         background: $surface;
     }
     #side {
         width: 30;
         height: 100%;
-        border: solid $border;
+        border-left: solid $border;
         background: $panel;
     }
     #side-workspace {
@@ -313,6 +336,13 @@ class SamuraiApp(
         padding: 1 2;
         height: auto;
     }
+    #setup {
+        padding: 0 2;
+        height: auto;
+        color: $text-dim;
+        background: $surface;
+        display: none;
+    }
     #thinking {
         height: 1;
         padding: 0 1;
@@ -328,7 +358,7 @@ class SamuraiApp(
     }
     #command-input {
         height: 3;
-        border: solid $accent-alt;
+        border-left: solid $accent-alt;
         background: $panel;
     }
     #hint-bar {
@@ -356,12 +386,14 @@ class SamuraiApp(
         "tab-chat": "journal",
         "tab-ops": "view-ops",
         "tab-bounty": "view-bounty",
-        "tab-hunt": "view-hunt",
         "tab-scope": "view-scope",
         "tab-loot": "view-loot",
-        "tab-swarm": "view-swarm",
     }
-    _TAB_BY_VIEW = {pane: tab for tab, pane in _VIEW_BY_TAB.items()}
+    _TAB_BY_VIEW = {
+        **{pane: tab for tab, pane in _VIEW_BY_TAB.items()},
+        "view-hunt": "tab-more",
+        "view-swarm": "tab-more",
+    }
 
     #: Journal tag styles, as token names resolved against the active theme.
     _TAG_TOKENS = {
@@ -486,6 +518,18 @@ class SamuraiApp(
         self._locale_known = settings.get_locale() is not None
         self._last_quit_request = 0.0
         self._history: list[str] = json.loads(settings.get_value("tui.history") or "[]")
+        try:
+            stored_usage = json.loads(settings.get_value("tui.command_usage") or "{}")
+        except ValueError:
+            stored_usage = {}
+        recent = stored_usage.get("recent", []) if isinstance(stored_usage, dict) else []
+        counts = stored_usage.get("counts", {}) if isinstance(stored_usage, dict) else {}
+        self._command_recent = [str(name) for name in recent] if isinstance(recent, list) else []
+        self._command_frequency = (
+            {str(name): int(count) for name, count in counts.items()}
+            if isinstance(counts, dict)
+            else {}
+        )
         self._history_index: int | None = None
         self._history_draft = ""
         self._cwd = Path.cwd().resolve()
@@ -502,9 +546,11 @@ class SamuraiApp(
         self._dir_trusted: bool | None = None
         self._last_ai_text: str | None = None
         self._last_ai_code: str | None = None
+        self._copy_code_choices: list[str] = []
         self._last_user_text: str = ""
         self._open_tabs: list[str] = []
         self._tab_states: dict[str, dict[str, Any]] = {}
+        self._selected_specialized_view = ""
         self._pastes: dict[int, str] = {}
         self._scope_offered: set[str] = set()
         #: (operation id, literal) the operator already skipped once: do not
@@ -545,6 +591,8 @@ class SamuraiApp(
         #: ("Allow for this session"); risky shapes still surface per decide()
         self._session_allowed_tools: set[str] = set()
         self._background_results: list[Any] = []
+        #: terminal process-transport fault for the current turn; no model retry
+        self._transport_fault: str | None = None
         self._auto_title: str | None = None
         # the cosmetic fast-model tab rename. None means "decide on first use":
         # on in the real interactive app, off under a headless drive (tests,
@@ -561,6 +609,7 @@ class SamuraiApp(
         self._exec_group_ok = 0
         self._exec_group_fail = 0
         self._tab_activations_seen: int = 0
+        self._suppress_tab_activations = 0
         #: debounces the one-time "Ctrl+C copies" hint while a drag is live
         self._copy_hint_timer: Timer | None = None
         self._copy_hint_shown = False
@@ -569,6 +618,7 @@ class SamuraiApp(
         self._auto_copied: str | None = None
         #: the OSC-52-only warning is said once per session, not per copy
         self._osc52_warned = False
+        self._clipboard_result: ClipboardResult | None = None
         #: who had focus before a modal opened: closing it returns there, not to
         #: the input — the operator was reading something, and stays there
         self._focus_before_modal: Widget | None = None
@@ -583,6 +633,10 @@ class SamuraiApp(
         self._todo_from_tool = False
         self._chat_history: list[Message] = []
         self._route_model: str | None = None
+        self._provider_health: dict[str, str] = {}
+        self._discovered_models: dict[str, frozenset[str]] = {}
+        self._provider_health_generation: dict[str, int] = {}
+        self._custom_endpoint_screen: CustomEndpointScreen | None = None
         self._handoff_shell_seen = False
         self._handoff_failed = False
         self._guard_matcher = None
@@ -811,10 +865,9 @@ class SamuraiApp(
                 Tab(self.translator.t("tabs.chat"), id="tab-chat"),
                 Tab(self.translator.t("tabs.ops"), id="tab-ops"),
                 Tab(self.translator.t("tabs.bounty"), id="tab-bounty"),
-                Tab(self.translator.t("tabs.hunt"), id="tab-hunt"),
                 Tab(self.translator.t("tabs.scope"), id="tab-scope"),
                 Tab(self.translator.t("tabs.loot"), id="tab-loot"),
-                Tab(self.translator.t("tabs.swarm"), id="tab-swarm"),
+                Tab(self.translator.t("tabs.more"), id="tab-more"),
                 id="view-tabs",
                 active="",
             )
@@ -822,7 +875,8 @@ class SamuraiApp(
             yield Static(id="topbar-space")
             yield Static(id="brand")
         yield Horizontal(id="operations-strip")
-        yield Static(id="killchain")
+        yield EvidenceRail(id="killchain")
+        yield Static(id="setup")
         yield Static(id="welcome")
         with Horizontal(id="body"):
             with ContentSwitcher(initial="journal", id="views"):
@@ -839,6 +893,7 @@ class SamuraiApp(
                 yield SideBlock("scope", id="side-access")
                 yield SideBlock("loot", id="side-creds")
         with Horizontal(id="ops-strip"):
+            yield NextActionButton(id="strip-next", classes="strip-item")
             yield Static(id="strip-agents", classes="strip-item")
             yield Static(id="strip-todo", classes="strip-item")
             yield Static(id="strip-task", classes="strip-item")
@@ -863,6 +918,10 @@ class SamuraiApp(
         # selection while the app owns the mouse, so the selection must already
         # be on the clipboard by then — the way opencode does it
         self.watch(self.screen, "_selecting", self._on_selecting, init=False)
+        journal = self.query_one("#journal", BlockJournal)
+        journal.follow_changed = (
+            lambda _enabled: self.call_after_refresh(self._refresh_queue_bar)
+        )
         # the model may ask a question at any point of a run
         if getattr(self.orchestrator, "question_notice", None) is None:
             self.orchestrator.question_notice = self.question_notice_from_thread
@@ -921,19 +980,18 @@ class SamuraiApp(
         for tab_id, key in (
             ("tab-ops", "tabs.ops"),
             ("tab-bounty", "tabs.bounty"),
-            ("tab-hunt", "tabs.hunt"),
             ("tab-scope", "tabs.scope"),
             ("tab-loot", "tabs.loot"),
-            ("tab-swarm", "tabs.swarm"),
+            ("tab-more", "tabs.more"),
         ):
             tab = tabs.query_one(f"#{tab_id}", Tab)
             tab.label = self.translator.t(key)
+        current = self.query_one("#views", ContentSwitcher).current or "journal"
+        self._mark_current_view(str(current))
 
     def _chat_label(self) -> str:
-        """The chat tab is named after the operation; without one it is a plain journal."""
-        return self._auto_title or (self.operation.name if self.operation else "") or (
-            self.translator.t("tabs.chat")
-        )
+        """The operation name lives in its own strip; the primary tab stays Journal."""
+        return str(self.translator.t("tabs.chat"))
 
     #: a long operation title must not eat the tab row and hide later tabs (Loot)
     _CHAT_TAB_LABEL_MAX = 22
@@ -1139,7 +1197,7 @@ class SamuraiApp(
         """True while the operator is reading: dragging, or driving a list."""
         if self.screen.selections:
             return True
-        return isinstance(self.focused, (OptionList, Tabs))
+        return isinstance(self.focused, (OptionList, Tabs, EvidenceRail))
 
     def focus_command_input(self, *, force: bool = False) -> None:
         """Return focus to the command input unless the operator is busy.
@@ -1218,7 +1276,13 @@ class SamuraiApp(
             return
         self._auto_copied = text
         self.copy_to_clipboard(self._selection_clipboard_text(text))
-        self.notify(self.translator.t("mouse.auto-copied", chars=len(text)), timeout=2)
+        result = self._clipboard_result or ClipboardResult("headless", confirmed=False)
+        message = (
+            self.translator.t("mouse.auto-copied", chars=len(text))
+            if result.confirmed or result.backend == "headless"
+            else self.clipboard_status_text(result, len(text))
+        )
+        self.notify(message, timeout=2)
 
     def _toggle_copy_on_select(self) -> None:
         enabled = not self._copy_on_select()
@@ -1278,7 +1342,8 @@ class SamuraiApp(
             self._write_dim(self.translator.t("mouse.nothing-selected"))
             return
         self.copy_to_clipboard(self._selection_clipboard_text(text))
-        self._write_dim(self.translator.t("mouse.copied", chars=len(text)))
+        result = self._clipboard_result or ClipboardResult("headless", confirmed=False)
+        self._write_dim(self.clipboard_status_text(result, len(text)))
 
     def action_quit_requested(self) -> None:
         """First press stops the work, second press leaves.
@@ -1293,7 +1358,8 @@ class SamuraiApp(
         selected = self._selected_text()
         if selected is not None:
             self.copy_to_clipboard(self._selection_clipboard_text(selected))
-            self._write_dim(self.translator.t("mouse.copied", chars=len(selected)))
+            result = self._clipboard_result or ClipboardResult("headless", confirmed=False)
+            self._write_dim(self.clipboard_status_text(result, len(selected)))
             return
         now = time.monotonic()
         if now - self._last_quit_request <= self._QUIT_CONFIRM_SECONDS:
@@ -1335,12 +1401,17 @@ class SamuraiApp(
         self._cycle_view(-1)
 
     def _cycle_view(self, step: int) -> None:
-        panes = [pane for pane, tab in (
-            ("journal", "tab-chat"), ("view-ops", "tab-ops"),
-            ("view-bounty", "tab-bounty"), ("view-hunt", "tab-hunt"),
-            ("view-scope", "tab-scope"), ("view-loot", "tab-loot"),
-            ("view-swarm", "tab-swarm"),
-        ) if pane == "journal" or self.query_one(f"#{tab}", Tab).display]
+        panes = [
+            pane
+            for pane, tab in (
+                ("journal", "tab-chat"),
+                ("view-ops", "tab-ops"),
+                ("view-bounty", "tab-bounty"),
+                ("view-scope", "tab-scope"),
+                ("view-loot", "tab-loot"),
+            )
+            if pane == "journal" or self.query_one(f"#{tab}", Tab).display
+        ]
         current = self.query_one("#views", ContentSwitcher).current or "journal"
         index = panes.index(current) if current in panes else 0
         self._switch_view(panes[(index + step) % len(panes)])
@@ -1382,6 +1453,21 @@ class SamuraiApp(
     #: between narrow and roomy the rail keeps only markers and the counter
     _COMPACT_WIDTH = 110
 
+    def _ascii_enabled(self) -> bool:
+        stored = self.settings.get_value("tui.ascii")
+        if stored in ("1", "0"):
+            return stored == "1"
+        return os.environ.get("SAMURAI_ASCII", "").strip().lower() in ("1", "true", "yes")
+
+    def _glyph(self, name: str) -> str:
+        return glyph(name, ascii_only=self._ascii_enabled())
+
+    def _toggle_ascii(self) -> None:
+        enabled = not self._ascii_enabled()
+        self.settings.set_value("tui.ascii", "1" if enabled else "0")
+        self._write_dim(self.translator.t("ascii.on" if enabled else "ascii.off"))
+        self._refresh_chrome()
+
     def action_toggle_side(self) -> None:
         """Show or hide the side column; a narrow terminal remembers the choice."""
         side = self.query_one("#side", Vertical)
@@ -1412,18 +1498,37 @@ class SamuraiApp(
         self.focus_command_input(force=True)
 
     def copy_to_clipboard(self, text: str) -> None:
-        # OSC 52 first: the only path over SSH, ignored by some terminals
-        super().copy_to_clipboard(text)
+        self._clipboard_result = self.copy_result(text)
+
+    def copy_result(self, text: str) -> ClipboardResult:
+        osc_error = ""
+        try:
+            # OSC 52 first: the only path over SSH, ignored by some terminals
+            super().copy_to_clipboard(text)
+        except Exception as exc:  # noqa: BLE001 - native fallback may still work
+            osc_error = str(exc)
         if self.is_headless:
             # tests and headless runs must never touch the operator's clipboard
-            return
-        if copy_native(text, os.environ) is None and not self._osc52_warned:
-            # no tool reached the clipboard: the copy now depends on the
-            # terminal honouring OSC 52, which the operator must hear about
-            self._osc52_warned = True
-            self._write_dim(self.translator.t("clipboard.osc52-only"))
+            return ClipboardResult("headless", confirmed=False)
+        native = copy_native(text, os.environ)
+        if native is not None:
+            return ClipboardResult(native, confirmed=True)
+        if osc_error:
+            return ClipboardResult("error", confirmed=False, error=osc_error)
+        # No native tool reached the clipboard; OSC 52 was sent but is unconfirmed.
+        return ClipboardResult("osc52", confirmed=False)
+
+    def clipboard_status_text(self, result: ClipboardResult, chars: int) -> str:
+        """Honest user-facing result; OSC 52 has no delivery acknowledgement."""
+        if result.confirmed or result.backend == "headless":
+            return str(self.translator.t("mouse.copied", chars=chars))
+        if result.backend == "osc52":
+            return str(self.translator.t("clipboard.osc52-unconfirmed", chars=chars))
+        return str(self.translator.t("clipboard.failed", error=result.error or result.backend))
 
     def on_tabs_tab_activated(self, event: Tabs.TabActivated) -> None:
+        if self._suppress_tab_activations:
+            return
         # The Tabs widget fires one TabActivated for the first tab while
         # mounting; that one must not switch away from the chat journal.
         self._tab_activations_seen += 1
@@ -1434,10 +1539,79 @@ class SamuraiApp(
             event.tabs.active = ""
             return
         pane = self._VIEW_BY_TAB.get(str(event.tab.id))
+        if str(event.tab.id) == "tab-more":
+            current = self.query_one("#views", ContentSwitcher).current or "journal"
+            self._suppress_tab_activations += 1
+            try:
+                event.tabs.active = self._TAB_BY_VIEW.get(str(current), "")
+            finally:
+                self._suppress_tab_activations -= 1
+            self._show_more_views()
+            return
         if pane is None:
             return
         self._switch_view(pane)
 
+    def _show_more_views(self) -> None:
+        picks = [
+            ("attack", self.translator.t("tabs.specialized-attack"), ""),
+            ("bounty", self.translator.t("tabs.specialized-bounty"), ""),
+            ("hypotheses", self.translator.t("tabs.specialized-hypotheses"), ""),
+            ("coverage", self.translator.t("tabs.specialized-coverage"), ""),
+        ]
+        if self.child_runs():
+            picks.append(("swarm", self.translator.t("tabs.swarm"), ""))
+        self.push_screen(
+            PickerScreen(
+                self.translator,
+                "tabs.more-title",
+                "tabs.more-hint",
+                "tabs.more-empty",
+                picks,
+            ),
+            self._on_more_view,
+        )
+
+    def _on_more_view(self, choice: str | None) -> None:
+        if choice is None:
+            return
+        if choice == "coverage":
+            self._selected_specialized_view = choice
+            self._refresh_more_tab()
+            self._show_coverage_board()
+            return
+        if choice == "attack":
+            self._selected_specialized_view = choice
+            self._switch_view("journal")
+            self._show_attack_path()
+            return
+        if choice == "bounty":
+            self._selected_specialized_view = choice
+            self._switch_view("view-bounty")
+            return
+        if choice == "hypotheses":
+            self._switch_view("view-hunt")
+            return
+        if choice == "swarm":
+            self._switch_view("view-swarm")
+
+    def _refresh_more_tab(self) -> None:
+        tab = self.query_one("#tab-more", Tab)
+        label = self.translator.t("tabs.more")
+        if self._selected_specialized_view:
+            label = self.translator.t(
+                "tabs.more-current",
+                view=self.translator.t(
+                    f"tabs.specialized-{self._selected_specialized_view}"
+                ),
+            )
+        tab.label = label
+
+    def _mark_current_view(self, pane: str) -> None:
+        current_tab = self._TAB_BY_VIEW.get(pane, "tab-chat")
+        for tab in self.query("#view-tabs Tab"):
+            tab.set_class(tab.id == current_tab, "view-current")
+        self._refresh_more_tab()
 
     def _store_tab_state(self) -> None:
         """Remember the visible operation's view state before switching."""
@@ -1453,6 +1627,7 @@ class SamuraiApp(
             "proposed_plan": self._proposed_plan,
             "killchain_phase": self._killchain_phase,
             "route_model": self._route_model,
+            "selected_specialized_view": self._selected_specialized_view,
         }
 
     def _restore_tab_state(self) -> None:
@@ -1460,6 +1635,7 @@ class SamuraiApp(
             return
         state = self._tab_states.get(self.operation.id)
         if state is None:
+            self._selected_specialized_view = ""
             return
         self._auto_title = state["auto_title"]
         self._chat_history = state["chat_history"]
@@ -1471,14 +1647,24 @@ class SamuraiApp(
         self._killchain_phase = state["killchain_phase"]
         self._restore_chat()
         self._route_model = state.get("route_model")
+        self._selected_specialized_view = state.get("selected_specialized_view", "")
 
     def _switch_view(self, pane: str) -> None:
+        if pane in ("view-hunt", "view-swarm"):
+            self._selected_specialized_view = (
+                "hypotheses" if pane == "view-hunt" else "swarm"
+            )
         tab = self._TAB_BY_VIEW.get(pane)
         if tab is not None and self.query_one("#view-tabs", Tabs).active != tab:
-            self.query_one("#view-tabs", Tabs).active = tab
+            self._suppress_tab_activations += 1
+            try:
+                self.query_one("#view-tabs", Tabs).active = tab
+            finally:
+                self._suppress_tab_activations -= 1
         self.query_one("#views", ContentSwitcher).current = pane
         if pane != "journal":
             self._render_view(pane)
+        self._mark_current_view(pane)
         if pane == "view-scope":
             # the scope tab is clicked and keyed, not typed into
             self.query_one("#view-scope", OptionList).focus()
@@ -1576,6 +1762,7 @@ class SamuraiApp(
         journal = self.query_one("#journal", BlockJournal)
         follow = journal.toggle_follow()
         self._write_dim(self.translator.t("journal.follow-on" if follow else "journal.follow-off"))
+        self._refresh_queue_bar()
 
 
     def action_journal_search(self) -> None:
@@ -1682,6 +1869,8 @@ class SamuraiApp(
             self._write_dim(self.translator.t("chat.closed", name=closed), process=False)
             return
         self.operation = None
+        self._selected_specialized_view = ""
+        self._last_user_text = ""
         self._auto_title = None
         self._graph_used = False
         self._chat_history.clear()
@@ -1736,6 +1925,8 @@ class SamuraiApp(
             self._write_line("[error] " + self.translator.t("status.no-operation"))
             return
         self.operation = operation
+        self._selected_specialized_view = ""
+        self._last_user_text = ""
         self._auto_title = None
         self._graph_used = False
         self._chat_history.clear()
@@ -1762,6 +1953,8 @@ class SamuraiApp(
         operation = self.service.create(name, OperationMode(mode), ScopeContract(includes=includes))
         self.operation = operation
         self._route_model = None
+        self._selected_specialized_view = ""
+        self._last_user_text = ""
         self._auto_title = None
         self._graph_used = False
         self._chat_history.clear()
@@ -1831,8 +2024,38 @@ class SamuraiApp(
         self._write_dim(note, process=False)
         self._refresh_chrome()
 
+    def _scope_rule_details(self, rule: str) -> None:
+        """Read-only selection: rationale without a destructive default action."""
+        if self.operation is None or not rule:
+            return
+        rationale = self._scope_rationale_detail(rule)
+        excluded = rule in self.operation.scope.excludes
+        self.push_screen(
+            InspectorScreen(
+                self.translator,
+                rule,
+                [
+                    (
+                        self.translator.t("scope.details-title"),
+                        [
+                            self.translator.t(
+                                "scope.details-state",
+                                state=self.translator.t(
+                                    "scope.details-excluded"
+                                    if excluded
+                                    else "scope.details-included"
+                                ),
+                            ),
+                            rationale or self.translator.t("scope.details-operator"),
+                        ],
+                    )
+                ],
+                {},
+            )
+        )
+
     def _scope_rule_menu(self, rule: str) -> None:
-        """Right-click on a scope rule: exclude/restore, remove or edit it."""
+        """Right-click only: explicit exclude/restore, remove or edit actions."""
         if self.operation is None or not rule:
             return
         excluded = rule in self.operation.scope.excludes
@@ -1869,6 +2092,19 @@ class SamuraiApp(
         self.operation = self.service.replace_scope(self.operation.id, updated)
         self._write_dim(self.translator.t("scope.rule-removed", rule=rule), process=False)
         self._refresh_chrome()
+
+    async def _add_scope_rule(self) -> None:
+        """Keyboard equivalent of `/scope add`, using the same governed edit path."""
+        if self.operation is None:
+            return
+        answer = await self.push_screen_wait(
+            ArgumentScreen(
+                self.translator,
+                self.translator.t("scope.add-prompt"),
+            )
+        )
+        if self.operation is not None and answer and answer.strip():
+            self._scope_edit(add=[answer.strip()])
 
     async def _edit_scope_rule(self, rule: str) -> None:
         """Rename a scope rule in place, keeping whichever set it was in."""
@@ -1946,7 +2182,7 @@ class SamuraiApp(
             if excluded:
                 label = f"+ {row.rule}  {self.translator.t('scope.tab-excluded')}"
             else:
-                label = f"{'●' if row.hit else '○'} {row.rule}"
+                label = f"{self._glyph('dot') if row.hit else self._glyph('pending')} {row.rule}"
             if row.note:
                 label += f"  {row.note}"
             event = rationales.get(row.rule.lower())
@@ -1975,12 +2211,19 @@ class SamuraiApp(
 
     def _render_scope_view(self) -> None:
         listed = self.query_one("#view-scope", OptionList)
+        previous_rule = ""
+        if listed.highlighted is not None and listed.highlighted < listed.option_count:
+            previous_rule = str(listed.get_option_at_index(listed.highlighted).id or "")
         options = self._scope_options()
         listed.clear_options()
         if not options:
             listed.add_option(Option(self.translator.t("scope.tab-empty"), id=""))
             return
         listed.add_options(options)
+        rule_ids = [str(option.id or "") for option in options]
+        listed.highlighted = (
+            rule_ids.index(previous_rule) if previous_rule in rule_ids else 0
+        )
 
     _TASK_COLORS = {
         "done": "success",
@@ -2210,7 +2453,7 @@ class SamuraiApp(
         if event.option is None:
             return
         if event.option_list.id == "view-scope":
-            self._toggle_scope_rule(str(event.option.id or ""))
+            self._scope_rule_details(str(event.option.id or ""))
             return
         if event.option_list.id != "command-suggestions":
             return
@@ -2983,6 +3226,19 @@ class SamuraiApp(
             argument = answer
         self._run_command(spec, argument)
 
+    def _record_command_usage(self, name: str) -> None:
+        """Shared slash/palette usage, separate from deduplicated shell history."""
+        self._command_recent = [name, *(item for item in self._command_recent if item != name)][
+            :20
+        ]
+        self._command_frequency[name] = self._command_frequency.get(name, 0) + 1
+        self.settings.set_value(
+            "tui.command_usage",
+            json.dumps(
+                {"recent": self._command_recent, "counts": self._command_frequency}
+            ),
+        )
+
     def _run_command(self, spec: CommandSpec, argument: str) -> None:
         if spec.needs_operation and self.operation is None:
             self._write_line("[error] " + self.translator.t("palette.no-operation"))
@@ -2993,6 +3249,7 @@ class SamuraiApp(
             except AccessError as exc:
                 self._write_line(f"[access] {exc}")
                 return
+        self._record_command_usage(spec.name)
         handler = getattr(self, spec.handler)
         handler(argument) if spec.takes_argument else handler()
 
@@ -3519,9 +3776,27 @@ class SamuraiApp(
             (t.t("sessions.section.findings"), findings),
         ]
 
+    def action_copy_block(self, run_id: str | None, fallback: str) -> None:
+        """Keyboard copy of a ToolBlock: original run parameters over display text."""
+        text = fallback
+        if run_id:
+            try:
+                run = self.execution.get_run(run_id)
+                text = self._run_command_text(run) or fallback
+            except Exception:  # noqa: BLE001 - the visible block is a safe fallback
+                pass
+        self._copy_text(text, self.translator.t("mouse.copied", chars=len(text)))
+
     def _copy_text(self, text: str, note: str) -> None:
         self.copy_to_clipboard(text)
-        self._write_dim(note)
+        result = self._clipboard_result
+        if result is None:  # compatibility with embedders' simple clipboard mocks
+            self._write_dim(note)
+            return
+        message = note if result.confirmed or result.backend == "headless" else (
+            self.clipboard_status_text(result, len(text))
+        )
+        self._write_dim(message)
 
     @staticmethod
     def _run_command_text(run: ToolRun) -> str:
@@ -3708,7 +3983,13 @@ class SamuraiApp(
         self._show_help()
 
     def _show_help(self) -> None:
-        self.push_screen(HelpScreen(self.translator, self.keymap))
+        current = self.query_one("#views", ContentSwitcher).current
+        context = (
+            "scope"
+            if current == "view-scope"
+            else ("running" if self._chat_busy else "idle")
+        )
+        self.push_screen(HelpScreen(self.translator, self.keymap, context=context))
 
     def _cmd_exit(self) -> None:
         # ``_exit`` is already Textual's own hook, so the command differs
@@ -4546,11 +4827,9 @@ class SamuraiApp(
         """Every running member of the current swarm: task, tool, last note."""
         panel = self.query_one("#side-swarm", Static)
         children = self.child_runs()
-        self.query_one("#tab-swarm", Tab).display = bool(children)
         if not children:
             if self.query_one("#views", ContentSwitcher).current == "view-swarm":
-                self.query_one("#views", ContentSwitcher).current = "journal"
-                self.query_one("#view-tabs", Tabs).active = "tab-chat"
+                self._switch_view("journal")
         else:
             self.query_one("#view-swarm", BlockJournal).set_lines(
                 self._swarm_lines(children)
@@ -5000,14 +5279,159 @@ class SamuraiApp(
         self._write_dim(self.translator.t("chat.closed", name=operation_id), process=False)
         self._refresh_operations_strip()
 
+    def _evidence_summary(self) -> EvidenceSummary:
+        """Current proof facts only; no phase ownership is invented for findings."""
+        from samurai_ai.tui.killchain import summarize_evidence
+
+        if self.operation is None:
+            return summarize_evidence((), artifact_count=0)
+        findings = list(self.kernel.kernel.list_findings(self.operation.id))
+        stale = {
+            finding.id
+            for finding in findings
+            if finding.evidence_ids and self._evidence_stale(finding.id)
+        }
+        return summarize_evidence(
+            findings,
+            artifact_count=len(self.kernel.kernel.list_artifacts(self.operation.id)),
+            stale_finding_ids=stale,
+        )
+
+    def _compact_evidence_line(
+        self, current: Any, summary: EvidenceSummary, counter: Text
+    ) -> Text:
+        """Linked essential rail with bounded secondary reason/missing prose."""
+        separator = self._glyph("separator")
+
+        def clipped(text: str, limit: int = 12) -> str:
+            if Text(text).cell_len <= limit:
+                return text
+            suffix = "..." if self._ascii_enabled() else "…"
+            return text[: max(1, limit - len(suffix))] + suffix
+
+        details = Text()
+        if current is not None and current.state is PhaseState.BLOCKED:
+            details.append(
+                f" {separator} "
+                + self.translator.t("rail.blocked", reason=clipped(current.reason))
+            )
+        if current is not None and current.missing:
+            details.append(
+                f" {separator} "
+                + clipped(
+                    self.translator.t(
+                        "killchain.missing", items=", ".join(current.missing)
+                    )
+                )
+            )
+
+        short_details = Text()
+        if current is not None and current.state is PhaseState.BLOCKED:
+            short_details.append(
+                f" {separator} " + self.translator.t("rail.blocked-short")
+            )
+        if current is not None and current.missing:
+            short_details.append(
+                f" {separator} " + self.translator.t("rail.missing-short")
+            )
+
+        evidence = Text()
+        findings = self.kernel.kernel.list_findings(self.operation.id) if self.operation else []
+        if summary.candidates:
+            candidate = next(
+                finding
+                for finding in findings
+                if finding.status in (FindingStatus.CANDIDATE, FindingStatus.VALIDATING)
+            )
+            evidence.append_text(
+                entity_span(
+                    "? " + self.translator.t("rail.candidate-short", count=summary.candidates),
+                    "finding",
+                    candidate.id,
+                    base_style=self.paint("warning"),
+                )
+            )
+        if summary.validated:
+            validated = next(
+                finding
+                for finding in findings
+                if finding.status
+                in (FindingStatus.VALIDATED, FindingStatus.REPORTED, FindingStatus.FIXED)
+            )
+            evidence.append_text(
+                entity_span(
+                    f" {separator} {self._glyph('complete')} "
+                    + self.translator.t("rail.validated-short", count=summary.validated),
+                    "finding",
+                    validated.id,
+                    base_style=self.paint("success"),
+                )
+            )
+        if summary.artifacts and self.operation is not None:
+            artifact = self.kernel.kernel.list_artifacts(self.operation.id)[0]
+            evidence.append_text(
+                entity_span(
+                    f" {separator} "
+                    + self.translator.t("rail.artifacts", count=summary.artifacts),
+                    "artifact",
+                    artifact.id,
+                    base_style=self.paint("accent-alt"),
+                )
+            )
+        if summary.stale:
+            marker = self._glyph("stale")
+            evidence.append(
+                f" {separator} {marker}"
+                + (" " if marker else "")
+                + self.translator.t("rail.stale"),
+                style=self.paint("warning"),
+            )
+
+        def compose(
+            include_current: bool, details_mode: str, include_counter: bool
+        ) -> Text:
+            line = Text()
+            if include_current and current is not None:
+                marker_name = {
+                    PhaseState.COMPLETE: "complete",
+                    PhaseState.ACTIVE: "active",
+                    PhaseState.BLOCKED: "blocked",
+                    PhaseState.READY: "ready",
+                    PhaseState.NOT_STARTED: "pending",
+                }[current.state]
+                line.append(f"{self._glyph(marker_name)} {self._phase_label(current.phase)} ")
+                line.append(f" {self._glyph('rail')} ")
+            if details_mode == "full":
+                line.append_text(details)
+                line.append(" ")
+            elif details_mode == "short":
+                line.append_text(short_details)
+                line.append(" ")
+            line.append_text(evidence)
+            if include_counter and str(counter):
+                line.append(f" {self._glyph('rail')} ")
+                line.append_text(counter)
+            return line
+
+        line = compose(True, "full", True)
+        if line.cell_len > self.size.width - 2:
+            line = compose(False, "full", True)
+        if line.cell_len > self.size.width - 2:
+            line = compose(False, "short", True)
+        if line.cell_len > self.size.width - 2:
+            line = compose(False, "short", False)
+        return line
+
     def _refresh_killchain(self) -> None:
         """Draw the rail from proven state, with the current phase's exit gap."""
         from samurai_ai.tui.killchain import PhaseState, phase_views
 
-        widget = self.query_one("#killchain", Static)
+        widget = self.query_one("#killchain", EvidenceRail)
+        rail_entries: list[tuple[str, str]] = []
         chain = self._killchain()
         if not chain or self.size.width < 60:
             widget.display = False
+            widget.set_entries([])
             return
         widget.display = True
         views = phase_views(
@@ -5025,6 +5449,7 @@ class SamuraiApp(
             self._stage_nudged = False
         compact = self.size.width < self._COMPACT_WIDTH
         line = Text()
+        separator = self._glyph("separator")
         for view in views:
             if compact and view.phase != chain.current:
                 continue
@@ -5035,52 +5460,125 @@ class SamuraiApp(
                 PhaseState.READY: "bold success",
                 PhaseState.NOT_STARTED: "dim text-faint",
             }[view.state]
-            label = f"{view.marker} {self._phase_label(view.phase)} "
-            if view.state in (PhaseState.ACTIVE, PhaseState.BLOCKED, PhaseState.READY):
-                line.append_text(
-                    entity_span(label, "phase", view.phase, base_style=self.paint(style))
-                )
-            else:
-                line.append(label, style=self.paint(style))
+            marker_name = {
+                PhaseState.COMPLETE: "complete",
+                PhaseState.ACTIVE: "active",
+                PhaseState.BLOCKED: "blocked",
+                PhaseState.READY: "ready",
+                PhaseState.NOT_STARTED: "pending",
+            }[view.state]
+            label = f"{self._glyph(marker_name)} {self._phase_label(view.phase)} "
+            line.append_text(
+                entity_span(label, "phase", view.phase, base_style=self.paint(style))
+            )
+            rail_entries.append(("phase", view.phase))
             if view.state in (PhaseState.ACTIVE, PhaseState.READY) and not compact:
                 hint = self.translator.t(f"killchain.exit.{view.phase}")
                 if hint != f"killchain.exit.{view.phase}":
-                    line.append(f"· {hint} ", style=self.paint("dim text-faint"))
+                    line.append(f"{separator} {hint} ", style=self.paint("dim text-faint"))
                 if view.goal:
-                    line.append(f"· {view.goal} ", style=self.paint("dim text-faint"))
+                    line.append(f"{separator} {view.goal} ", style=self.paint("dim text-faint"))
         current = next((view for view in views if view.phase == chain.current), None)
-        if compact:
-            current = None
         if current is not None and current.state is PhaseState.BLOCKED:
-            line.append(f"· ✖ {current.reason} ", style=self.paint("danger"))
+            line.append(
+                f"{separator} {self._glyph('blocked')} {current.reason} ",
+                style=self.paint("danger"),
+            )
         if current is not None and current.missing:
             line.append(
-                self.translator.t("killchain.missing", items=", ".join(current.missing)),
+                f"{separator} "
+                + self.translator.t("killchain.missing", items=", ".join(current.missing)),
                 style=self.paint("dim warning"),
             )
         coverage = None if compact else self._coverage_counts()
         if coverage is not None and coverage[1]:
             line.append(
-                self.translator.t("killchain.coverage", done=coverage[0], total=coverage[1]),
+                f" {self._glyph('rail')} "
+                + self.translator.t("killchain.coverage", done=coverage[0], total=coverage[1]),
                 style=self.paint("dim text-faint"),
             )
+        summary = self._evidence_summary()
+        if summary.candidates or summary.validated or summary.artifacts:
+            line.append(f" {self._glyph('rail')} ", style=self.paint("border"))
+            findings = self.kernel.kernel.list_findings(self.operation.id) if self.operation else []
+            if summary.candidates:
+                candidate = next(
+                    finding
+                    for finding in findings
+                    if finding.status in (FindingStatus.CANDIDATE, FindingStatus.VALIDATING)
+                )
+                line.append_text(
+                    entity_span(
+                        "? "
+                        + self.translator.t("rail.candidate", count=summary.candidates),
+                        "finding",
+                        candidate.id,
+                        base_style=self.paint("warning"),
+                    )
+                )
+                rail_entries.append(("finding", candidate.id))
+            if summary.validated:
+                validated = next(
+                    finding
+                    for finding in findings
+                    if finding.status
+                    in (FindingStatus.VALIDATED, FindingStatus.REPORTED, FindingStatus.FIXED)
+                )
+                line.append_text(
+                    entity_span(
+                        f" {separator} {self._glyph('complete')} "
+                        + self.translator.t("rail.validated", count=summary.validated),
+                        "finding",
+                        validated.id,
+                        base_style=self.paint("success"),
+                    )
+                )
+                rail_entries.append(("finding", validated.id))
+            if summary.artifacts and self.operation is not None:
+                artifact = self.kernel.kernel.list_artifacts(self.operation.id)[0]
+                line.append_text(
+                    entity_span(
+                        f" {separator} "
+                        + self.translator.t("rail.artifacts", count=summary.artifacts),
+                        "artifact",
+                        artifact.id,
+                        base_style=self.paint("accent-alt"),
+                    )
+                )
+                rail_entries.append(("artifact", artifact.id))
+            if summary.stale:
+                stale_marker = self._glyph("stale")
+                spacer = " " if stale_marker else ""
+                line.append(
+                    f" {separator} {stale_marker}{spacer}"
+                    + self.translator.t("rail.stale"),
+                    style=self.paint("warning"),
+                )
+        counter = Text()
         if chain.counter_label:
             total = f"/{chain.counter_total}" if chain.counter_total else ""
+            line.append(self._glyph("rail") + " ")
             counter = Text(
                 f"{self.translator.t('killchain.counter.' + chain.counter_label)} "
                 f"{chain.counter_done}{total}",
                 style=self.paint("accent"),
             )
-            if compact:
-                available = max(8, self.size.width - counter.cell_len - 5)
-                line.truncate(available, overflow="ellipsis")
-            line.append("│ ")
             line.append_text(counter)
+        if compact or line.cell_len > self.size.width - 2:
+            line = self._compact_evidence_line(current, summary, counter)
         widget.update(line)
+        widget.set_entries(rail_entries)
         if chain.current and chain.current != self._killchain_phase:
             previous, self._killchain_phase = self._killchain_phase, chain.current
             if previous:
                 self._killchain_moved(previous, chain.current)
+
+    def _open_evidence_rail_entry(self, kind: str, ref: str) -> None:
+        """Keyboard and mouse share the same existing read-only drill-down."""
+        if kind == "phase":
+            self._open_phase_board(ref)
+            return
+        self.action_inspect_full(kind, ref)
 
     def _coverage_counts(self) -> tuple[int, int] | None:
         """(covered, total) over surface and check classes, for the rail."""
@@ -5147,6 +5645,54 @@ class SamuraiApp(
             names.append(artifact.kind.value)
         return names
 
+    def _setup_steps(self) -> list[str]:
+        """Incomplete setup actions, derived fresh instead of persisted onboarding state."""
+        steps: list[str] = []
+        if not self._directory_trusted():
+            steps.append(self.translator.t("setup.project"))
+        model = self._active_chat_model()
+        provider_id = ""
+        model_verified = False
+        try:
+            provider_id = parse_model_id(model)[0] if model else ""
+            provider = self.models.registry.get_provider(provider_id)
+            if provider.api_family.value == "ollama":
+                model_verified = model in self._discovered_models.get(
+                    provider_id, frozenset()
+                )
+            elif model:
+                self.models.resolve_model(model)
+                model_verified = True
+        except (ModelError, ModelNotFoundError):
+            model_verified = False
+        if (
+            not provider_id
+            or not model_verified
+            or self._provider_health.get(provider_id) != "healthy"
+        ):
+            steps.append(self.translator.t("setup.model"))
+        operation = self.operation
+        if operation is None or operation.status is OperationStatus.COMPLETE:
+            steps.append(self.translator.t("setup.operation"))
+        elif not operation.scope.includes and not operation.scope.hosts:
+            steps.append(self.translator.t("setup.scope"))
+        if not self._last_user_text and not any(
+            is_operator_turn(message) for message in self._chat_history
+        ):
+            steps.append(self.translator.t("setup.first-prompt"))
+        return steps
+
+    def _refresh_setup_checklist(self) -> None:
+        setup = self.query_one("#setup", Static)
+        steps = self._setup_steps()
+        setup.display = bool(steps)
+        if not steps:
+            return
+        content = Text(self.translator.t("setup.title"), style=self.paint("bold accent"))
+        for step in steps:
+            content.append(f"\n{self._glyph('pending')} {step}", style=self.paint("text-dim"))
+        setup.update(content)
+
     def _refresh_welcome(self) -> None:
         welcome = self.query_one("#welcome", Static)
         if self.operation is not None:
@@ -5186,6 +5732,11 @@ class SamuraiApp(
         """The keys that matter in this screen and run state, from the live map."""
         bar = self.query_one("#hint-bar", Static)
         context = context_for(self.screen, chat_busy=self._chat_busy)
+        if (
+            context != "modal"
+            and self.query_one("#views", ContentSwitcher).current == "view-scope"
+        ):
+            context = "scope"
         modal_hints = getattr(self.screen, "HINT_KEYS", None)
         bar.update(
             render_hints(
@@ -5210,14 +5761,140 @@ class SamuraiApp(
             parts.append(f"{name} n/a")
         return " · ".join(parts)
 
+    def action_show_status_inspector(self) -> None:
+        """F2: secondary telemetry without crowding the primary status line."""
+        model = self._active_chat_model() or self.translator.t("status.no-model")
+        reasoning = self.models.default_reasoning_effort() or "off"
+        operation = self.operation
+        operation_lines = (
+            [
+                f"id: {operation.id}",
+                f"name: {operation.name}",
+                f"mode: {operation.mode.value}",
+                f"status: {operation.status.value}",
+            ]
+            if operation is not None
+            else [self.translator.t("status.no-operation")]
+        )
+        usage_lines = [
+            f"cwd: {self._short_cwd()}",
+            f"model: {model}",
+            f"reasoning: {reasoning}",
+            f"context: {self._ctx_tokens}/{self._context_limit() or '—'}",
+            f"cache: {self._cache_share:.0%}",
+            f"tokens: {self._glyph('up')}{self._sent_tokens} "
+            f"{self._glyph('down')}{self._recv_tokens} Σ{self._run_tokens}",
+            f"cost: {self._cost_text() or '—'}",
+            f"version: {__version__}",
+        ]
+        self.push_screen(
+            InspectorScreen(
+                self.translator,
+                self.translator.t("status.inspector-title"),
+                [
+                    (self.translator.t("status.inspector-operation"), operation_lines),
+                    (self.translator.t("status.inspector-usage"), usage_lines),
+                ],
+                {},
+            )
+        )
+
+    def _next_action(self) -> NextAction | None:
+        """Read current objects only; this selector never advances domain state."""
+        if self.operation is None:
+            return None
+        operation_id = self.operation.id
+        candidates: list[NextAction] = []
+        for approval in self.kernel.kernel.list_approvals(
+            operation_id, status=ApprovalStatus.PENDING
+        ):
+            candidates.append(NextAction("approval", approval.id, approval.action))
+        for blocker in self.reviewers.open_blockers(operation_id):
+            candidates.append(NextAction("blocker", blocker.id, blocker.text))
+        for finding in self.kernel.kernel.list_findings(operation_id):
+            if finding.status in (FindingStatus.CANDIDATE, FindingStatus.VALIDATING):
+                candidates.append(NextAction("validation", finding.id, finding.title))
+        plan = self.kernel.get_current_plan(operation_id)
+        if plan is not None:
+            for task in plan.tasks:
+                if task.status is TaskStatus.BLOCKED:
+                    candidates.append(
+                        NextAction("blocker", f"task:{task.id}", task.title)
+                    )
+            for gate in plan.gates:
+                if gate.status is GateStatus.PENDING and all(
+                    self.kernel.kernel.artifact_exists(
+                        operation_id, requirement, gate_id=gate.id
+                    )
+                    for requirement in gate.required_artifacts
+                ):
+                    candidates.append(NextAction("gate", gate.id, gate.name))
+        for index, (title, status) in enumerate(self._turn_todo):
+            if status != "done":
+                candidates.append(NextAction("todo", f"turn:{index}", title))
+        if plan is not None:
+            for task in plan.tasks:
+                if task.status in (TaskStatus.PENDING, TaskStatus.IN_PROGRESS):
+                    candidates.append(NextAction("todo", f"task:{task.id}", task.title))
+        return choose_next_action(candidates)
+
+    def action_next_action(self) -> None:
+        self._open_next_action()
+
+    def _open_next_action(self) -> None:
+        action = self._next_action()
+        if action is None:
+            self._write_dim(self.translator.t("next.none"))
+            return
+        if action.kind == "approval":
+            self._inspect_full("approval", action.ref)
+            return
+        if action.kind == "validation":
+            self._inspect_full("finding", action.ref)
+            return
+        if action.kind == "gate":
+            self._open_phase_board(action.ref)
+            return
+        if action.ref.startswith("task:"):
+            self._show_task_board(action.ref.removeprefix("task:"))
+            return
+        if action.kind == "todo":
+            self._switch_view("view-hunt")
+            return
+        self.push_screen(
+            InspectorScreen(
+                self.translator,
+                action.title,
+                [(self.translator.t("next.blocker"), [action.title])],
+                {},
+            )
+        )
+
+    def _refresh_next_action(self) -> None:
+        item = self.query_one("#strip-next", Static)
+        action = self._next_action()
+        item.display = action is not None
+        if action is None:
+            return
+        item.update(
+            Text(
+                self.translator.t("next.label", label=action.title),
+                style=self.paint("bold accent-alt"),
+            )
+        )
+        item.tooltip = self.translator.t("next.open-hint")
+
     def _refresh_chrome(self) -> None:
         self._refresh_hint_bar()
         self._refresh_queue_bar()
         self._refresh_operations_strip()
         self._refresh_killchain()
+        self._refresh_setup_checklist()
         self._refresh_welcome()
         self.query_one("#brand", Static).update(self._brand_text())
         self.query_one("#tab-chat", Tab).label = self._chat_tab_label()
+        current_view = str(self.query_one("#views", ContentSwitcher).current or "journal")
+        self._mark_current_view(current_view)
         workspace = Text.assemble(
             (self.translator.t("side.workspace"), self.paint("dim text-faint")),
             ("\n" + self._short_cwd(), self.paint("accent")),
@@ -5230,18 +5907,13 @@ class SamuraiApp(
         self._refresh_swarm_panel()
         self._refresh_side_blocks()
         model = self._active_chat_model()
-        directory = self._short_cwd()
-        if not self._directory_trusted():
-            directory += self.translator.t("trust.untrusted-marker")
         compact = self.size.width < self._NARROW_WIDTH
-        segments = [
-            StatusSegment(Text(directory, style=self.paint("dim $text-dim")), 100, 8)
-        ]
+        segments: list[StatusSegment] = []
         # Green dot: ask before running OS commands; red dot: never ask.
         mode = self._permission_mode
         mode_text = Text()
         mode_text.append(
-            "●",
+            self._glyph("dot"),
             style=self.paint(
                 {
                     PermissionMode.ASK: "success",
@@ -5262,7 +5934,7 @@ class SamuraiApp(
             if reasoning != "off":
                 model_text += f" ~{reasoning}" if compact else f" reasoning={reasoning}"
             segments.append(
-                StatusSegment(Text(model_text, style=self.paint("dim $text-dim")), 70, 8)
+                StatusSegment(Text(model_text, style=self.paint("dim $text-dim")), 30, 8)
             )
         limit = self._context_limit()
         if limit:
@@ -5273,37 +5945,22 @@ class SamuraiApp(
             else:
                 filled = min(10, round(ratio * 10))
                 context_text = (
-                    "▓" * filled + "░" * (10 - filled)
+                    self._glyph("bar-full") * filled
+                + self._glyph("bar-empty") * (10 - filled)
                     + f" {self._ctx_tokens // 1000}k/{limit // 1000}k"
                 )
             segments.append(StatusSegment(Text(context_text, style=self.paint(token)), 10))
-        else:
+        elif self._ctx_tokens:
             context_text = f"ctx {self._ctx_tokens}" if compact else f"ctx {self._ctx_tokens} tok"
             segments.append(StatusSegment(Text(context_text), 10))
-        if self._cache_share:
-            segments.append(
-                StatusSegment(
-                    Text(f"⚡{self._cache_share:.0%}", style=self.paint("success")), 85
-                )
-            )
-        token_text = (
-            f"⇈{self._sent_tokens // 1000}k ⇊{self._recv_tokens // 1000}k Σ{self._run_tokens}"
-            if compact
-            else f"⇈{self._sent_tokens // 1000}k ⇊{self._recv_tokens // 1000}k"
-            f" · Σ {self._run_tokens} tok"
-        )
-        segments.append(
-            StatusSegment(Text(token_text, style=self.paint("dim $text-dim")), 80)
-        )
-        if self._run_costs or self._run_cost_unknown:
-            segments.append(
-                StatusSegment(Text(self._cost_text(), style=self.paint("dim $text-dim")), 90)
-            )
         if self._turn_started is not None:
             elapsed = int(time.monotonic() - self._turn_started)
             segments.append(
                 StatusSegment(
-                    Text(f"⏱ {elapsed // 60}:{elapsed % 60:02d}", style=self.paint("$accent")),
+                    Text(
+                        f"{self._glyph('clock')} {elapsed // 60}:{elapsed % 60:02d}",
+                        style=self.paint("$accent"),
+                    ),
                     0,
                 )
             )
@@ -5311,7 +5968,12 @@ class SamuraiApp(
                 # several commands of one round run together: count them
                 segments.append(
                     StatusSegment(
-                        Text(f"▶ {self._running_tools}∥", style=self.paint("dim $text-dim")), 0
+                        Text(
+                            f"{self._glyph('tool')} {self._running_tools}"
+                            f"{self._glyph('parallel')}",
+                            style=self.paint("dim $text-dim"),
+                        ),
+                        0,
                     )
                 )
             elif self._current_tool:
@@ -5319,7 +5981,7 @@ class SamuraiApp(
                 segments.append(
                     StatusSegment(
                         Text(
-                            f"▶ {self._current_tool[:tool_length]}",
+                            f"{self._glyph('tool')} {self._current_tool[:tool_length]}",
                             style=self.paint("dim $text-dim"),
                         ),
                         0,
@@ -5329,9 +5991,15 @@ class SamuraiApp(
         if notices:
             # findings / secrets / errors set apart; /last jumps to the newest
             segments.append(
-                StatusSegment(Text(f"⚑ {notices}", style=self.paint("bold $accent-alt")), 0)
+                StatusSegment(
+                    Text(
+                        f"{self._glyph('notice')} {notices}",
+                        style=self.paint("bold $accent-alt"),
+                    ),
+                    0,
+                )
             )
-        segments.append(StatusSegment(Text("/help"), 50 if self._turn_started else 15))
+        segments.append(StatusSegment(Text("/help"), 40))
         bar = render_status(segments, max(0, self.size.width - 2))
         self.query_one("#status-bar", Static).update(bar)
         self._refresh_ops_strip()
@@ -5369,10 +6037,8 @@ class SamuraiApp(
         )
 
     def _refresh_hunt_tab(self) -> None:
-        """The progress tab exists for every operation: findings and hypotheses
-        live there even when no brute-force/fuzz task is in the plan."""
-        tab = self.query_one("#tab-hunt", Tab)
-        tab.display = self.operation is not None
+        """Primary operation views plus a stable More selector."""
+        self.query_one("#tab-more", Tab).display = True
         # the scope tab edits the contract, so it only shows with an operation
         self.query_one("#tab-scope", Tab).display = self.operation is not None
         # loot (findings, creds, flags) is per-operation too
@@ -5440,8 +6106,10 @@ class SamuraiApp(
         todo_item = self.query_one("#strip-todo", Static)
         task_item = self.query_one("#strip-task", Static)
         goal_item = self.query_one("#strip-goal", Static)
+        next_item = self.query_one("#strip-next", Static)
+        self._refresh_next_action()
         if not self.operation:
-            for item in (agents_item, todo_item, task_item, goal_item):
+            for item in (agents_item, todo_item, task_item, goal_item, next_item):
                 item.display = False
             return
         if self.operation.goal:
@@ -5607,22 +6275,105 @@ class SamuraiApp(
         self._refresh_chrome()
 
     def _show_model_picker(self) -> None:
+        """`/model`: switch inside the active/default provider without a catalog detour."""
+        current = self._active_chat_model()
+        try:
+            provider_id = parse_model_id(current)[0] if current else ""
+        except ModelError:
+            provider_id = ""
+        if provider_id:
+            try:
+                self.models.registry.get_provider(provider_id)
+            except ModelNotFoundError:
+                provider_id = ""
+        if not provider_id:
+            self._show_connect()
+            return
+        self.run_worker(
+            self._open_model_picker(provider_id, return_to_connect=False),
+            exclusive=True,
+        )
+
+    def _show_connect(self) -> None:
+        """`/connect`: manage providers and credentials."""
         self.run_worker(self._open_connect(), exclusive=True)
 
-    async def _open_connect(self) -> None:
+    async def _open_connect(self, status_text: str = "") -> None:
         """Step one of /connect: pick a provider (or a custom endpoint)."""
         providers = self.models.list_providers()
+        for provider in providers:
+            provider["custom"] = bool(
+                self.models.endpoints is not None
+                and self.models.endpoints.get(str(provider["id"])) is not None
+            )
         self._key_secret_by_provider = {
             provider["id"]: provider["secret_name"]
             for provider in providers
             if provider["secret_name"]
         }
-        current = self.models.default_model()
-        current_provider = parse_model_id(current)[0] if current else None
+        current = self._active_chat_model()
+        try:
+            current_provider = parse_model_id(current)[0] if current else None
+        except ModelError:
+            current_provider = None
         self.push_screen(
-            ConnectScreen(self.translator, providers, current_provider),
+            ConnectScreen(
+                self.translator,
+                providers,
+                current_provider,
+                status_text=status_text,
+                health_by_provider=dict(self._provider_health),
+                on_test=self._start_provider_health,
+                on_edit=self._edit_provider,
+                on_remove=self._remove_provider,
+            ),
             self._on_provider_chosen,
         )
+
+    def _begin_provider_health(self, provider_id: str) -> int:
+        generation = self._provider_health_generation.get(provider_id, 0) + 1
+        self._provider_health_generation[provider_id] = generation
+        self._provider_health[provider_id] = "checking"
+        return generation
+
+    def _settle_provider_health(
+        self, provider_id: str, generation: int, state: str
+    ) -> bool:
+        if self._provider_health_generation.get(provider_id) != generation:
+            return False
+        self._provider_health[provider_id] = state
+        if isinstance(self.screen, ConnectScreen):
+            self.screen.update_provider_health(provider_id, state)
+        return True
+
+    def _reset_provider_health(self, provider_id: str) -> None:
+        generation = self._provider_health_generation.get(provider_id, 0) + 1
+        self._provider_health_generation[provider_id] = generation
+        self._settle_provider_health(provider_id, generation, "unchecked")
+
+    def _start_provider_health(self, provider_id: str) -> None:
+        if self._provider_health.get(provider_id) == "checking":
+            return
+        generation = self._begin_provider_health(provider_id)
+        if isinstance(self.screen, ConnectScreen):
+            self.screen.update_provider_health(provider_id, "checking")
+        self.run_worker(self._run_provider_health(provider_id, generation), exclusive=False)
+
+    async def _run_provider_health(self, provider_id: str, generation: int) -> None:
+        error = ""
+        try:
+            result = await asyncio.to_thread(self.models.health, provider_id)
+            state = "healthy" if result["healthy"] else "unavailable"
+        except asyncio.CancelledError:
+            self._settle_provider_health(provider_id, generation, "unchecked")
+            return
+        except Exception as exc:  # noqa: BLE001 - health is an operator diagnostic
+            state = "unavailable"
+            error = discovery_error_text(self.translator, exc)
+        if not self._settle_provider_health(provider_id, generation, state):
+            return
+        if isinstance(self.screen, ConnectScreen):
+            self.screen.set_status(error)
 
     def _on_provider_chosen(self, choice: tuple[str, str] | None) -> None:
         if choice is None:
@@ -5630,8 +6381,12 @@ class SamuraiApp(
             return
         action, provider_id = choice
         if action == "custom":
+            if self._custom_endpoint_screen is None or self._custom_endpoint_screen.editing:
+                self._custom_endpoint_screen = CustomEndpointScreen(
+                    self.translator, self.models, self.vault, self.settings
+                )
             self.push_screen(
-                CustomEndpointScreen(self.translator, self.models, self.vault, self.settings),
+                self._custom_endpoint_screen,
                 self._on_custom_endpoint_done,
             )
             return
@@ -5640,26 +6395,152 @@ class SamuraiApp(
             return
         self.run_worker(self._open_model_picker(provider_id), exclusive=True)
 
-    async def _open_model_picker(self, provider_id: str) -> None:
-        """Step two of /connect: pick a model of the chosen provider."""
-        model_ids: list[str] = [
-            model.id
-            for model in self.models.list_models(provider_id)
-        ]
-        try:
-            discovered = await asyncio.to_thread(self.models.discover_models, provider_id)
-            for model in discovered:
-                if model.id not in model_ids:
-                    model_ids.append(model.id)
-        except Exception:  # noqa: BLE001 - discovery is best-effort
-            pass
-        current = self.models.default_model()
-        if current and parse_model_id(current)[0] == provider_id and current not in model_ids:
-            model_ids.append(current)
-        if not model_ids:
-            self._write_line("[model] " + self.translator.t("model.empty"))
-            await self._open_connect()
+    def _edit_provider(self, provider_id: str) -> None:
+        if self.models.endpoints is None:
             return
+        endpoint = self.models.endpoints.get(provider_id)
+        if endpoint is None:
+            return
+        if isinstance(self.screen, ConnectScreen):
+            self.screen.dismiss(None)
+        screen = self._custom_endpoint_screen
+        if (
+            screen is None
+            or not screen.editing
+            or screen.initial_provider_id != provider_id
+        ):
+            screen = CustomEndpointScreen(
+                self.translator,
+                self.models,
+                self.vault,
+                self.settings,
+                initial=endpoint,
+            )
+            self._custom_endpoint_screen = screen
+        self.push_screen(screen, self._on_custom_endpoint_done)
+
+    def _remove_provider(self, provider_id: str) -> None:
+        if self.models.endpoints is None:
+            return
+        endpoint = self.models.endpoints.get(provider_id)
+        if endpoint is None:
+            return
+        default_model = self.models.default_model()
+        route_model = self._route_model
+
+        def belongs_to_provider(model_id: str | None) -> bool:
+            try:
+                return bool(model_id and parse_model_id(model_id)[0] == provider_id)
+            except ModelError:
+                return False
+
+        repair_default = belongs_to_provider(default_model)
+        reset_route = belongs_to_provider(route_model)
+        picks: list[tuple[str, str, str]] = []
+        actions: dict[str, str | None] = {}
+        if repair_default:
+            replacements = [
+                model.id
+                for model in self.models.list_models()
+                if model.provider_id != provider_id
+            ]
+            for index, model_id in enumerate(replacements):
+                pick_id = f"replacement-{index}"
+                actions[pick_id] = model_id
+                picks.append(
+                    (
+                        pick_id,
+                        self.translator.t("connect.remove-replace", model=model_id),
+                        "",
+                    )
+                )
+            actions["reset"] = None
+            picks.append(("reset", self.translator.t("connect.remove-reset"), ""))
+        else:
+            actions["confirm"] = None
+            picks.append(
+                (
+                    "confirm",
+                    self.translator.t("connect.remove-confirm", id=provider_id),
+                    "",
+                )
+            )
+
+        def on_choice(choice: str | None) -> None:
+            if choice is not None and choice in actions:
+                self._confirm_remove_provider(
+                    provider_id,
+                    repair_default=repair_default,
+                    reset_route=reset_route,
+                    replacement=actions[choice],
+                )
+
+        self.push_screen(
+            PickerScreen(
+                self.translator,
+                "connect.remove-title",
+                "connect.remove-hint",
+                "connect.remove-empty",
+                picks,
+            ),
+            on_choice,
+        )
+
+    def _confirm_remove_provider(
+        self,
+        provider_id: str,
+        *,
+        repair_default: bool,
+        reset_route: bool,
+        replacement: str | None,
+    ) -> None:
+        try:
+            self.models.remove_endpoint_cascade(
+                provider_id,
+                repair_default=repair_default,
+                replacement=replacement,
+            )
+        except Exception as exc:  # noqa: BLE001 - the transaction leaves the snapshot intact
+            if isinstance(self.screen, ConnectScreen):
+                self.screen.set_status(
+                    self.translator.t("connect.remove-failed", error=str(exc))
+                )
+            return
+        if reset_route:
+            self._reset_model_route("provider_removed")
+        self._reset_provider_health(provider_id)
+        if isinstance(self.screen, ConnectScreen):
+            active_model = self._active_chat_model()
+            try:
+                self.screen.current_provider = (
+                    parse_model_id(active_model)[0] if active_model else None
+                )
+            except ModelError:
+                self.screen.current_provider = None
+            self.screen.remove_provider(provider_id)
+            self.screen.set_status(self.translator.t("connect.removed", id=provider_id))
+        self._write_dim(self.translator.t("connect.removed", id=provider_id))
+        self._refresh_chrome()
+
+    async def _open_model_picker(
+        self, provider_id: str, *, return_to_connect: bool = True
+    ) -> None:
+        """Open one provider's models immediately, then finish cancellable discovery."""
+        known_models = list(self.models.list_models(provider_id))
+        curated_ids = {model.id for model in self.models.registry.static_models}
+        curated_models = [model for model in known_models if model.id in curated_ids]
+        model_ids = [model.id for model in known_models]
+        configured_current = self._active_chat_model()
+        try:
+            same_provider = bool(
+                configured_current
+                and parse_model_id(configured_current)[0] == provider_id
+            )
+        except ModelError:
+            same_provider = False
+        current = configured_current if same_provider else None
+        if current and current not in model_ids:
+            model_ids.append(current)
         reasoning_by_model = {
             model_id: stored
             for model_id in model_ids
@@ -5669,17 +6550,57 @@ class SamuraiApp(
         reasoning = (
             reasoning_by_model.get(current or "") or self.models.default_reasoning_effort() or "off"
         )
-        self.push_screen(
-            ModelPickerScreen(
-                self.translator,
-                model_ids,
-                current,
-                reasoning,
-                current_marker=self.translator.t("model.current-marker"),
-                reasoning_by_model=reasoning_by_model,
-            ),
-            self._on_model_chosen,
+        default_reasoning = self.models.default_reasoning_effort() or "off"
+        provider_family = self.models.registry.get_provider(provider_id).api_family.value
+        health_generation = self._begin_provider_health(provider_id)
+        screen = ModelPickerScreen(
+            self.translator,
+            model_ids,
+            current,
+            reasoning,
+            current_marker=self.translator.t("model.current-marker"),
+            reasoning_by_model=reasoning_by_model,
+            provider_id=provider_id,
+            allow_back=return_to_connect,
+            discovery_pending=True,
+            model_details={model.id: model for model in curated_models},
+            default_reasoning=default_reasoning,
+            provider_family=provider_family,
         )
+        self.push_screen(screen, self._on_model_chosen)
+        try:
+            screen.cancel_discovery = get_current_worker().cancel
+        except NoActiveWorker:
+            pass
+
+        discovery_notice = ""
+        try:
+            discovered = await asyncio.to_thread(self.models.discover_models, provider_id)
+            self._discovered_models[provider_id] = frozenset(
+                model.id for model in discovered
+            )
+            self._settle_provider_health(provider_id, health_generation, "healthy")
+            for model in discovered:
+                if model.id not in model_ids:
+                    model_ids.append(model.id)
+        except asyncio.CancelledError:
+            self._settle_provider_health(provider_id, health_generation, "unchecked")
+            return
+        except Exception as exc:  # noqa: BLE001 - discovery is best-effort
+            self._settle_provider_health(provider_id, health_generation, "unavailable")
+            discovery_notice = discovery_error_text(self.translator, exc)
+
+        if screen not in self.screen_stack:
+            return
+        if not model_ids and return_to_connect and self.screen is screen:
+            self._write_line("[model] " + self.translator.t("model.empty"))
+            screen.dismiss(None)
+            await self._open_connect(discovery_notice)
+            return
+        if not model_ids:
+            self._write_line("[model] " + self.translator.t("model.empty"))
+            discovery_notice = discovery_notice or self.translator.t("model.empty")
+        screen.apply_discovery(model_ids, discovery_notice)
 
     def _active_chat_model(self) -> str | None:
         return self._route_model or self.models.default_model()
@@ -5965,7 +6886,11 @@ class SamuraiApp(
         self._refresh_chrome()
 
     def _on_model_chosen(self, choice: tuple[str, str] | None) -> None:
+        if choice == MODEL_BACK:
+            self.run_worker(self._open_connect(), exclusive=True)
+            return
         if choice is None:
+            self.query_one("#command-input", Input).focus()
             return
         model_id, reasoning = choice
         self.settings.set_value("model.default", model_id)
@@ -5979,7 +6904,7 @@ class SamuraiApp(
         self.query_one("#command-input", Input).focus()
 
     async def _ask_provider_key(self, provider_id: str) -> None:
-        """Take the provider's key once, store it masked, then reopen /connect."""
+        """Take the provider's key once, store it masked, then open its models."""
         secret = getattr(self, "_key_secret_by_provider", {}).get(provider_id)
         if secret is None:
             return
@@ -5987,17 +6912,22 @@ class SamuraiApp(
             ArgumentScreen(
                 self.translator,
                 self.translator.t("model.key-prompt", provider=provider_id),
+                secret=True,
             )
         )
         if not answer:
+            await self._open_connect()
             return
         self.vault.add(secret, answer.strip(), created_by=self._actor())
+        self._provider_health[provider_id] = "unchecked"
         self._write_dim(self.translator.t("model.key-saved", provider=provider_id))
         self._refresh_chrome()
-        await self._open_connect()
+        await self._open_model_picker(provider_id)
 
     def _on_custom_endpoint_done(self, model_id: str | None) -> None:
         if model_id:
+            self._custom_endpoint_screen = None
+            self._reset_provider_health(parse_model_id(model_id)[0])
             self._reset_model_route("model_selected")
             reasoning = self.models.default_reasoning_effort() or "off"
             self._write_line(
@@ -6005,14 +6935,14 @@ class SamuraiApp(
                 + self.translator.t("model.selected", model=model_id, reasoning=reasoning)
             )
             self._refresh_chrome()
-        self.query_one("#command-input", Input).focus()
+            self.query_one("#command-input", Input).focus()
+            return
+        self.run_worker(self._open_connect(), exclusive=True)
 
 
 def _first_code_block(text: str) -> str | None:
-    match = re.search(r"```[^\n]*\n(.*?)```", text, re.DOTALL)
-    if match is None:
-        return None
-    return match.group(1).rstrip("\n")
+    blocks = code_blocks(text)
+    return blocks[0] if blocks else None
 
 
 def _artifact_links(artifact: Artifact) -> str:

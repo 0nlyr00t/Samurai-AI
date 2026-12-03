@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from typing import cast
 
 from rich.text import Text
 from textual.app import ComposeResult
@@ -25,6 +26,7 @@ from textual.widgets import OptionList, Static
 from textual.widgets.option_list import Option
 
 from samurai_ai.i18n import Translator
+from samurai_ai.tui.clipboard import ClipboardApp, ClipboardResult
 
 #: decision strings the screen dismisses with
 DENY = ""
@@ -261,8 +263,11 @@ class AccessPromptScreen(ModalScreen[str]):
         self.reveal(not self.query_one("#access-full", VerticalScroll).display)
 
     def action_copy_command(self) -> None:
-        self.app.copy_to_clipboard(self.action)
-        self.query_one("#access-hint", Static).update(self.translator.t("access.copied"))
+        app = cast("ClipboardApp", self.app)
+        app.copy_to_clipboard(self.action)
+        result = app._clipboard_result or ClipboardResult("headless", confirmed=False)
+        status = app.clipboard_status_text(result, len(self.action))
+        self.query_one("#access-hint", Static).update(status)
 
     def action_allow_once(self) -> None:
         self.dismiss(ONCE)

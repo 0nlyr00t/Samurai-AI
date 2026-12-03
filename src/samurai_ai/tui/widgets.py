@@ -156,27 +156,128 @@ class OperationTab(Static):
 
 
 class ScopeList(OptionList):
-    """The scope tab's rule list.
+    """Scope details on selection; mutations require explicit keyboard actions."""
 
-    A left-click keeps the old behaviour (toggle the rule's exclusion through
-    the list's own selection). A right-click opens an edit menu for the rule the
-    cursor is on — exclude/restore, remove or rename — applied to the operation
-    at once, so the operator can shape the scope by hand even while the agent
-    widens it on its own.
-    """
+    BINDINGS = [
+        Binding("x", "scope_toggle", "exclude/restore"),
+        Binding("e", "scope_edit", "edit"),
+        Binding("a", "scope_add", "add"),
+        Binding("delete", "scope_remove", "remove"),
+    ]
 
-    def on_click(self, event: events.Click) -> None:
-        if getattr(event, "button", 1) != 3:
-            return  # left-click falls through to normal selection
-        event.stop()
+    def _selected_rule(self) -> str:
         index = self.highlighted
         if index is None:
+            return ""
+        return str(getattr(self.get_option_at_index(index), "id", "") or "")
+
+    def action_scope_toggle(self) -> None:
+        handler = getattr(self.app, "_toggle_scope_rule", None)
+        if handler is not None:
+            handler(self._selected_rule())
+
+    def action_scope_edit(self) -> None:
+        rule = self._selected_rule()
+        editor = getattr(self.app, "_edit_scope_rule", None)
+        if rule and editor is not None:
+            self.app.run_worker(editor(rule), exclusive=False)
+
+    def action_scope_add(self) -> None:
+        adder = getattr(self.app, "_add_scope_rule", None)
+        if adder is not None:
+            self.app.run_worker(adder(), exclusive=False)
+
+    def action_scope_remove(self) -> None:
+        handler = getattr(self.app, "_remove_scope_rule", None)
+        if handler is not None:
+            handler(self._selected_rule())
+
+    def on_key(self, event: events.Key) -> None:
+        actions = {
+            "x": self.action_scope_toggle,
+            "e": self.action_scope_edit,
+            "a": self.action_scope_add,
+            "delete": self.action_scope_remove,
+        }
+        action = actions.get(event.key)
+        if action is not None:
+            event.stop()
+            event.prevent_default()
+            action()
+
+    async def _on_click(self, event: events.Click) -> None:
+        if getattr(event, "button", 1) != 3:
+            await super()._on_click(event)
             return
-        option = self.get_option_at_index(index)
-        rule = str(getattr(option, "id", "") or "")
+        event.stop()
+        event.prevent_default()
+        clicked = event.style.meta.get("option")
+        if clicked is None or not 0 <= clicked < self.option_count:
+            return
+        self.highlighted = clicked
+        rule = self._selected_rule()
         menu = getattr(self.app, "_scope_rule_menu", None)
         if rule and menu is not None:
             menu(rule)
+
+
+class EvidenceRail(Static, can_focus=True):
+    """Focusable evidence links with a keyboard path to read-only inspectors."""
+
+    BINDINGS = [
+        Binding("left", "previous_entry", "previous", show=False),
+        Binding("right", "next_entry", "next", show=False),
+        Binding("enter", "open_entry", "open", show=False),
+    ]
+
+    def __init__(self, *args, **kwargs) -> None:  # type: ignore[no-untyped-def]
+        super().__init__(*args, **kwargs)
+        self.entries: list[tuple[str, str]] = []
+        self.highlighted = 0
+
+    def set_entries(self, entries: list[tuple[str, str]]) -> None:
+        self.entries = entries
+        self.highlighted = min(self.highlighted, max(0, len(entries) - 1))
+        self._update_entry_hint()
+
+    def _update_entry_hint(self) -> None:
+        if self.entries:
+            kind, ref = self.entries[self.highlighted]
+            self.tooltip = f"Enter → {kind}:{ref}"
+        else:
+            self.tooltip = None
+
+    def action_previous_entry(self) -> None:
+        if self.entries:
+            self.highlighted = (self.highlighted - 1) % len(self.entries)
+            self._update_entry_hint()
+
+    def action_next_entry(self) -> None:
+        if self.entries:
+            self.highlighted = (self.highlighted + 1) % len(self.entries)
+            self._update_entry_hint()
+
+    def action_open_entry(self) -> None:
+        if not self.entries:
+            return
+        kind, ref = self.entries[self.highlighted]
+        opener = getattr(self.app, "_open_evidence_rail_entry", None)
+        if opener is not None:
+            opener(kind, ref)
+
+    def action_inspect(self, kind: str, ref: str) -> None:
+        opener = getattr(self.app, "_open_evidence_rail_entry", None)
+        if opener is not None:
+            opener(kind, ref)
+
+
+class NextActionButton(Static):
+    """A read-only drill-down to the currently selected operator action."""
+
+    def on_click(self) -> None:
+        handler = getattr(self.app, "_open_next_action", None)
+        if handler is not None:
+            handler()
 
 
 class PlusButton(Static):

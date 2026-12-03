@@ -9,13 +9,13 @@ without flags still reads as a campaign instead of an empty rail.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from ipaddress import ip_address
 
 from samurai_ai.domain.graph import NodeKind, NodeState
-from samurai_ai.domain.kernel import PlanTask, TaskStatus
+from samurai_ai.domain.kernel import Finding, FindingStatus, PlanTask, TaskStatus
 from samurai_ai.domain.operations import OperationMode
 from samurai_ai.domain.scope import ScopeContract
 from samurai_ai.domain.scope_guard import text_host_spans, text_hosts
@@ -103,6 +103,35 @@ class PhaseView:
             PhaseState.READY: "▸",
             PhaseState.COMPLETE: "✔",
         }[self.state]
+
+
+@dataclass(frozen=True)
+class EvidenceSummary:
+    candidates: int
+    validated: int
+    artifacts: int
+    stale: bool
+
+
+def summarize_evidence(
+    findings: Iterable[Finding],
+    *,
+    artifact_count: int,
+    stale_finding_ids: Collection[str] = (),
+) -> EvidenceSummary:
+    """Aggregate proof status without assigning findings phases they do not own."""
+    candidates = validated = 0
+    stale = bool(stale_finding_ids)
+    for finding in findings:
+        if finding.status in (FindingStatus.CANDIDATE, FindingStatus.VALIDATING):
+            candidates += 1
+        elif finding.status in (
+            FindingStatus.VALIDATED,
+            FindingStatus.REPORTED,
+            FindingStatus.FIXED,
+        ):
+            validated += 1
+    return EvidenceSummary(candidates, validated, max(0, artifact_count), stale)
 
 
 @dataclass(frozen=True)

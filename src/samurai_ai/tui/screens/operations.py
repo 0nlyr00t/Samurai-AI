@@ -39,6 +39,7 @@ class OperationsScreen(ModalScreen["tuple[str, str] | None"]):
     }
     #ops-dialog {
         width: 76;
+        max-width: 96%;
         height: auto;
         max-height: 80%;
         padding: 1 2;

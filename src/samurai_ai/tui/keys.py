@@ -35,6 +35,8 @@ ACTIONS: tuple[Action, ...] = (
     Action("toggle_journal", "ctrl+o", "keys.action.journal"),
     Action("command_palette", "ctrl+p", "keys.action.palette", priority=True),
     Action("show_help", "f1", "keys.action.help"),
+    Action("show_status_inspector", "f2", "keys.action.status"),
+    Action("next_action", "ctrl+y", "keys.action.next", priority=True),
     Action("inspect_last_run", "ctrl+i", "keys.action.inspect", priority=True),
     Action("open_sessions", "ctrl+g", "keys.action.sessions", priority=True),
     Action("open_task_board", "ctrl+t", "keys.action.tasks", priority=True),
@@ -48,7 +50,7 @@ ACTIONS: tuple[Action, ...] = (
     Action("op_next", "ctrl+tab", "keys.action.op-next", priority=True),
     Action("op_previous", "ctrl+shift+tab", "keys.action.op-previous", priority=True),
     Action("op_close", "ctrl+w", "keys.action.op-close", priority=True),
-    Action("toggle_follow", "ctrl+t", "keys.action.follow", priority=True),
+    Action("toggle_follow", "end", "keys.action.follow", priority=True),
     Action("journal_search", "ctrl+/", "keys.action.search", priority=True),
     Action("journal_next", "ctrl+n", "keys.action.search-next", priority=True),
     Action("journal_previous", "ctrl+shift+n", "keys.action.search-prev", priority=True),
@@ -114,6 +116,25 @@ def default_map() -> dict[str, str]:
     return {action.name: action.key for action in ACTIONS}
 
 
+def duplicates(mapping: dict[str, str]) -> dict[str, tuple[str, ...]]:
+    """Canonical keys claimed by more than one action, in stable action order."""
+    grouped: dict[str, list[str]] = {}
+    for name, bound in mapping.items():
+        try:
+            canonical = normalize(bound)
+        except KeyMapError:
+            continue
+        grouped.setdefault(canonical, []).append(name)
+    return {key: tuple(names) for key, names in grouped.items() if len(names) > 1}
+
+
+def duplicate_problems(mapping: dict[str, str]) -> list[str]:
+    return [
+        f"{key}: занято действиями {', '.join(names)}"
+        for key, names in duplicates(mapping).items()
+    ]
+
+
 def owner(key: str, mapping: dict[str, str], *, except_action: str = "") -> str | None:
     """The action currently holding ``key``, if any."""
     wanted = normalize(key)
@@ -167,13 +188,13 @@ def load(path: Path) -> tuple[dict[str, str], list[str]]:
     """Effective map (defaults plus overrides) and the problems found."""
     mapping = default_map()
     if not path.is_file():
-        return mapping, []
+        return mapping, duplicate_problems(mapping)
     try:
         overrides, problems = parse_override(path.read_text(encoding="utf-8"))
     except (OSError, KeyMapError) as error:
         return mapping, [str(error)]
     mapping.update(overrides)
-    return mapping, problems
+    return mapping, [*problems, *duplicate_problems(mapping)]
 
 
 def save(path: Path, overrides: dict[str, str]) -> None:

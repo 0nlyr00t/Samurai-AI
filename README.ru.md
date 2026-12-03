@@ -29,7 +29,7 @@ TUI и CLI. Локальное состояние и секреты. Docker-пе
 - **Любая подходящая модель:** OpenAI, Anthropic, Gemini, Ollama и OpenAI-compatible endpoints.
 
 <p align="center">
-  <img src="src/samurai_ai/assets/samurai-demo.en.gif" width="1100" alt="Анимированное демо Samurai AI: агент запрашивает одобрение, запускает веб-проверку, сохраняет доказательство и подтверждает находку">
+  <img src="src/samurai_ai/assets/samurai-demo.en.gif" width="1100" alt="Анимированное демо Samurai AI: модели и health, read-only скоуп, approval, Evidence Chain, копирование с клавиатуры, F2, ASCII и подтверждённый отчёт">
 </p>
 
 <p align="center">

@@ -179,6 +179,8 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "keys.action.journal": "toggle journal",
         "keys.action.palette": "command palette",
         "keys.action.help": "key reference",
+        "keys.action.status": "status and usage",
+        "keys.action.next": "open next action",
         "keys.action.inspect": "inspect last run",
         "keys.action.sessions": "subagent sessions",
         "keys.action.attach": "attach to the session",
@@ -222,6 +224,7 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "theme.label.dark": "dark",
         "theme.label.light": "light",
         "theme.label.high-contrast": "high contrast",
+        "theme.label.samurai": "Samurai · ink / steel / copper",
         "theme.applied": "theme: {name}",
         "theme.unknown": "unknown theme {name}",
         "theme.unsaved": "theme applied but not saved ({error})",
@@ -344,6 +347,12 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "subagent.no-result": "subagent produced nothing: {error}",
         "subagent.stopped": "subagent {run} ended: {status}",
         "welcome.title": "No operation open",
+        "setup.title": "Setup: only the remaining steps are shown",
+        "setup.project": "Project & trust: /trust",
+        "setup.model": "Verify a model: /connect",
+        "setup.operation": "Create an operation: /new",
+        "setup.scope": "Add the first target: a or /scope add <target>",
+        "setup.first-prompt": "Ask for a read-only first reconnaissance step",
         "welcome.palette": "Ctrl-P — every action in one place",
         "welcome.new": "/new — create an operation",
         "welcome.last": "/open — continue \"{name}\"",
@@ -354,7 +363,14 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "palette.placeholder": "type to filter…",
         "palette.empty": "nothing matches — Esc",
         "palette.group.session": "Session",
+        "palette.recent": "recent",
+        "palette.frequent": "frequent",
         "hint.select": "select",
+        "hint.scope-details": "details",
+        "hint.scope-toggle": "exclude",
+        "hint.scope-edit": "edit",
+        "hint.scope-add": "add",
+        "hint.scope-remove": "remove",
         "hint.close": "close",
         "hint.reveal": "full command",
         "hint.page-down": "next page",
@@ -375,6 +391,11 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "palette.prompt.copy": "what to copy: reply or code",
         "palette.prompt.goal": "objective, or status|pause|resume|cancel",
         "help.title": "Keys and commands",
+        "help.section.current": "Current context",
+        "help.current-idle": "{status} status/usage · {next_action} open next action",
+        "help.current-scope": (
+            "Enter {details} · x {toggle} · e {edit} · a {add} · Del {remove}"
+        ),
         "help.hint": "PageUp/PageDown scroll · q closes",
         "help.section.input": "Input",
         "help.section.streaming": "While the agent runs",
@@ -394,6 +415,7 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "help.section.commands": "Slash commands",
         "help.line.panel-esc": "Esc                   close the top overlay",
         "help.line.panel-expand": "Ctrl-E                expand collapsed output",
+        "help.line.panel-copy": "c                     copy the focused block / original command",
         "help.ask": "/ask              Ask before every command (default mode)",
         "help.yolo": "/yolo             Toggle YOLO mode (no permission prompts)",
         "help.never": "/never            Never ask; the agent also stops asking questions",
@@ -406,6 +428,7 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "help.clear": "/clear            Forget the conversation, here and in the database",
         "help.mouse": "/mouse            Toggle mouse capture (off = native selection)",
         "help.autocopy": "/autocopy         Toggle copying a mouse selection on release",
+        "help.ascii": "/ascii            Toggle ASCII-only markers",
         "help.copy-key": "Ctrl-Shift-C      Copy the selection (double click selects a word)",
         "help.trust": "/trust           Manage directory access trust",
         "help.exit": "/exit             Close Samurai AI",
@@ -568,10 +591,14 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
             "⚠ the run collapsed: all tool runs this turn failed or timed out with "
             "no finding — marking the turn blocked, not completed"
         ),
+        "chat.process-circuit-next": (
+            "check the VPN/VM and process transport, then send a message to resume explicitly"
+        ),
         "chat.model-retry": "[retry] model unavailable — attempt {attempt}/{total}",
         "chat.retry-hint": "the last question never reached an answer — Ctrl+R resends it as-is",
         "journal.follow-on": "follow the tail: on",
         "journal.follow-off": "follow the tail: off (you read up)",
+        "journal.follow-off-marker": "follow off · {binding} live tail",
         "journal.search-none": "no matches for {term}",
         "journal.search-hit": "match {index}/{total}",
         "chat.promise-nudge": "[nudge] it promised an action instead of making the call",
@@ -660,6 +687,8 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "chat.clear-busy": "a turn is running — /clear after it finishes",
         "chat.clear-no-operation": "no operation open — nothing to clear",
         "copy.done": "copied {chars} chars to the clipboard",
+        "copy.code-title": "Copy code block",
+        "copy.code-hint": "Enter copies the selected block · Esc cancels",
         "copy.empty": "nothing to copy yet — send a message first",
         "copy.code-empty": "the last reply has no code block",
         "access.prompt-title": "Access request",
@@ -679,7 +708,15 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "access.granted": "allowed: {action}",
         "access.denied": "denied: {action}",
         "copy.selection": "selection copied ({chars} chars)",
-        "status.no-operation": "No operation loaded",
+        "status.no-operation": "No operation loaded · /new creates one",
+        "status.no-model": "No model configured",
+        "status.inspector-title": "Status & usage",
+        "status.inspector-operation": "Operation",
+        "status.inspector-usage": "Usage & environment",
+        "next.label": "Next: {label}",
+        "next.open-hint": "Click or Ctrl+Y to open; this never approves or advances anything",
+        "next.none": "No pending operator action",
+        "next.blocker": "Blocker",
         "scope.includes": "includes: {rules}",
         "scope.excludes": "excludes: {rules}",
         "scope.none": "(none)",
@@ -690,7 +727,7 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "plan.not-approved": "not-approved",
         "tasks.empty": "No current plan tasks",
         "gates.empty": "No current plan gates",
-        "findings.empty": "No findings",
+        "findings.empty": "No findings · ask for read-only evidence in Journal",
         "evidence.empty": "No artifacts",
         "approvals.empty": "No approvals",
         "snapshots.empty": "No snapshots",
@@ -744,7 +781,16 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
             "Stop and re-plan: what is blocking the exit, and which other vector "
             "moves the kill chain forward?"
         ),
-        "killchain.coverage": " │ coverage {done}/{total} ",
+        "killchain.coverage": "coverage {done}/{total} ",
+        "rail.candidate": "candidate {count}",
+        "rail.candidate-short": "candidate {count}",
+        "rail.validated": "validated {count}",
+        "rail.validated-short": "valid {count}",
+        "rail.artifacts": "ART {count}",
+        "rail.stale": "stale",
+        "rail.blocked": "blocked: {reason}",
+        "rail.blocked-short": "blocked",
+        "rail.missing-short": "missing",
         "cov.covered": "covered",
         "cov.pending": "pending",
         "cov.not-applicable": "n/a",
@@ -771,15 +817,25 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "resume.empty": "no earlier operations",
         "resume.done": "resumed operation: {name}",
         "tabs.chat": "Journal",
-        "tabs.ops": "Red Team OPS",
-        "tabs.bounty": "Bug Bounty",
+        "tabs.ops": "Plan",
+        "tabs.bounty": "Evidence",
         "tabs.hunt": "Tasks",
         "tabs.scope": "Scope",
         "tabs.loot": "Loot",
         "tabs.swarm": "Swarm",
+        "tabs.more": "More",
+        "tabs.more-current": "More · {view}",
+        "tabs.more-title": "Specialized views",
+        "tabs.more-hint": "Open an existing view or board",
+        "tabs.more-empty": "No specialized views available",
+        "tabs.specialized-attack": "ATT&CK path",
+        "tabs.specialized-bounty": "Bounty assets",
+        "tabs.specialized-hypotheses": "Tasks & hypotheses",
+        "tabs.specialized-coverage": "Coverage",
+        "tabs.specialized-swarm": "Swarm",
         "swarm.title": "SWARM · {active} active / {total} sessions",
         "swarm.interaction": "click a session for its chat, steps and tool calls",
-        "scope.tab-empty": "no include rules — add one with /scope add",
+        "scope.tab-empty": "no include rules — press a or /scope add",
         "scope.tab-excluded": "(excluded)",
         "scope.author-agent": "agent",
         "scope.author-operator": "operator",
@@ -792,6 +848,12 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "scope.menu-edit": "Edit this rule",
         "scope.menu-remove": "Remove this rule",
         "scope.edit-prompt": "edit the scope rule",
+        "scope.add-prompt": "add a scope rule",
+        "scope.details-title": "Scope rule details (read-only)",
+        "scope.details-state": "state: {state}",
+        "scope.details-included": "included",
+        "scope.details-excluded": "excluded",
+        "scope.details-operator": "operator-managed rule; no automatic rationale",
         "scope.auto-included": "[scope] agent added {target}: {reason}",
         "scope.auto-declined": "[scope] agent kept {target} out: {reason}",
         "scope.auto-outside": (
@@ -811,13 +873,13 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "hunt.title-hypotheses": "Hypotheses",
         "hunt.no-hypotheses": "none yet — the graph is empty",
         "hunt.title-findings": "Top findings",
-        "hunt.no-findings": "Nothing confirmed yet",
+        "hunt.no-findings": "Nothing confirmed yet · start read-only recon in Journal",
         "hunt.hint": "{shortcut} opens the full findings board",
         "hunt.category.brute": "brute force",
         "hunt.category.fuzz": "content discovery",
         "hunt.category.spray": "password spray",
         "ops.todo": "TODO — operation tasks",
-        "ops.no-tasks": "No tasks yet — the agent will form them as it works",
+        "ops.no-tasks": "No tasks yet · return to Journal and describe a read-only plan",
         "ops.gates": "Stage gates",
         "ops.heatmap": "MITRE ATT&CK technique heatmap",
         "ops.no-steps": "No techniques mapped yet",
@@ -832,12 +894,18 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "mouse.auto-copied": "copied {chars} chars to the clipboard",
         "mouse.autocopy-on": "copy on select on: a released mouse selection goes to the clipboard",
         "mouse.autocopy-off": "copy on select off: select, then Ctrl+C copies",
+        "ascii.on": "ASCII-only markers enabled; /ascii restores Unicode",
+        "ascii.off": "Unicode markers enabled; /ascii restores ASCII",
         "mouse.nothing-selected": "nothing is selected",
         "mouse.copy-hint": (
             "Ctrl+C copies the selection — Cmd+C / Ctrl+Shift+C are taken by the terminal. "
             "For Cmd+C: Option+drag in iTerm2, ⌘R (Allow Mouse Reporting) in Terminal.app, "
             "Shift+drag on Linux."
         ),
+        "clipboard.osc52-unconfirmed": (
+            "sent {chars} chars via OSC 52; clipboard delivery is unconfirmed"
+        ),
+        "clipboard.failed": "clipboard copy failed: {error}",
         "clipboard.osc52-only": (
             "no clipboard tool reachable (pbcopy, wl-copy, xclip, xsel); the copy went "
             "via OSC 52 only. If paste is empty: install wl-clipboard or xclip, or in "
@@ -859,8 +927,8 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "loot.findings": "FINDINGS",
         "loot.creds": "CREDENTIALS",
         "loot.flags": "FLAGS",
-        "loot.no-creds": "no credentials captured yet",
-        "loot.no-flags": "no flags captured yet",
+        "loot.no-creds": "no credentials yet · complete read-only recon in Journal first",
+        "loot.no-flags": "no flags yet · complete read-only recon in Journal first",
         "loot.used": "used",
         "loot.interaction": "click a credential or flag for details · C copies there",
         "loot.copy": "LOOT value copied",
@@ -1018,7 +1086,36 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "model.picker-title": "Select model and reasoning",
         "model.picker-models": "Model (from registry and provider APIs)",
         "model.picker-reasoning": "Reasoning effort",
-        "model.picker-hint": "Arrows to move, Tab switches column, Enter applies, Esc cancels",
+        "model.picker-hint": (
+            "Arrows to move, / to filter, Tab switches column, Enter applies, Esc cancels"
+        ),
+        "model.picker-hint-back": (
+            "Arrows to move, / to filter, Tab switches column, Enter applies, Esc goes back"
+        ),
+        "model.discovery-checking": "Checking {provider} and discovering models…",
+        "model.discovery-cancel": "Cancel discovery",
+        "model.discovery-cancelled": "Discovery cancelled; the draft was not saved",
+        "model.custom-fetching-provider": "Checking {provider} and discovering models…",
+        "model.custom-edit-draft": "Editing the saved draft; nothing has been committed",
+        "model.filter-placeholder": "Filter models (fuzzy search)",
+        "model.filter-empty": "No models match this filter",
+        "model.metadata-unknown": "context · capabilities · price: unknown",
+        "model.metadata": (
+            "context {context} · tools {tools} · stream {streaming} · vision {vision} · "
+            "{locality} · price {price}"
+        ),
+        "model.capability-yes": "yes",
+        "model.capability-no": "no",
+        "model.price-unknown": "unknown",
+        "model.price-free": "free (local)",
+        "model.local": "local",
+        "model.cloud": "cloud",
+        "model.reasoning-off": "no override / provider default",
+        "model.reasoning-off-ollama": "explicitly disable thinking",
+        "model.reasoning-low": "low, if supported by the provider",
+        "model.reasoning-medium": "medium, if supported by the provider",
+        "model.reasoning-high": "high, if supported by the provider",
+        "model.reasoning-default": "Default: {level} · support varies by provider",
         "model.selected": "default model: {model} | reasoning: {reasoning}",
         "handoff.status": "active model: {active} | execution model: {execution}",
         "handoff.set": "execution model: {model}; planning cycle restarted",
@@ -1103,20 +1200,55 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "model.custom-tls-off": "off — accept any certificate (MITM roots)",
         "model.custom-fetch": "Connect & fetch models",
         "model.custom-fetching": "connecting and fetching models…",
+        "model.custom-replace": (
+            "endpoint {id} already exists; press Connect again to verify and replace it"
+        ),
         "model.custom-pick": "Pick a model with arrows and Enter — or type a name below",
         "model.custom-no-models": (
-            "endpoint registered, but no models discovered; "
-            "type the model name below and press Enter"
+            "no models discovered; enter a model name below to register the endpoint"
         ),
         "model.custom-manual": "or type a model name and press Enter",
         "model.custom-invalid": "endpoint id and base URL are required",
+        "model.custom-stale": (
+            "fields changed since discovery; press Connect to validate the updated endpoint"
+        ),
         "model.custom-failed": "failed: {error}",
+        "model.discovery-auth": (
+            "authorization failed: {error}. Check the API key, then retry or edit the endpoint"
+        ),
+        "model.discovery-tls": (
+            "TLS verification failed: {error}. Check the CA and URL; disable verification "
+            "only if you accept the risk"
+        ),
+        "model.discovery-timeout": (
+            "connection timed out: {error}. Check the VPN/VM and endpoint, then retry"
+        ),
+        "model.discovery-http": (
+            "provider returned HTTP {status}: {error}. Check URL and credentials"
+        ),
+        "model.discovery-unavailable": (
+            "provider unavailable: {error}. Check transport and retry, or enter a model manually"
+        ),
         "connect.title": "Connect a provider",
-        "connect.hint": "Arrows to move, Enter to connect, Esc cancels",
+        "connect.hint": (
+            "Enter configure · t test · e edit custom · d remove custom · Esc cancel"
+        ),
         "connect.add-custom": "+ Other — custom OpenAI-compatible endpoint…",
-        "connect.status-local": "local",
-        "connect.status-connected": "connected",
+        "connect.status-no-key": "no key required",
+        "connect.status-key-saved": "key saved",
         "connect.status-needs-key": "needs API key",
+        "connect.health-unchecked": "unchecked",
+        "connect.health-checking": "checking",
+        "connect.health-healthy": "healthy",
+        "connect.health-unavailable": "unavailable",
+        "connect.remove-title": "Remove custom provider",
+        "connect.remove-hint": "Choose a replacement when the active model would be removed",
+        "connect.remove-empty": "No removal action is available",
+        "connect.remove-replace": "Use {model}",
+        "connect.remove-reset": "Clear the default model and remove this provider",
+        "connect.remove-confirm": "Remove {id}",
+        "connect.remove-failed": "Could not remove provider: {error}",
+        "connect.removed": "Provider removed: {id}",
         "connect.current-marker": " (current)",
         "app.stop-hint": "stopping after the current results are checked — Ctrl+C again to exit",
         "chat.stop-note": "[harness] The operator stopped the run: check the results of every "
@@ -1294,6 +1426,8 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "keys.action.journal": "показать журнал",
         "keys.action.palette": "палитра команд",
         "keys.action.help": "справка по клавишам",
+        "keys.action.status": "статус и использование",
+        "keys.action.next": "открыть следующее действие",
         "keys.action.inspect": "инспектор запуска",
         "keys.action.sessions": "сессии субагентов",
         "keys.action.attach": "подключиться к сессии",
@@ -1337,6 +1471,7 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "theme.label.dark": "тёмная",
         "theme.label.light": "светлая",
         "theme.label.high-contrast": "высокий контраст",
+        "theme.label.samurai": "Samurai · ink / steel / copper",
         "theme.applied": "тема: {name}",
         "theme.unknown": "неизвестная тема {name}",
         "theme.unsaved": "тема применена, но не сохранена ({error})",
@@ -1469,6 +1604,12 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "subagent.no-result": "субагент ничего не дал: {error}",
         "subagent.stopped": "субагент {run} закончил: {status}",
         "welcome.title": "Операция не открыта",
+        "setup.title": "Настройка — показаны только оставшиеся шаги",
+        "setup.project": "Проект и доверие — /trust",
+        "setup.model": "Проверить модель — /connect",
+        "setup.operation": "Создать операцию — /new",
+        "setup.scope": "Добавить первую цель — a или /scope add <target>",
+        "setup.first-prompt": "Запросить первый read-only шаг разведки",
         "welcome.palette": "Ctrl-P — все действия в одном месте",
         "welcome.new": "/new — создать операцию",
         "welcome.last": "/open — продолжить \"{name}\"",
@@ -1479,7 +1620,14 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "palette.placeholder": "фильтр…",
         "palette.empty": "ничего не найдено — Esc",
         "palette.group.session": "Сессия",
+        "palette.recent": "недавняя",
+        "palette.frequent": "частая",
         "hint.select": "выбрать",
+        "hint.scope-details": "детали",
+        "hint.scope-toggle": "вкл/выкл",
+        "hint.scope-edit": "правка",
+        "hint.scope-add": "+",
+        "hint.scope-remove": "−",
         "hint.close": "закрыть",
         "hint.reveal": "вся команда",
         "hint.page-down": "следующая страница",
@@ -1500,6 +1648,11 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "palette.prompt.copy": "что копировать: ответ или код",
         "palette.prompt.goal": "формулировка либо status|pause|resume|cancel",
         "help.title": "Клавиши и команды",
+        "help.section.current": "Текущий контекст",
+        "help.current-idle": "{status} статус · {next_action} следующее действие",
+        "help.current-scope": (
+            "Enter {details} · x {toggle} · e {edit} · a {add} · Del {remove}"
+        ),
         "help.hint": "PageUp/PageDown листать · q закрыть",
         "help.section.input": "Ввод",
         "help.section.streaming": "Пока агент работает",
@@ -1519,6 +1672,7 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "help.section.commands": "Слэш-команды",
         "help.line.panel-esc": "Esc                   закрыть верхний оверлей",
         "help.line.panel-expand": "Ctrl-E                развернуть свёрнутый вывод",
+        "help.line.panel-copy": "c                     копировать блок / исходную команду",
         "help.ask": "/ask              Спрашивать перед каждой командой (режим по умолчанию)",
         "help.yolo": "/yolo             Режим YOLO (без запросов разрешений)",
         "help.never": "/never            Не спрашивать; агент тоже перестаёт задавать вопросы",
@@ -1531,6 +1685,7 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "help.clear": "/clear            Забыть переписку — здесь и в базе",
         "help.mouse": "/mouse            Захват мыши (выкл = обычное выделение терминала)",
         "help.autocopy": "/autocopy         Копировать выделение мышью при отпускании",
+        "help.ascii": "/ascii            Переключить ASCII-маркеры",
         "help.copy-key": "Ctrl-Shift-C      Копировать выделение (двойной клик — слово)",
         "help.trust": "/trust           Управление доверием к директории",
         "help.exit": "/exit             Закрыть Samurai AI",
@@ -1697,10 +1852,14 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
             "⚠ прогон обвалился: за ход все прогоны инструментов упали или вышли по "
             "таймауту без находок — помечаю ход как заблокированный, не выполненный"
         ),
+        "chat.process-circuit-next": (
+            "проверьте VPN/VM и process transport, затем отправьте сообщение для явного продолжения"
+        ),
         "chat.model-retry": "[повтор] модель недоступна — попытка {attempt}/{total}",
         "chat.retry-hint": "последний вопрос не дошёл — Ctrl+R отправит его заново как есть",
         "journal.follow-on": "слежение за хвостом: вкл",
         "journal.follow-off": "слежение за хвостом: выкл (вы читаете назад)",
+        "journal.follow-off-marker": "follow off · {binding} к живому хвосту",
         "journal.search-none": "совпадений для {term} нет",
         "journal.search-hit": "совпадение {index}/{total}",
         "chat.promise-nudge": "[пинок] модель пообещала действие вместо вызова",
@@ -1788,6 +1947,8 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
             "команды; убедись, что VPN/VM и цель доступны, прежде чем повторять"
         ),
         "copy.done": "скопировано символов: {chars}",
+        "copy.code-title": "Копирование блока кода",
+        "copy.code-hint": "Enter копирует выбранный блок · Esc отменяет",
         "copy.empty": "пока нечего копировать — отправьте сообщение",
         "copy.code-empty": "в последнем ответе нет блока кода",
         "access.prompt-title": "Запрос доступа",
@@ -1807,7 +1968,15 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "access.granted": "разрешено: {action}",
         "access.denied": "запрещено: {action}",
         "copy.selection": "выделение скопировано ({chars} симв.)",
-        "status.no-operation": "Операция не загружена",
+        "status.no-operation": "Операция не загружена · /new создаёт новую",
+        "status.no-model": "Модель не настроена",
+        "status.inspector-title": "Статус и использование",
+        "status.inspector-operation": "Операция",
+        "status.inspector-usage": "Использование и окружение",
+        "next.label": "Далее: {label}",
+        "next.open-hint": "Click или Ctrl+Y — открыть; без approval или продвижения",
+        "next.none": "Нет ожидающих действий оператора",
+        "next.blocker": "Блокер",
         "scope.includes": "включает: {rules}",
         "scope.excludes": "исключения: {rules}",
         "scope.none": "(нет)",
@@ -1818,7 +1987,7 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "plan.not-approved": "не утверждён",
         "tasks.empty": "Нет задач текущего плана",
         "gates.empty": "Нет гейтов текущего плана",
-        "findings.empty": "Нет находок",
+        "findings.empty": "Нет находок · запроси read-only доказательства в Journal",
         "evidence.empty": "Нет артефактов",
         "approvals.empty": "Нет согласований",
         "snapshots.empty": "Нет снимков",
@@ -1872,7 +2041,16 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
             "перепланируй: что мешает выходу и какой другой вектор двигает kill "
             "chain вперёд?"
         ),
-        "killchain.coverage": " │ покрытие {done}/{total} ",
+        "killchain.coverage": "покрытие {done}/{total} ",
+        "rail.candidate": "кандидат {count}",
+        "rail.candidate-short": "канд. {count}",
+        "rail.validated": "подтверждено {count}",
+        "rail.validated-short": "подтв. {count}",
+        "rail.artifacts": "ДОК {count}",
+        "rail.stale": "устарело",
+        "rail.blocked": "блокер: {reason}",
+        "rail.blocked-short": "блокер",
+        "rail.missing-short": "нет док-ва",
         "cov.covered": "покрыто",
         "cov.pending": "в ожидании",
         "cov.not-applicable": "н/п",
@@ -1899,15 +2077,25 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "resume.empty": "прежних операций нет",
         "resume.done": "продолжаем операцию: {name}",
         "tabs.chat": "Журнал",
-        "tabs.ops": "Red Team OPS",
-        "tabs.bounty": "Bug Bounty",
+        "tabs.ops": "План",
+        "tabs.bounty": "Доказательства",
         "tabs.hunt": "Задачи",
         "tabs.scope": "Скоуп",
         "tabs.loot": "Лут",
         "tabs.swarm": "Рой",
+        "tabs.more": "Ещё",
+        "tabs.more-current": "Ещё · {view}",
+        "tabs.more-title": "Специализированные представления",
+        "tabs.more-hint": "Открыть существующее представление или доску",
+        "tabs.more-empty": "Нет доступных специализированных представлений",
+        "tabs.specialized-attack": "Путь ATT&CK",
+        "tabs.specialized-bounty": "Активы Bounty",
+        "tabs.specialized-hypotheses": "Задачи и гипотезы",
+        "tabs.specialized-coverage": "Покрытие",
+        "tabs.specialized-swarm": "Рой",
         "swarm.title": "РОЙ · активных {active} / сессий {total}",
         "swarm.interaction": "клик по сессии — chat, шаги и вызовы инструментов",
-        "scope.tab-empty": "нет правил — добавь через /scope add",
+        "scope.tab-empty": "нет правил — нажми a или /scope add",
         "scope.tab-excluded": "(исключён)",
         "scope.author-agent": "агент",
         "scope.author-operator": "оператор",
@@ -1920,6 +2108,12 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "scope.menu-edit": "Редактировать правило",
         "scope.menu-remove": "Удалить правило",
         "scope.edit-prompt": "изменить правило скоупа",
+        "scope.add-prompt": "добавить правило скоупа",
+        "scope.details-title": "Детали правила скоупа (read-only)",
+        "scope.details-state": "состояние: {state}",
+        "scope.details-included": "включено",
+        "scope.details-excluded": "исключено",
+        "scope.details-operator": "правило оператора; автоматического rationale нет",
         "scope.auto-included": "[скоуп] агент добавил {target}: {reason}",
         "scope.auto-declined": "[скоуп] агент не стал добавлять {target}: {reason}",
         "scope.auto-outside": (
@@ -1939,13 +2133,13 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "hunt.title-hypotheses": "Гипотезы",
         "hunt.no-hypotheses": "пока нет — граф пуст",
         "hunt.title-findings": "Главные находки",
-        "hunt.no-findings": "Подтверждённого пока нет",
+        "hunt.no-findings": "Подтверждённого пока нет · начни read-only разведку в Journal",
         "hunt.hint": "{shortcut} открывает полную доску находок",
         "hunt.category.brute": "брутфорс",
         "hunt.category.fuzz": "фазинг",
         "hunt.category.spray": "password spray",
         "ops.todo": "TODO — задачи операции",
-        "ops.no-tasks": "Задач пока нет — агент сформирует их по ходу работы",
+        "ops.no-tasks": "Задач пока нет · вернись в Journal и опиши read-only план",
         "ops.gates": "Контрольные гейты",
         "ops.heatmap": "Тепловая карта техник MITRE ATT&CK",
         "ops.no-steps": "Техники пока не сопоставлены",
@@ -1962,12 +2156,18 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
             "копирование при выделении включено: отпущенное выделение уходит в буфер"
         ),
         "mouse.autocopy-off": "копирование при выделении выключено: выделите и нажмите Ctrl+C",
+        "ascii.on": "Включены ASCII-маркеры; /ascii вернёт Unicode",
+        "ascii.off": "Включены Unicode-маркеры; /ascii вернёт ASCII",
         "mouse.nothing-selected": "ничего не выделено",
         "mouse.copy-hint": (
             "Ctrl+C копирует выделение — Cmd+C / Ctrl+Shift+C забирает себе терминал. "
             "Чтобы работал Cmd+C: Option+drag в iTerm2, ⌘R (Allow Mouse Reporting) в "
             "Terminal.app, Shift+drag в Linux."
         ),
+        "clipboard.osc52-unconfirmed": (
+            "отправлено {chars} символов через OSC 52; доставка в буфер не подтверждена"
+        ),
+        "clipboard.failed": "не удалось скопировать в буфер: {error}",
         "clipboard.osc52-only": (
             "утилита буфера обмена недоступна (pbcopy, wl-copy, xclip, xsel); копия "
             "отправлена только через OSC 52. Если вставляется пусто: установи "
@@ -1989,8 +2189,8 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "loot.findings": "НАХОДКИ",
         "loot.creds": "УЧЁТКИ",
         "loot.flags": "ФЛАГИ",
-        "loot.no-creds": "учётных данных пока нет",
-        "loot.no-flags": "флагов пока нет",
+        "loot.no-creds": "учётных данных нет · сначала выполни read-only разведку в Journal",
+        "loot.no-flags": "флагов нет · сначала выполни read-only разведку в Journal",
         "loot.used": "использован",
         "loot.interaction": "клик по учётке или флагу — детали · там C копирует",
         "loot.copy": "значение LOOT скопировано",
@@ -2140,9 +2340,37 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "model.picker-models": "Модель (из реестра и API провайдеров)",
         "model.picker-reasoning": "Уровень рассуждений",
         "model.picker-hint": (
-            "Стрелки — перемещение, Tab — другая колонка, "
+            "Стрелки — перемещение, / — фильтр, Tab — другая колонка, "
             "Enter — применить, Esc — отмена"
         ),
+        "model.picker-hint-back": (
+            "Стрелки — перемещение, / — фильтр, Tab — другая колонка, "
+            "Enter — применить, Esc — назад"
+        ),
+        "model.discovery-checking": "Проверка {provider} и получение моделей…",
+        "model.discovery-cancel": "Отменить получение моделей",
+        "model.discovery-cancelled": "Получение отменено; черновик не сохранён",
+        "model.custom-fetching-provider": "Проверка {provider} и получение моделей…",
+        "model.custom-edit-draft": "Редактирование черновика; ничего не сохранено",
+        "model.filter-placeholder": "Фильтр моделей (нечёткий поиск)",
+        "model.filter-empty": "Нет моделей, подходящих под фильтр",
+        "model.metadata-unknown": "контекст · возможности · цена: неизвестно",
+        "model.metadata": (
+            "контекст {context} · tools {tools} · stream {streaming} · vision {vision} · "
+            "{locality} · цена {price}"
+        ),
+        "model.capability-yes": "да",
+        "model.capability-no": "нет",
+        "model.price-unknown": "неизвестна",
+        "model.price-free": "бесплатно (локально)",
+        "model.local": "локальная",
+        "model.cloud": "облачная",
+        "model.reasoning-off": "без override / provider default",
+        "model.reasoning-off-ollama": "явно отключить thinking",
+        "model.reasoning-low": "низкий, если провайдер поддерживает",
+        "model.reasoning-medium": "средний, если провайдер поддерживает",
+        "model.reasoning-high": "высокий, если провайдер поддерживает",
+        "model.reasoning-default": "Default: {level} · поддержка зависит от провайдера",
         "model.selected": "модель по умолчанию: {model} | рассуждения: {reasoning}",
         "handoff.status": "активная модель: {active} | исполняющая: {execution}",
         "handoff.set": "исполняющая модель: {model}; цикл планирования перезапущен",
@@ -2230,22 +2458,58 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "model.custom-tls-off": "выкл — принимать любой сертификат (MITM-руты)",
         "model.custom-fetch": "Подключиться и получить модели",
         "model.custom-fetching": "подключение и получение списка моделей…",
+        "model.custom-replace": (
+            "endpoint {id} уже существует; нажмите «Подключиться» ещё раз для проверки и замены"
+        ),
         "model.custom-pick": (
             "Выберите модель стрелками и Enter — или введите имя ниже"
         ),
         "model.custom-no-models": (
-            "endpoint зарегистрирован, но модели не получены; "
-            "введите имя модели ниже и нажмите Enter"
+            "модели не получены; введите имя модели ниже, чтобы зарегистрировать endpoint"
         ),
         "model.custom-manual": "или введите имя модели и нажмите Enter",
         "model.custom-invalid": "нужны endpoint id и base URL",
+        "model.custom-stale": (
+            "поля изменились после discovery; нажмите «Подключиться» для проверки нового endpoint"
+        ),
         "model.custom-failed": "ошибка: {error}",
+        "model.discovery-auth": (
+            "ошибка авторизации: {error}. Проверьте API-ключ, затем повторите или измените endpoint"
+        ),
+        "model.discovery-tls": (
+            "ошибка проверки TLS: {error}. Проверьте CA и URL; отключайте проверку "
+            "только принимая риск"
+        ),
+        "model.discovery-timeout": (
+            "таймаут подключения: {error}. Проверьте VPN/VM и endpoint, затем повторите"
+        ),
+        "model.discovery-http": (
+            "провайдер вернул HTTP {status}: {error}. Проверьте URL и ключ"
+        ),
+        "model.discovery-unavailable": (
+            "провайдер недоступен: {error}. Проверьте transport, повторите "
+            "или введите модель вручную"
+        ),
         "connect.title": "Подключение провайдера",
-        "connect.hint": "Стрелки — выбор, Enter — подключить, Esc — отмена",
+        "connect.hint": (
+            "Enter — настроить · t — проверить · e — изменить · d — удалить · Esc — отмена"
+        ),
         "connect.add-custom": "+ Другой — свой OpenAI-совместимый endpoint…",
-        "connect.status-local": "локальный",
-        "connect.status-connected": "подключён",
+        "connect.status-no-key": "ключ не нужен",
+        "connect.status-key-saved": "ключ сохранён",
         "connect.status-needs-key": "нужен API-ключ",
+        "connect.health-unchecked": "не проверено",
+        "connect.health-checking": "проверка",
+        "connect.health-healthy": "доступен",
+        "connect.health-unavailable": "недоступен",
+        "connect.remove-title": "Удаление custom provider",
+        "connect.remove-hint": "Выберите замену, если удаляется активная модель",
+        "connect.remove-empty": "Нет доступного действия удаления",
+        "connect.remove-replace": "Использовать {model}",
+        "connect.remove-reset": "Сбросить модель по умолчанию и удалить провайдера",
+        "connect.remove-confirm": "Удалить {id}",
+        "connect.remove-failed": "Не удалось удалить провайдера: {error}",
+        "connect.removed": "Провайдер удалён: {id}",
         "connect.current-marker": " (текущий)",
         "app.stop-hint": (
             "останавливаю после проверки текущих результатов — Ctrl+C ещё раз для выхода"
@@ -2327,6 +2591,7 @@ _HELP_KEYS: tuple[str, ...] = (
     "help.open",
     "help.mouse",
     "help.autocopy",
+    "help.ascii",
     "help.copy-key",
     "help.trust",
     "help.exit",

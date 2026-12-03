@@ -69,6 +69,7 @@ from samurai_ai.domain.models import CapabilityError, ModelCapability, ModelErro
 from samurai_ai.domain.operations import OperationEvent
 from samurai_ai.domain.permission import command_signature
 from samurai_ai.domain.swarm import AgentSpecialization
+from samurai_ai.execution import CircuitBreakerOpenError
 from samurai_ai.execution.native import MissingBinaryError
 from samurai_ai.services.ctf import CtfService
 from samurai_ai.services.execution import ToolExecutionService
@@ -1408,6 +1409,9 @@ class AgentOrchestrator:
             reason = f"approval-required:{exc.approval_id}"
             self._reject(operation_id, run, command, reason)
             return reason
+        except CircuitBreakerOpenError as exc:
+            # A dead process host ends the run; model feedback cannot repair it.
+            raise AgentError(f"process circuit open: {exc}") from exc
         except (ToolNotFoundError, ToolExecutionError) as exc:
             self._reject(operation_id, run, command, str(exc))
             return str(exc)
