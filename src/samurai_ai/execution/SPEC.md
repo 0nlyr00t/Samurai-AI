@@ -106,6 +106,21 @@ JSON request и ждёт результат, не открывая новый de
 web-ресурсов, координатный GUI остаётся fallback. `force_native=True` означает,
 что Docker belt не содержит RDP display tooling и не выдаётся за поддерживаемый.
 
+## Web research OPSEC
+
+`research.read/search` принимают только закрытый `user_agent_profile`:
+`browser` (default), `googlebot`, `yandexbot`, `bingbot`, `duckduckbot`.
+Произвольный UA не передаётся, чтобы header-строка не стала непроверенным
+scope/argv входом. Профиль и фактический UA сохраняются в raw evidence.
+
+Адаптер аннотирует ответ `access_block=waf|suspected_ip`: 403/challenge означает
+WAF-сигнал, а 429 или явный IP-block маркер — лишь подозрение на IP-блок, не
+подтверждение. Один вызов делает один запрос и ничего не повторяет сам.
+Доверенный `web-research-opsec` skill разрешает один bot fallback после WAF;
+при `suspected_ip` решения continue/VPN/proxy/stop принадлежат оператору.
+VPN/proxy меняется вручную вне агента. В never/headless направление становится
+`blocked/ip_block_operator_required`, а не продолжается молча.
+
 ## Agent execution
 
 `execution_mode` различает independent read-only batches и stateful/destructive

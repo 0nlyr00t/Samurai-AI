@@ -98,6 +98,10 @@ class _ScopedSandboxTool:
         """Payload for tools that read their targets from stdin."""
         return None
 
+    def annotate_stdout(self, stdout: str) -> str:
+        """Add adapter-owned structured signals before summarizing raw output."""
+        return stdout
+
     def summarize(self, stdout: str) -> list[str]:
         raise NotImplementedError
 
@@ -159,11 +163,12 @@ class _ScopedSandboxTool:
             stdin_data=self.build_stdin({**params, "targets": targets}),
         )
         result = outcome.result
-        summary_lines = self.summarize(result.stdout)
+        raw_stdout = self.annotate_stdout(result.stdout)
+        summary_lines = self.summarize(raw_stdout)
         stdout = ""
         if summary_lines:
             stdout = "# summary\n" + "\n".join(summary_lines) + "\n\n# raw\n"
-        stdout += result.stdout
+        stdout += raw_stdout
         stderr = result.stderr
         if self._notice is not None:
             stderr = f"[allowlist] {self._notice}\n{stderr}"
@@ -1077,16 +1082,134 @@ __all__ = [
 
 
 def _research_payload(stdout: str) -> dict[str, Any] | None:
-    """The adapter's JSON answer; the raw block below it is not parsed."""
-    text = stdout.split("# screenshot", 1)[0]
-    start = text.find("{")
+    """The adapter's JSON answer; an optional screenshot block is not parsed."""
+    start = stdout.find("{")
     if start < 0:
         return None
     try:
-        payload = json.loads(text[start:])
+        payload, _ = json.JSONDecoder().raw_decode(stdout[start:])
     except json.JSONDecodeError:
         return None
     return payload if isinstance(payload, dict) else None
+
+
+_RESEARCH_USER_AGENTS = {
+    "browser": "",
+    "googlebot": (
+        "Mozilla/5.0 (compatible; Googlebot/2.1; "
+        "+http://www.google.com/bot.html)"
+    ),
+    "yandexbot": (
+        "Mozilla/5.0 (compatible; YandexBot/3.0; +http://yandex.com/bots)"
+    ),
+    "bingbot": (
+        "Mozilla/5.0 (compatible; bingbot/2.0; +http://www.bing.com/bingbot.htm)"
+    ),
+    "duckduckbot": "DuckDuckBot/1.1; (+http://duckduckgo.com/duckduckbot.html)",
+}
+_RESEARCH_IP_MARKERS = (
+    "your ip has been blocked",
+    "your ip address has been blocked",
+    "ip address is blocked",
+    "access denied from your ip",
+    "error 1020",
+    "ваш ip заблокирован",
+    "ip-адрес заблокирован",
+)
+_RESEARCH_WAF_MARKERS = (
+    "cf-chl",
+    "checking your browser",
+    "just a moment...",
+    "ddos-guard",
+    "incapsula",
+    "imperva",
+    "web application firewall",
+)
+
+
+def _research_user_agent(params: dict[str, Any], tool_id: str) -> tuple[str, str]:
+    profile = str(params.get("user_agent_profile", "browser"))
+    if profile not in _RESEARCH_USER_AGENTS:
+        choices = ",".join(_RESEARCH_USER_AGENTS)
+        raise ToolValidationError(
+            f"{tool_id}: user_agent_profile must be one of {choices}, got {profile!r}"
+        )
+    return profile, _RESEARCH_USER_AGENTS[profile]
+
+
+def _research_access_block(payload: dict[str, Any]) -> dict[str, Any] | None:
+    """Classify a response without claiming that a WAF signal proves an IP ban."""
+    try:
+        status = int(payload.get("status") or 0)
+    except (TypeError, ValueError):
+        status = 0
+    evidence = "\n".join(
+        str(payload.get(key) or "") for key in ("title", "text", "html")
+    ).lower()
+    if status == 429:
+        reason = "http_429"
+    elif any(marker in evidence for marker in _RESEARCH_IP_MARKERS):
+        reason = "ip_block_marker"
+    else:
+        reason = ""
+    if reason:
+        return {
+            "kind": "suspected_ip",
+            "status": status,
+            "reason": reason,
+            "operator_action_required": True,
+        }
+    if status == 403:
+        reason = "http_403"
+    elif status in (406, 503) and any(
+        marker in evidence for marker in _RESEARCH_WAF_MARKERS
+    ):
+        reason = "waf_challenge_marker"
+    elif status == 200 and any(
+        marker in evidence
+        for marker in ("cf-chl", "checking your browser", "just a moment...")
+    ):
+        reason = "interstitial_challenge"
+    else:
+        return None
+    return {
+        "kind": "waf",
+        "status": status,
+        "reason": reason,
+        "operator_action_required": False,
+    }
+
+
+def _annotate_research_stdout(stdout: str) -> str:
+    payload = _research_payload(stdout)
+    if payload is None:
+        return stdout
+    block = _research_access_block(payload)
+    if block is None:
+        return stdout
+    payload["access_block"] = block
+    start = stdout.find("{")
+    try:
+        _, end = json.JSONDecoder().raw_decode(stdout[start:])
+    except json.JSONDecodeError:
+        return stdout
+    rendered = json.dumps(payload, ensure_ascii=False)
+    return stdout[:start] + rendered + stdout[start + end :]
+
+
+def _research_block_summary(payload: dict[str, Any]) -> list[str]:
+    block = payload.get("access_block")
+    if not isinstance(block, dict):
+        return []
+    kind = str(block.get("kind") or "unknown")
+    reason = str(block.get("reason") or "unknown")
+    status = block.get("status", payload.get("status", "?"))
+    lines = [f"access_block: {kind} (status={status}, reason={reason})"]
+    if block.get("operator_action_required"):
+        lines.append(
+            "operator_action_required: continue | change-vpn | activate-proxy | stop"
+        )
+    return lines
 
 
 _PROXY_BOOTSTRAP = """
@@ -1107,8 +1230,10 @@ if raw:
 
 _READ_SCRIPT = _PROXY_BOOTSTRAP + """
 url, max_chars, want_shot = sys.argv[1], int(sys.argv[2]), sys.argv[3] == "1"
+profile, user_agent = sys.argv[4], sys.argv[5]
 with Camoufox(**opts) as browser:
-    page = browser.new_page()
+    page_args = {"user_agent": user_agent} if user_agent else {}
+    page = browser.new_page(**page_args)
     response = page.goto(url, timeout=45000, wait_until="domcontentloaded")
     status = response.status if response else 0
     links = []
@@ -1125,23 +1250,33 @@ with Camoufox(**opts) as browser:
         "status": status,
         "title": page.title()[:200],
         "text": page.inner_text("body")[:max_chars],
+        "html": page.content()[:100000],
         "links": links,
+        "user_agent_profile": profile,
+        "user_agent": user_agent,
         "screenshot": shot,
     }))
 """
 
 _SEARCH_SCRIPT = _PROXY_BOOTSTRAP + """
 query, count = sys.argv[1], int(sys.argv[2])
+profile, user_agent = sys.argv[3], sys.argv[4]
 search_url = "https://html.duckduckgo.com/html/?q=" + query.replace(" ", "+")
 results = []
 with Camoufox(**opts) as browser:
-    page = browser.new_page()
+    page_args = {"user_agent": user_agent} if user_agent else {}
+    page = browser.new_page(**page_args)
     response = page.goto(search_url, timeout=45000, wait_until="domcontentloaded")
     status = response.status if response else 0
     for anchor in page.query_selector_all("a.result__a")[:count]:
         results.append({"title": (anchor.inner_text() or "").strip()[:160],
                         "url": anchor.get_attribute("href") or ""})
+    title = page.title()[:200]
+    text = page.inner_text("body")[:4000]
+    html = page.content()[:100000]
 print(json.dumps({"query": query, "search_url": search_url, "status": status,
+                  "title": title, "text": text, "html": html,
+                  "user_agent_profile": profile, "user_agent": user_agent,
                   "results": results}))
 """
 
@@ -1157,12 +1292,13 @@ class ResearchReadTool(_ScopedSandboxTool):
     profile_id = "sandbox.camoufox@v1"
     executable = "python3"
     max_targets = 1
+    scope_exempt = ("user_agent_profile",)
 
     def __init__(self, runner: DockerSandboxRunner | None = None) -> None:
         super().__init__(runner)
         self._definition = ToolDefinition(
             id="research.read",
-            version=1,
+            version=2,
             kind=ToolKind.SANDBOX,
             description="Render an in-scope URL in an anti-detect browser and "
             "return its title, readable text and links",
@@ -1177,6 +1313,11 @@ class ResearchReadTool(_ScopedSandboxTool):
                     "url": {"type": "string", "minLength": 1},
                     "max_chars": {"type": "integer", "default": 4000},
                     "screenshot": {"type": "boolean", "default": False},
+                    "user_agent_profile": {
+                        "type": "string",
+                        "enum": list(_RESEARCH_USER_AGENTS),
+                        "default": "browser",
+                    },
                 },
                 "required": ["url"],
                 "additionalProperties": False,
@@ -1214,7 +1355,19 @@ class ResearchReadTool(_ScopedSandboxTool):
                 f"{self.definition.id}: max_chars must be 500..20000, got {max_chars}"
             )
         wants_shot = "1" if params.get("screenshot") else "0"
-        return ["-c", _READ_SCRIPT, str(targets[0]), str(max_chars), wants_shot]
+        profile, user_agent = _research_user_agent(params, self.definition.id)
+        return [
+            "-c",
+            _READ_SCRIPT,
+            str(targets[0]),
+            str(max_chars),
+            wants_shot,
+            profile,
+            user_agent,
+        ]
+
+    def annotate_stdout(self, stdout: str) -> str:
+        return _annotate_research_stdout(stdout)
 
     def build_env(
         self, params: dict[str, Any]
@@ -1232,7 +1385,9 @@ class ResearchReadTool(_ScopedSandboxTool):
             f"url: {payload.get('url', '?')}",
             f"status: {payload.get('status', '?')}",
             f"title: {str(payload.get('title', ''))[:160]}",
+            f"user_agent_profile: {payload.get('user_agent_profile', 'browser')}",
         ]
+        lines += _research_block_summary(payload)
         links = [str(link) for link in payload.get("links") or ()][:20]
         lines.append(f"links: {len(links)}")
         lines += [f"link: {link}" for link in links]
@@ -1291,12 +1446,13 @@ class ResearchSearchTool(_ScopedSandboxTool):
     profile_id = "sandbox.camoufox@v1"
     executable = "python3"
     max_targets = 1
+    scope_exempt = ("user_agent_profile",)
 
     def __init__(self, runner: DockerSandboxRunner | None = None) -> None:
         super().__init__(runner)
         self._definition = ToolDefinition(
             id="research.search",
-            version=1,
+            version=2,
             kind=ToolKind.SANDBOX,
             description="Web search through DuckDuckGo in the sandbox browser "
             "(result titles and links)",
@@ -1314,6 +1470,11 @@ class ResearchSearchTool(_ScopedSandboxTool):
                         "maxLength": 200,
                     },
                     "count": {"type": "integer", "default": 10},
+                    "user_agent_profile": {
+                        "type": "string",
+                        "enum": list(_RESEARCH_USER_AGENTS),
+                        "default": "browser",
+                    },
                 },
                 "required": ["query"],
                 "additionalProperties": False,
@@ -1342,7 +1503,11 @@ class ResearchSearchTool(_ScopedSandboxTool):
             raise ToolValidationError(
                 f"{self.definition.id}: count must be 1..20, got {count}"
             )
-        return ["-c", _SEARCH_SCRIPT, str(query), str(count)]
+        profile, user_agent = _research_user_agent(params, self.definition.id)
+        return ["-c", _SEARCH_SCRIPT, str(query), str(count), profile, user_agent]
+
+    def annotate_stdout(self, stdout: str) -> str:
+        return _annotate_research_stdout(stdout)
 
     def build_env(
         self, params: dict[str, Any]
@@ -1353,8 +1518,12 @@ class ResearchSearchTool(_ScopedSandboxTool):
         payload = _research_payload(stdout)
         if payload is None:
             return []
-        lines = [f"query: {payload.get('query', '?')}"]
-        for result in (payload.get("results") or ())[: self.definition.version and 20]:
+        lines = [
+            f"query: {payload.get('query', '?')}",
+            f"user_agent_profile: {payload.get('user_agent_profile', 'browser')}",
+        ]
+        lines += _research_block_summary(payload)
+        for result in (payload.get("results") or ())[:20]:
             if not isinstance(result, dict):
                 continue
             title = str(result.get("title", ""))[:120]
