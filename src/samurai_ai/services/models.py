@@ -31,6 +31,7 @@ from samurai_ai.agents.router import ModelRouter
 from samurai_ai.domain.execution import ApprovalRequiredError, ToolStateError
 from samurai_ai.domain.kernel import Approval, ApprovalStatus, RiskClass
 from samurai_ai.domain.models import (
+    DEFAULT_CLOUD_CONTEXT_LIMIT,
     ApiFamily,
     ModelCapability,
     ModelDefinition,
@@ -195,7 +196,7 @@ class ModelService:
         self,
         model_id: str,
         display_name: str = "",
-        context_limit: int = 32768,
+        context_limit: int = DEFAULT_CLOUD_CONTEXT_LIMIT,
         max_output_tokens: int = 4096,
         created_by: str = "operator",
     ) -> ModelDefinition:
@@ -285,7 +286,7 @@ class ModelService:
                 provider_id=provider.id,
                 display_name=name,
                 api_family=provider.api_family,
-                context_limit=32768,
+                context_limit=DEFAULT_CLOUD_CONTEXT_LIMIT,
                 max_output_tokens=4096,
                 local=provider.local,
             )

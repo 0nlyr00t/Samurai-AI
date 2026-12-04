@@ -34,7 +34,7 @@ Next Action выбирает один существующий объект по
 required validation → ready gate → todo. Click/Ctrl+Y открывает Inspector, board
 или view этого объекта и никогда не выполняет approval, gate или phase mutation.
 
-Основной selector содержит Journal, Plan, Evidence, Scope и Loot. Specialized
+Основной selector содержит Journal, Plan, Findings, Scope и Loot. Specialized
 ATT&CK, Bounty, Tasks/Hypotheses, Coverage и dynamic Swarm получают прямые tabs
 в стабильном порядке, если локализованные labels помещаются по cell width;
 непоместившиеся остаются в More. More с уже выбранным specialized view открывает
@@ -44,6 +44,12 @@ ATT&CK, Bounty, Tasks/Hypotheses, Coverage и dynamic Swarm получают п�
 команды и view ids сохраняются. Tab state хранит выбранный specialized view, а
 active tab различается bold/underline, не только цветом. Название операции живёт
 в operations strip и не заменяет Journal.
+
+Findings показывает сводку и группирует записи по действию: candidate/validating
+требуют проверки, validated/reported подтверждены, fixed/false-positive/duplicate
+закрыты. Пустые группы скрыты; внутри группы severity идёт от critical к info,
+затем recency и id для стабильного порядка. Scope/assets и entity links сохраняются,
+а доменные evidence и статусы не переименовываются.
 
 Модальные экраны ограничены 96% ширины терминала. На узком экране model/reasoning
 переходит из двух колонок в вертикальный layout; длинные RU-строки и model id не
@@ -72,10 +78,10 @@ tail. Ручная прокрутка вверх отключает follow и st
 очереди. Default/effective keymap не допускает двух действий на одной клавише,
 конфликтные overrides получают явную диагностику.
 
-Setup checklist вычисляется из trust, успешного model resolve + healthy provider,
-open operation + scope и первого prompt текущей операции. Показаны только
-незавершённые шаги, input не блокируется. Empty primary views предлагают конкретный
-следующий action. Help сначала показывает текущий контекст, затем полный reference.
+Отдельный setup checklist не отображается: trust, model health и отсутствие
+операции выражаются своими prompts и состоянием у composer, не дублируются
+блоком над рабочей областью. Empty primary views предлагают конкретный следующий
+action. Help сначала показывает текущий контекст, затем полный reference.
 Palette recent/frequent использует отдельный recorder всех slash/palette invokes,
 а не deduplicated shell history.
 
@@ -127,6 +133,12 @@ handoff они меняются. Ollama получает явный `num_ctx`: `
 оператора, иначе обученное окно из `/api/show`, ограниченное 16384, иначе 16384;
 это же значение используется для compaction и output cap.
 
+Custom и discovered-only облачные модели без известного окна получают operational
+default 1000000 токенов; это бюджетный fallback, а не гарантия provider metadata.
+Curated presets сохраняют собственные значения, а `model.context_limit.<id>`
+позволяет уменьшить окно конкретной модели. При меньшем фактическом окне остаётся
+обычный provider error `prompt too long` с более глубоким fold и одним retry.
+
 `fit_output_tokens` подгоняет лимит ответа под оставшееся место в окне (нижняя
 граница 1024). Ответ, оборванный по `length`/`max_tokens`/`MAX_TOKENS`, не
 выполняет ни одного вызова: аргументы могли быть обрезаны. Модель просят
@@ -154,8 +166,8 @@ keyboard-accessible список. `+` и `/cd` используют ProjectPicke
 создания операции, предлагая current cwd первым.
 
 Home показывает адаптивный wordmark (56×6, compact, ASCII и hidden при высоте
-<12), cwd и поле первой задачи. Setup checklist, kill chain, side rail и
-рабочий journal на пустом Home скрыты и возвращаются с операцией. Модель и её
+<12), cwd и поле первой задачи. Kill chain, side rail и рабочий journal на
+пустом Home скрыты и возвращаются с операцией. Модель и её
 состояние видны у composer; submit без модели сохраняет точный draft и открывает
 connect flow до создания domain operation.
 
@@ -169,6 +181,13 @@ persistent BlockJournal: скрытый worker
 останавливает ход. Compatibility facade приложения делегирует команды только
 активному runtime; доменные repositories, настройки и ModelService остаются
 общими и адресуют записи по operation id.
+
+Автоматически созданная операция начинается с локализованного neutral title,
+а не с первых слов prompt. В interactive режиме один async worker сначала
+получает короткий gist через fast/main model, затем запускает основной ход;
+ожидание не блокирует UI. Ошибка title call оставляет neutral title и не отменяет
+основной ход, headless не тратит отдельный вызов. Late result не перезаписывает
+ручное rename и не меняет чужой runtime.
 
 Одновременно допускаются до четырёх main turns, idle tabs не ограничены и
 скрытой очереди нет. Отказ на лимите происходит до provider/history mutation и

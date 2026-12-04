@@ -1004,6 +1004,13 @@ CREATE INDEX IF NOT EXISTS skill_outcomes_workspace
 ON skill_outcomes(workspace, run_id, skill_id);
 """
 
+_MIGRATION_35 = """
+UPDATE custom_models
+SET context_limit = 1000000
+WHERE context_limit = 32768 AND provider_id != 'ollama';
+"""
+
+
 _MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, _MIGRATION_1),
     (2, _MIGRATION_2),
@@ -1039,6 +1046,7 @@ _MIGRATIONS: tuple[tuple[int, str], ...] = (
     (32, _MIGRATION_32),
     (33, _MIGRATION_33),
     (34, _MIGRATION_34),
+    (35, _MIGRATION_35),
 )
 
 
