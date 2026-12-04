@@ -161,7 +161,8 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "inspect.empty": "(empty artifact)",
         "inspector.no-runs": "no runs in this operation yet",
         "inspector.copy-command": "command copied",
-        "help.new": "/new              Create an operation",
+        "help.new": "/new              Create an operation in a chosen folder",
+        "help.cd": "/cd [path]       Create an operation in another folder",
         "help.open": "/open             Open the most recent operation",
         "help.close": "/close            Close the tab and delete the operation (Ctrl+W)",
         "keys.title": "Keys",
@@ -684,6 +685,10 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "chat.cleared": "history cleared ({count} messages)",
         "chat.closed": "closed and deleted: {name}",
         "chat.close-busy": "a run is in flight — close when it finishes",
+        "chat.parallel-limit": (
+            "already running {count} main tasks — wait or stop one; "
+            "your prompt remains in the input"
+        ),
         "chat.clear-busy": "a turn is running — /clear after it finishes",
         "chat.clear-no-operation": "no operation open — nothing to clear",
         "copy.done": "copied {chars} chars to the clipboard",
@@ -833,6 +838,11 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "tabs.specialized-hypotheses": "Tasks & hypotheses",
         "tabs.specialized-coverage": "Coverage",
         "tabs.specialized-swarm": "Swarm",
+        "tabs.short-specialized-attack": "ATT&CK",
+        "tabs.short-specialized-bounty": "Bounty",
+        "tabs.short-specialized-hypotheses": "Tasks",
+        "tabs.short-specialized-coverage": "Coverage",
+        "tabs.short-specialized-swarm": "Swarm",
         "swarm.title": "SWARM · {active} active / {total} sessions",
         "swarm.interaction": "click a session for its chat, steps and tool calls",
         "scope.tab-empty": "no include rules — press a or /scope add",
@@ -976,6 +986,9 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
             "[turn] parked at a checkpoint — the work can go on, nothing is decided"
         ),
         "chat.frame-reason.needs_operator": "[turn] stopped: an operator decision is needed",
+        "chat.frame-reason.process_circuit_open": (
+            "[turn] stopped: the host is unavailable; collected results are preserved"
+        ),
         "chat.frame-reason.halted": "[turn] stopped by the operator",
         "chat.frame-reason.failed": "[turn] failed: the model, a guard or the run broke",
         "chat.frame-did": "done this turn:\n{lines}",
@@ -1013,10 +1026,15 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "tabmenu.close": "Close this tab and delete the operation",
         "tabmenu.close-others": "Close the other tabs (they stay saved)",
         "tabmenu.name-prompt": "new operation name",
+        "tabmenu.approval": "approval {count}",
+        "tabmenu.error": "error",
+        "tabmenu.new": "new",
         "tabmenu.hint": "Click the active tab (or right-click any) for rename / close",
         "operations.title": "Operations",
         "operations.hint": "Enter switches · r renames · d deletes (from the DB) · Esc closes",
         "operations.empty": "no operations yet",
+        "project.new-title": "Folder for the new task?",
+        "project.new-hint": "Enter continues to operation details; Esc cancels",
         "project.title": "Which project?",
         "project.hint": "Enter opens it; Esc keeps the current directory",
         "project.manual": "… another path",
@@ -1297,6 +1315,10 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "help.swarm": "/swarm           Показать параллельные swarm-запуски операции",
         "chat.closed": "вкладка закрыта, операция удалена: {name}",
         "chat.close-busy": "прогон идёт — закрой, когда закончится",
+        "chat.parallel-limit": (
+            "уже выполняются {count} основные задачи — дождитесь завершения "
+            "или остановите одну; ввод сохранён"
+        ),
         "chat.lessons": "уроки из прошлых исходов (принятые, принадлежат коду):\n{digest}",
         "lessons.empty": "уроков пока нет — их учат исходы, `/lessons extract` их читает",
         "lessons.extracted": "уроков допущено: {count}",
@@ -1408,7 +1430,8 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "inspector.unknown-run": "запуск {run} не найден",
         "inspector.no-runs": "в этой операции ещё нет запусков",
         "inspector.copy-command": "команда скопирована",
-        "help.new": "/new              Создать операцию",
+        "help.new": "/new              Создать операцию в выбранной папке",
+        "help.cd": "/cd [path]       Создать операцию в другой папке",
         "help.open": "/open             Открыть последнюю операцию",
         "help.close": "/close            Закрыть вкладку и удалить операцию (Ctrl+W)",
         "keys.title": "Клавиши",
@@ -2093,6 +2116,11 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "tabs.specialized-hypotheses": "Задачи и гипотезы",
         "tabs.specialized-coverage": "Покрытие",
         "tabs.specialized-swarm": "Рой",
+        "tabs.short-specialized-attack": "ATT&CK",
+        "tabs.short-specialized-bounty": "Bounty",
+        "tabs.short-specialized-hypotheses": "Задачи",
+        "tabs.short-specialized-coverage": "Покрытие",
+        "tabs.short-specialized-swarm": "Рой",
         "swarm.title": "РОЙ · активных {active} / сессий {total}",
         "swarm.interaction": "клик по сессии — chat, шаги и вызовы инструментов",
         "scope.tab-empty": "нет правил — нажми a или /scope add",
@@ -2226,11 +2254,16 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
             "В директории есть конфиг агента ({files}) — он влияет на то, "
             "что запускается. Проверьте перед доверием."
         ),
+        "project.new-title": "Папка для новой задачи?",
+        "project.new-hint": "Enter — параметры операции; Esc — отмена",
         "project.title": "Какой проект?",
         "tabmenu.rename": "Переименовать вкладку",
         "tabmenu.close": "Закрыть вкладку и удалить операцию",
         "tabmenu.close-others": "Закрыть остальные вкладки",
         "tabmenu.name-prompt": "новое название операции",
+        "tabmenu.approval": "подтверждение {count}",
+        "tabmenu.error": "ошибка",
+        "tabmenu.new": "новое",
         "tabmenu.hint": "Клик по активной вкладке (или правый клик) — переименовать / закрыть",
         "operations.title": "Операции",
         "operations.hint": "Enter — открыть · r — переименовать · d — удалить из БД · Esc — выход",
@@ -2259,6 +2292,9 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
             "[ход] остановлен на чекпоинте — работа может идти, решать нечего"
         ),
         "chat.frame-reason.needs_operator": "[ход] остановлен: нужно решение оператора",
+        "chat.frame-reason.process_circuit_open": (
+            "[ход] остановлен: хост недоступен; собранные результаты сохранены"
+        ),
         "chat.frame-reason.halted": "[ход] остановлен оператором",
         "chat.frame-reason.failed": "[ход] провален: отказ модели, guard или обвал прогона",
         "chat.frame-did": "сделано за ход:\n{lines}",
@@ -2588,6 +2624,7 @@ _HELP_KEYS: tuple[str, ...] = (
     "help.compact",
     "help.inspect",
     "help.new",
+    "help.cd",
     "help.open",
     "help.mouse",
     "help.autocopy",

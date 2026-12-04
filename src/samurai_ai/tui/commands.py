@@ -63,6 +63,13 @@ def _spec(
 COMMANDS: tuple[CommandSpec, ...] = (
     # operation
     _spec("/new", GROUP_OPERATION, "_cmd_new_operation"),
+    _spec(
+        "/cd",
+        GROUP_OPERATION,
+        "_cmd_cd",
+        argument=True,
+        prompt_key="palette.prompt.workspace",
+    ),
     _spec("/open", GROUP_OPERATION, "_open_latest_operation"),
     _spec("/close", GROUP_OPERATION, "_close_operation", operation=True),
     _spec("/status", GROUP_OPERATION, "_show_status"),

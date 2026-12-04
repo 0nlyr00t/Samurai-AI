@@ -127,18 +127,39 @@ class OperationTab(Static):
         *,
         busy: bool = False,
         current: bool = False,
+        running: bool = False,
+        approvals: int = 0,
+        unread_completion: bool = False,
+        unread_error: bool = False,
+        activity: str = "",
+        notice: str = "",
     ) -> None:
         super().__init__()
         self.operation_id = operation_id
         self.label = label
-        self.busy = busy
+        self.busy = busy or running
         self.current = current
+        self.approvals = approvals
+        self.unread_completion = unread_completion
+        self.unread_error = unread_error
+        self.activity = activity
+        self.notice = notice
         self.update(self.render_label(label))
 
     def render_label(self, label: str) -> Text:
-        mark = "●" if self.current else ("▶" if self.busy else "○")
-        text = Text(f" {mark} {label} ")
-        return text
+        if self.current:
+            mark = "●"
+        elif self.unread_error or self.approvals:
+            mark = "!"
+        elif self.busy:
+            mark = "▶"
+        elif self.unread_completion:
+            mark = "✓"
+        else:
+            mark = "○"
+        status = self.notice or self.activity
+        suffix = f" · {status}" if status else ""
+        return Text(f" {mark} {label}{suffix} ")
 
     def on_click(self, event) -> None:  # type: ignore[no-untyped-def]
         button = getattr(event, "button", 1)

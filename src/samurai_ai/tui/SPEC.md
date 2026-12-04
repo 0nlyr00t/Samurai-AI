@@ -33,11 +33,16 @@ Next Action выбирает один существующий объект по
 required validation → ready gate → todo. Click/Ctrl+Y открывает Inspector, board
 или view этого объекта и никогда не выполняет approval, gate или phase mutation.
 
-Основной selector содержит Journal, Plan, Evidence, Scope и Loot. More открывает
-существующие ATT&CK, Bounty, Tasks/Hypotheses, Coverage и dynamic Swarm без
-второго pane store; прежние команды и view ids сохраняются. Tab state хранит
-выбранный specialized view, а active tab различается bold/underline, не только
-цветом. Название операции живёт в operations strip и не заменяет Journal.
+Основной selector содержит Journal, Plan, Evidence, Scope и Loot. Specialized
+ATT&CK, Bounty, Tasks/Hypotheses, Coverage и dynamic Swarm получают прямые tabs
+в стабильном порядке, если локализованные labels помещаются по cell width;
+непоместившиеся остаются в More. More с уже выбранным specialized view открывает
+его сразу, отдельный `▾` всегда открывает picker, а при пустом выборе picker
+открывает и сам More. Resize, смена locale/операции и dynamic Swarm пересчитывают
+видимость без потери текущего view. Второй pane store не создаётся; прежние
+команды и view ids сохраняются. Tab state хранит выбранный specialized view, а
+active tab различается bold/underline, не только цветом. Название операции живёт
+в operations strip и не заменяет Journal.
 
 Модальные экраны ограничены 96% ширины терминала. На узком экране model/reasoning
 переходит из двух колонок в вертикальный layout; длинные RU-строки и model id не
@@ -131,6 +136,36 @@ steer-очередь и вливается в историю на границе
 сообщения оператора возвращаются в строку ввода для правки, а не становятся
 неожиданным контекстом следующего хода. ESC по пустому полю снимает новейшее
 сообщение из очереди.
+
+## Параллельные операции
+
+Каждая открытая операция имеет собственный runtime: cwd, history, model route,
+main worker, steer/stop, streaming blocks, usage, reviewer/compaction,
+shell/subagent controls и per-operation session allowances. Runtime владеет
+persistent BlockJournal: скрытый worker
+не пишет в видимую вкладку, а переключение не пересоздаёт live blocks и не
+останавливает ход. Compatibility facade приложения делегирует команды только
+активному runtime; доменные repositories, настройки и ModelService остаются
+общими и адресуют записи по operation id.
+
+Одновременно допускаются до четырёх main turns, idle tabs не ограничены и
+скрытой очереди нет. Отказ на лимите происходит до provider/history mutation и
+сохраняет точный draft. Сообщение в занятой вкладке использует прежний steer
+path, второй main worker той же операции не создаётся.
+
+Approval/question принадлежит операции. Фоновый request ждёт свою вкладку и
+ставит approval badge, не открывая modal над другой работой. Переключение
+снимает экран без deny/approve и восстанавливает тот же pending request;
+completion/error скрытой операции дают разные unread indicators. Busy current,
+background и close-others delete paths отказывают без частичного удаления.
+Явное close/delete одной операции сохраняет прежнюю destructive semantics;
+close-others лишь выгружает idle tabs и сохраняет их domain records.
+
+`+` и `/new` ведут через ProjectPicker → NewOperationScreen → новый runtime →
+поле задачи. `/cd <path>` входит в тот же сценарий с выбранной папкой, bare
+`/cd` начинает с picker. Неверный путь и отмена ничего не меняют; cwd существующей
+операции неизменен и сохраняется в settings для reopen. Startup project picker
+не создаёт операцию и не переназначает cwd уже открытой работы.
 
 ## Потоковые ответы
 
@@ -372,8 +407,12 @@ Tool calls хранятся в истории как родные пары call/
 не model-correctable tool rejection. Параллельные вызовы раунда дописывают
 сопряжённые tool results, после чего loop останавливается до handoff, compaction
 и следующего model request. Ход получает `needs_operator`, код
-`process_circuit_open` и `next_action=check_transport`; повторные ошибки того же
-хода не создают новые notices.
+`process_circuit_open` и `next_action=check_transport`; повторная запись того же
+fault подавляется latch. Сырой circuit error не печатается в пользовательский
+журнал: tool/reason сохраняются один раз в `process.circuit.open` для replay и
+diagnostики, а model-facing pairing сохраняется. Пользователь видит нейтральную
+финальную рамку «хост недоступен, собранные результаты сохранены» и обычные
+did/remaining из хранилища; OperationStatus.COMPLETE и goal proof не форсируются.
 
 Background fault пробуждает drain и действует по тому же правилу. Отдельный
 `should_cancel` доходит до ModelRouter, поэтому backoff, fallback, guard retry,

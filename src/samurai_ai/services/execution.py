@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Mapping
-from typing import Any
+from typing import Any, cast
 
 from samurai_ai.domain.execution import (
     ApprovalRequiredError,
@@ -76,8 +76,12 @@ class ToolExecutionService:
         #: set by the host: () -> (mode, writable_roots) for host shell confinement.
         #: "off" | "write" | "strict"; roots are the trusted filesystem boundary.
         self.sandbox_policy: Callable[[], tuple[str, tuple[str, ...]]] | None = None
+        #: invocation-local cwd for adapters that execute on this machine
+        self.working_directory: Callable[[], str | None] | None = None
         #: true only for an explicitly unattended/production session
         self.autonomy_policy: Callable[[], bool] | None = None
+        #: Optional external seam for cloned runtimes; never set by production.
+        self._run_tool_override: Callable[[], Callable[..., ToolResult] | None] | None = None
 
     def list_tools(self) -> list[ToolDefinition]:
         return self.registry.definitions()
@@ -88,9 +92,7 @@ class ToolExecutionService:
             raise ToolRunNotFoundError(f"tool run not found: {run_id}")
         return run
 
-    def list_runs(
-        self, operation_id: str, status: ToolRunStatus | None = None
-    ) -> list[ToolRun]:
+    def list_runs(self, operation_id: str, status: ToolRunStatus | None = None) -> list[ToolRun]:
         self.operations.get(operation_id)
         return self.runs.list_runs(operation_id, status)
 
@@ -99,9 +101,7 @@ class ToolExecutionService:
         self.operations.get(operation_id)
         return self.runs.mark_in_flight_failed(operation_id, actor)
 
-    def timeout_repeat(
-        self, operation_id: str, tool_id: str, command: str
-    ) -> ToolRun | None:
+    def timeout_repeat(self, operation_id: str, tool_id: str, command: str) -> ToolRun | None:
         """The previous run if this exact command already died on a timeout.
 
         Only a timeout is sticky: a normal failure may be worth retrying after
@@ -133,6 +133,22 @@ class ToolExecutionService:
         approval_resolver: Callable[[str], bool] | None = None,
         on_started: Callable[[str], None] | None = None,
     ) -> ToolResult:
+        override_factory = getattr(self, "_run_tool_override", None)
+        override = override_factory() if override_factory is not None else None
+        if override is not None:
+            return cast(
+                ToolResult,
+                override(
+                    operation_id,
+                    tool_id,
+                    params,
+                    task_id=task_id,
+                    approval_id=approval_id,
+                    tool_version=tool_version,
+                    approval_resolver=approval_resolver,
+                    on_started=on_started,
+                ),
+            )
         operation = self.operations.get(operation_id)
         # resolvers and the platform API are plumbing, not targets: the mode's
         # infra rides on the contract so adapters and the central guard agree
@@ -148,9 +164,7 @@ class ToolExecutionService:
         check_tool(definition, operation.offline)
         self._apply_sandbox(adapter)
         if hasattr(adapter, "autonomy_required"):
-            adapter.autonomy_required = (
-                self.autonomy_policy is not None and self.autonomy_policy()
-            )
+            adapter.autonomy_required = self.autonomy_policy is not None and self.autonomy_policy()
         validated = self.registry.validate_params(definition, params or {})
         if definition.id == "shell.exec" and validated.get("command"):
             # approval, scope review and execution must all see the same command:
@@ -277,7 +291,9 @@ class ToolExecutionService:
         return self._finish_run(run, action.id, output)
 
     def _apply_sandbox(self, adapter: Any) -> None:
-        """Hand the host shell its confinement policy, when the host set one."""
+        """Hand a host adapter its invocation cwd and confinement policy."""
+        if self.working_directory is not None and hasattr(adapter, "working_directory"):
+            adapter.working_directory = self.working_directory()
         if self.sandbox_policy is None:
             return
         try:
@@ -303,9 +319,7 @@ class ToolExecutionService:
         if text is None:
             return None
         mode = parse_mode(self.permission_mode() if self.permission_mode else None)
-        return decide(
-            self.permission_rules(), definition.id, text, mode, classify_command(text)
-        )
+        return decide(self.permission_rules(), definition.id, text, mode, classify_command(text))
 
     def _resolve_approval(
         self,
@@ -381,9 +395,7 @@ class ToolExecutionService:
         if output.traffic:
             self._record_traffic(run, output)
         artifact_ids: list[str] = []
-        stdout_artifact_id = self._register_output_artifact(
-            run, stdout_result.text, is_stdout=True
-        )
+        stdout_artifact_id = self._register_output_artifact(run, stdout_result.text, is_stdout=True)
         if stdout_artifact_id is not None:
             artifact_ids.append(stdout_artifact_id)
         stderr_artifact_id = self._register_output_artifact(
@@ -522,9 +534,7 @@ class ToolExecutionService:
                     raise ToolExecutionError(
                         "secret placeholders require a configured secrets vault"
                     )
-                resolved, plaintexts = self.vault.resolve_placeholders(
-                    value, operation_id
-                )
+                resolved, plaintexts = self.vault.resolve_placeholders(value, operation_id)
                 for plaintext in plaintexts:
                     self.redactor.register(plaintext)
                 return resolved
@@ -587,8 +597,7 @@ def _optional_params(definition: object) -> frozenset[str]:
     if not isinstance(properties, dict):
         return frozenset()
     return frozenset(
-        name for name, spec in properties.items()
-        if isinstance(spec, dict) and spec.get("optional")
+        name for name, spec in properties.items() if isinstance(spec, dict) and spec.get("optional")
     )
 
 

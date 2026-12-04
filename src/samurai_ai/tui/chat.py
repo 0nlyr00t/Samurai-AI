@@ -560,6 +560,7 @@ class ChatController:
         _todo_from_tool: bool
         _proposed_plan: tuple[str, list[dict[str, object]]] | None
         _last_user_text: str
+        _input_draft: str
         _live_answer: Any
         def _refresh_side_blocks(self) -> None: ...
         _last_ai_code: str | None
@@ -2339,6 +2340,10 @@ class ChatController:
         self.query_one("#thinking", Static).display = False
 
     def _start_chat(self, text: str) -> None:
+        self._last_user_text = text
+        begin = getattr(self, "_try_begin_main_turn", None)
+        if callable(begin) and not begin():
+            return
         # the checklist survives the turn boundary: TASKS keeps showing it
         # until the model replaces it (update_todo or a fresh markdown plan)
         self._todo_from_tool = False
@@ -2365,6 +2370,9 @@ class ChatController:
             # become the scope without a confirmation picker
             self._fresh_task_text = text
             fresh_title = True
+            register = getattr(self, "_register_current_operation", None)
+            if callable(register):
+                register()
         if self._auto_title is None:
             # The tab names itself from the task at hand
             self._auto_title = title
@@ -2450,6 +2458,9 @@ class ChatController:
                 ScopeContract(includes=()),
             )
             operation = self.operation
+            register = getattr(self, "_register_current_operation", None)
+            if callable(register):
+                register()
         # The operator can retry a timed-out command deliberately; its transport
         # bounds are still the same ones shown in the approval.
         command = bound_network_command(command)
@@ -2582,11 +2593,13 @@ class ChatController:
         self._steer_queue = [
             item for item in self._steer_queue if not item.from_operator
         ]
-        command_input = self.query_one("#command-input", Input)
         draft = "\n".join(leftovers)
-        command_input.value = (
-            f"{command_input.value}\n{draft}" if command_input.value else draft
-        )
+        self._input_draft = f"{self._input_draft}\n{draft}" if self._input_draft else draft
+        if getattr(self, "is_active", True):
+            command_input = self.query_one("#command-input", Input)
+            command_input.value = (
+                f"{command_input.value}\n{draft}" if command_input.value else draft
+            )
         self._write_dim(
             self.translator.t("chat.queue-returned", count=len(leftovers)),
             process=False,
@@ -4033,11 +4046,18 @@ class ChatController:
         return native
 
     def _record_process_circuit_open(self, tool_name: str, error: Exception) -> None:
-        """Latch one terminal transport fault; parallel calls share one notice."""
+        """Latch one terminal fault and keep its detail out of the user journal."""
         if self._transport_fault is not None:
             return
         self._transport_fault = f"{tool_name}: {error}"
-        self._write_error(f"[error] {tool_name}: {error}")
+        if self.operation is not None:
+            self.service.repository.append_event(
+                OperationEvent(
+                    operation_id=self.operation.id,
+                    event_type="process.circuit.open",
+                    payload={"tool": tool_name, "reason": str(error)},
+                )
+            )
 
     def _process_circuit_terminal(self) -> TerminalReason | None:
         """A breaker rejection needs a live transport check, not another model round."""
@@ -4544,7 +4564,8 @@ class ChatController:
         if reason is TerminalReason.COMPLETED and outcome.empty:
             # an ordinary answered question is not a stop to explain
             return
-        self._write_dim(self.translator.t(f"chat.frame-reason.{reason.value}"), process=False)
+        frame_reason = "process_circuit_open" if code == "process_circuit_open" else reason.value
+        self._write_dim(self.translator.t(f"chat.frame-reason.{frame_reason}"), process=False)
         if outcome.did:
             self._write_dim(
                 self.translator.t("chat.frame-did", lines="\n".join(outcome.did)),
@@ -5658,6 +5679,8 @@ class ChatController:
         while self._background_results:
             message = self._background_results.pop(0)
             self._remember(message)
+            if self._transport_fault is not None and "transport halted" in message.content:
+                continue
             self._write_dim(
                 self.translator.t("chat.tool-background-done", command=message.content[:60])
             )
