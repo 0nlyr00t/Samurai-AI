@@ -320,10 +320,8 @@ class SessionController:
             holder, answered = waiting
             holder["allowed"] = False
             answered.set()
-            from samurai_ai.tui.screens import AccessPromptScreen
-
-            if isinstance(self.screen, AccessPromptScreen):
-                self.screen.dismiss("")  # "" denies; the prompt now returns a string
+            # OperationRuntime dismisses only this operation's presented prompt.
+            # A global screen check could approve/deny work in a different tab.
         # The task goes back to pending right away so it can be replayed; a run
         # that finishes first has already set it DONE and the reset is skipped.
         self.release_task(spawn.task_id)
@@ -387,12 +385,19 @@ class SessionController:
                 holder["label"] = label
                 done.set()
 
-            self.push_screen(
-                OperatorQuestionScreen(
-                    self.translator.t("question.title"), question
-                ),
-                decided,
-            )
+            if getattr(self, "supports_prompt_owners", False):
+                self.push_screen(
+                    OperatorQuestionScreen(self.translator.t("question.title"), question),
+                    decided,
+                    owner="subagent",
+                )
+            else:
+                self.push_screen(
+                    OperatorQuestionScreen(
+                        self.translator.t("question.title"), question
+                    ),
+                    decided,
+                )
 
         self.call_from_thread(ask)
         done.wait(timeout=600)
@@ -422,7 +427,16 @@ class SessionController:
                 holder["allowed"] = bool(allowed)
                 answered.set()
 
-            self.push_screen(AccessPromptScreen(self.translator, "tool.run", subtitle), decided)
+            if getattr(self, "supports_prompt_owners", False):
+                self.push_screen(
+                    AccessPromptScreen(self.translator, "tool.run", subtitle),
+                    decided,
+                    owner="subagent",
+                )
+            else:
+                self.push_screen(
+                    AccessPromptScreen(self.translator, "tool.run", subtitle), decided
+                )
 
         self._approval_wait = (holder, answered)
         try:

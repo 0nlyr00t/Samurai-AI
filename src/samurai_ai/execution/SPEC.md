@@ -60,6 +60,18 @@ filesystem writes. Dynamic paths не угадываются — их огран
 `.config/samurai` state не является operation workspace; artifacts принадлежат
 domain services, а обычные shell writes идут в cwd/trusted dirs или scratch.
 
+## Независимые TUI runtimes
+
+Рабочая папка и writable roots разрешаются по operation id и передаются в
+конкретный subprocess как invocation-local `cwd`; process-wide `os.chdir`
+запрещён. TUI runtime получает копию mutable execution edge: adapters,
+ProcessManager/circuit state, collected output и redactor не разделяются между
+операциями. Domain repositories, dynamic resolver и ModelService остаются
+общими. SessionService registry и session allowances тоже не пересекаются;
+CLOSED sessions остаются доступны для inspection, но не удерживают вкладку как
+busy. Поэтому sandbox, timeout/stall circuit и transport fault одной вкладки не
+изменяют выполнение соседней.
+
 ## LOOT export
 
 `LootExportService` сохраняет `./loot/<operation_id>/findings.json`,

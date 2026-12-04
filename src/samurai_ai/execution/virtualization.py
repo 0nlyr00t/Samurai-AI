@@ -37,13 +37,19 @@ class _HostTool:
         self.manager = manager or ProcessManager(
             allowed_executables=frozenset(self.executables) | {"echo"}
         )
+        self.working_directory: str | None = None
 
     @property
     def definition(self) -> ToolDefinition:
         raise NotImplementedError
 
     def _run(self, argv: list[str], timeout: float = 120.0) -> ToolOutput:
-        result = asyncio.run(self.manager.run(argv, timeout_seconds=timeout))
+        if self.working_directory:
+            result = asyncio.run(
+                self.manager.run(argv, timeout_seconds=timeout, cwd=self.working_directory)
+            )
+        else:
+            result = asyncio.run(self.manager.run(argv, timeout_seconds=timeout))
         return self._output(result)
 
     @staticmethod

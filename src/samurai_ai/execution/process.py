@@ -170,6 +170,7 @@ class ProcessManager:
         stdin_data: bytes | None = None,
         inherit_env: bool = True,
         keep_stdin_open: bool = False,
+        cwd: str | Path | None = None,
     ) -> ManagedProcess:
         arguments = tuple(argv)
         self._validate_argv(arguments)
@@ -192,6 +193,7 @@ class ProcessManager:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env=child_env,
+                cwd=cwd,
                 start_new_session=True,
             )
         except OSError as exc:
@@ -281,9 +283,10 @@ class ProcessManager:
         env: Mapping[str, str] | None = None,
         stdin_data: bytes | None = None,
         inherit_env: bool = True,
+        cwd: str | Path | None = None,
     ) -> ProcessResult:
         handle = await self.start(
-            argv, env=env, stdin_data=stdin_data, inherit_env=inherit_env
+            argv, env=env, stdin_data=stdin_data, inherit_env=inherit_env, cwd=cwd
         )
         return await self.wait(handle.id, timeout_seconds=timeout_seconds)
 

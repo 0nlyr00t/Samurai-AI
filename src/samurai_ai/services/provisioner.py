@@ -416,8 +416,16 @@ class Provisioner:
 
     def watch(self, registry: Any) -> None:
         """Let a provision invalidate this registry's memoized native paths."""
-        if registry not in self._registries:
-            self._registries.append(registry)
+        registries = getattr(self, "_registries", None)
+        if registries is None:
+            registries = self._registries = []
+        if registry not in registries:
+            registries.append(registry)
+
+    def unwatch(self, registry: Any) -> None:
+        """Release a closed runtime's adapter graph and captured output."""
+        registries = getattr(self, "_registries", [])
+        self._registries = [item for item in registries if item is not registry]
 
     def refresh_registry(self) -> None:
         """Drop memoized executable paths so a new binary is seen at once."""

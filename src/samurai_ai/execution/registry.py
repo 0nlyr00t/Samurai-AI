@@ -326,6 +326,7 @@ class LocalEchoTool:
 class ProcessExecTool:
     def __init__(self, manager: ProcessManager | None = None) -> None:
         self.manager = manager or ProcessManager()
+        self.working_directory: str | None = None
         self._definition = ToolDefinition(
             id="process.exec",
             version=1,
@@ -361,7 +362,11 @@ class ProcessExecTool:
     def invoke(self, params: dict[str, Any], scope: ScopeContract) -> ToolOutput:
         argv = [str(argument) for argument in params["argv"]]
         result = asyncio.run(
-            self.manager.run(argv, timeout_seconds=float(self._definition.timeout_seconds))
+            self.manager.run(
+                argv,
+                timeout_seconds=float(self._definition.timeout_seconds),
+                cwd=self.working_directory,
+            )
         )
         timed_out, note = stall_as_timeout(result)
         stderr = result.stderr + note
@@ -389,6 +394,7 @@ class ShellExecTool:
         self.manager = manager or ProcessManager(
             allowed_executables=frozenset({"bash", "sh", "bwrap"})
         )
+        self.working_directory: str | None = None
         #: OS-level confinement set per run by the host: "off" | "write" | "strict"
         self.sandbox_mode = "off"
         #: directories a sandboxed command may write under (the trusted roots)
@@ -462,6 +468,7 @@ class ShellExecTool:
                 # a live sweep gets minutes, a banner grab seconds: one flat 120 s
                 # window killed every `nmap -p-` while stalling every `curl`
                 timeout_seconds=command_window(command),
+                cwd=self.working_directory,
             )
         )
         timed_out, note = stall_as_timeout(result)

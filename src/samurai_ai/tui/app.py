@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import json
 import os
 import pathlib
@@ -8,8 +9,9 @@ import time
 from collections import deque
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, TypeVar, cast, overload
 
+from rich.cells import cell_len
 from rich.markdown import Markdown
 from rich.text import Text
 from textual import events
@@ -145,6 +147,7 @@ from samurai_ai.tui.killchain import EvidenceSummary, LootEntry, PhaseState, tas
 from samurai_ai.tui.next_action import NextAction, choose_next_action
 from samurai_ai.tui.palette import CommandProvider
 from samurai_ai.tui.progress import Stagnation, TerminalReason
+from samurai_ai.tui.runtime import RUNTIME_STATE_NAMES, OperationRuntime
 from samurai_ai.tui.screens import (
     MODEL_BACK,
     REASONING_LEVELS,
@@ -191,6 +194,8 @@ from samurai_ai.tui.widgets import (
     SideBlock,
     ViewTabs,
 )
+
+_QueryType = TypeVar("_QueryType", bound=Widget)
 
 _PERMISSION_MODE_KEY = "tui.permission_mode"
 
@@ -241,9 +246,9 @@ class SamuraiApp(
         background: $panel;
     }
     #view-tabs {
-        width: auto;
-        /* five primary views plus the More selector, never the operation title */
-        max-width: 72%;
+        width: 1fr;
+        /* primary + every specialized view that fits, then More and its picker */
+        max-width: 100%;
         height: 2;
         background: $panel;
     }
@@ -251,8 +256,7 @@ class SamuraiApp(
         text-style: bold underline;
     }
     #topbar-space {
-        width: 1fr;
-        height: 2;
+        display: none;
     }
     #new-tab {
         width: 5;
@@ -394,6 +398,12 @@ class SamuraiApp(
         "view-hunt": "tab-more",
         "view-swarm": "tab-more",
     }
+    _SPECIALIZED_VIEWS = ("attack", "bounty", "hypotheses", "coverage", "swarm")
+    _SPECIALIZED_TAB = {
+        view: f"tab-specialized-{view}" for view in _SPECIALIZED_VIEWS
+    }
+    _SPECIALIZED_PANE = {"hypotheses": "view-hunt", "swarm": "view-swarm"}
+    _TAB_CHROME_CELLS = 4
 
     #: Journal tag styles, as token names resolved against the active theme.
     _TAG_TOKENS = {
@@ -479,6 +489,9 @@ class SamuraiApp(
         experiments: ExperimentService | None = None,
     ) -> None:
         super().__init__()
+        self._runtimes: dict[str, OperationRuntime] = {}
+        self._active_runtime: OperationRuntime | None = None
+        self._runtime_defaults: dict[str, Any] = {}
         self._theme_files: list[str] = []
         self._theme_problems = self._register_themes()
         self.service = service
@@ -570,6 +583,7 @@ class SamuraiApp(
         self._stage_steps = 0
         self._stage_nudged = False
         self._projects: list[str] = []
+        self._new_operation_cwd: Path | None = None
         self._proposed_plan: tuple[str, list[dict[str, object]]] | None = None
         self._ctx_tokens: int = 0
         #: None = decide on first fold (a model-written recollection when interactive)
@@ -703,6 +717,255 @@ class SamuraiApp(
         self._thinking_timer: Timer | None = None
         self._thinking_depth: int = 0
         self._thinking_frame: int = 0
+        self._current_view = "journal"
+        self._input_draft = ""
+        self._turn_started_at = None
+        self._terminal_code = ""
+        self._last_report = None
+        self._finalization_cycles = 0
+        self._fresh_task_text = None
+        self._subagent_wait = None
+        self._spawn = None
+        self._approval_wait = None
+        self._unread_completion = False
+        self._unread_error = False
+        self._runtime_defaults = {
+            name: copy.copy(value)
+            for name, value in self.__dict__.items()
+            if name in RUNTIME_STATE_NAMES
+        }
+
+    MAX_MAIN_TURNS = 4
+
+    def __getattribute__(self, name: str) -> Any:
+        if name in RUNTIME_STATE_NAMES:
+            try:
+                runtime = object.__getattribute__(self, "_active_runtime")
+            except AttributeError:
+                runtime = None
+            if runtime is not None:
+                try:
+                    return getattr(runtime, name)
+                except AttributeError:
+                    pass
+        return object.__getattribute__(self, name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in RUNTIME_STATE_NAMES:
+            try:
+                runtime = object.__getattribute__(self, "_active_runtime")
+            except AttributeError:
+                runtime = None
+            if runtime is not None:
+                setattr(runtime, name, value)
+                return
+        object.__setattr__(self, name, value)
+
+    @overload
+    def query_one(self, selector: str) -> Widget: ...
+
+    @overload
+    def query_one(self, selector: type[_QueryType]) -> _QueryType: ...
+
+    @overload
+    def query_one(
+        self, selector: str, expect_type: type[_QueryType]
+    ) -> _QueryType: ...
+
+    def query_one(
+        self,
+        selector: str | type[_QueryType],
+        expect_type: type[_QueryType] | None = None,
+    ) -> Widget:
+        if selector == "#journal":
+            runtime = object.__getattribute__(self, "_active_runtime")
+            if runtime is not None and runtime.journal is not None:
+                return cast(Widget, runtime.journal)
+        if expect_type is not None:
+            return cast(Widget, super().query_one(selector, expect_type))
+        return cast(Widget, super().query_one(selector))
+
+    def _discard_runtime(
+        self, runtime: OperationRuntime, *, remove_journal: bool = True
+    ) -> None:
+        if self.provisioner is not None:
+            self.provisioner.unwatch(runtime.execution.registry)
+        if remove_journal and runtime.journal is not None:
+            runtime.journal.remove()
+
+    def _bind_runtime_journal(
+        self, runtime: OperationRuntime, journal: BlockJournal
+    ) -> None:
+        runtime.journal = journal
+        runtime.view_id = str(journal.id)
+
+        def follow_changed(_enabled: bool, owner: OperationRuntime = runtime) -> None:
+            self.call_after_refresh(owner._refresh_queue_bar)
+
+        journal.follow_changed = follow_changed
+
+    def _ensure_runtime(
+        self,
+        operation: Operation | None,
+        *,
+        cwd: Path | None = None,
+        initial: bool = False,
+    ) -> OperationRuntime:
+        if operation is not None and operation.id in self._runtimes:
+            return self._runtimes[operation.id]
+        if operation is None and self._active_runtime is not None:
+            if self._active_runtime.operation is None:
+                return self._active_runtime
+        selected_cwd = (cwd or self._cwd).resolve()
+        if operation is not None:
+            stored = self.settings.get_value(f"tui.operation.cwd.{operation.id}")
+            if cwd is None and stored and Path(stored).is_dir():
+                selected_cwd = Path(stored).resolve()
+        runtime = OperationRuntime(
+            self,
+            operation,
+            selected_cwd,
+            initial=self.__dict__ if initial else None,
+        )
+        if self.provisioner is not None:
+            self.provisioner.watch(runtime.execution.registry)
+        if initial and not self._runtimes:
+            journal = super().query_one("#journal", BlockJournal)
+        else:
+            journal = BlockJournal(id=runtime.view_id)
+            self.query_one("#views", ContentSwitcher).mount(journal)
+        self._bind_runtime_journal(runtime, journal)
+        if operation is not None:
+            self._runtimes[operation.id] = runtime
+            self.settings.set_value(f"tui.operation.cwd.{operation.id}", str(selected_cwd))
+            if runtime._route_model is None:
+                runtime._route_model = self.model_routing.active_model(operation.id)
+        if not initial:
+            runtime._write_welcome()
+            runtime.reconcile_before_show()
+            runtime._restore_chat()
+        return runtime
+
+    def _register_runtime(self, runtime: OperationRuntime) -> None:
+        if runtime.operation is not None:
+            self._runtimes[runtime.operation.id] = runtime
+            self.settings.set_value(
+                f"tui.operation.cwd.{runtime.operation.id}", str(runtime._cwd)
+            )
+
+    def _activate_runtime(self, runtime: OperationRuntime) -> None:
+        previous = self._active_runtime
+        if previous is runtime:
+            return
+        if previous is not None:
+            previous._input_draft = self.query_one("#command-input", Input).value
+            self._suspend_presented_prompt(previous)
+        self._active_runtime = runtime
+        self.loot_export.root = default_loot_root(runtime._cwd)
+        if runtime.operation is not None and runtime.operation.id not in self._open_tabs:
+            self._open_tabs.append(runtime.operation.id)
+        runtime._unread_completion = False
+        runtime._unread_error = False
+        self.query_one("#command-input", Input).value = runtime._input_draft
+        current = str(self.query_one("#views", ContentSwitcher).current or "journal")
+        if runtime._current_view != "journal" or current != runtime.view_id:
+            self._switch_view(runtime._current_view)
+        else:
+            self._mark_current_view("journal")
+        self._sync_thinking()
+        self._refresh_chrome()
+        self._present_pending_prompt(runtime)
+
+    def _try_begin_main_turn(self, runtime: OperationRuntime) -> bool:
+        active = sum(item._chat_busy for item in self._runtimes.values())
+        if self._active_runtime is not None and self._active_runtime.operation is None:
+            active += int(self._active_runtime._chat_busy)
+        return runtime._chat_busy or active < self.MAX_MAIN_TURNS
+
+    def _present_pending_prompt(self, runtime: OperationRuntime) -> None:
+        if (
+            self._active_runtime is not runtime
+            or not runtime._pending_prompts
+            or isinstance(self.screen, ModalScreen)
+        ):
+            return
+        pending = runtime._pending_prompts[0]
+        if pending.presented:
+            return
+        pending.presented = True
+        pending.generation += 1
+        generation = pending.generation
+
+        def decided(result: Any = None) -> None:
+            if pending.generation != generation:
+                return
+            pending.presented = False
+            if pending in runtime._pending_prompts:
+                runtime._pending_prompts.remove(pending)
+            if not pending.future.done():
+                pending.future.set_result(result)
+            self._refresh_operations_strip()
+            self._present_pending_prompt(runtime)
+
+        self.push_screen(pending.screen, decided)
+
+    def _suspend_presented_prompt(
+        self, runtime: OperationRuntime, owner: str | None = None
+    ) -> None:
+        for pending in runtime._pending_prompts:
+            if not pending.presented or (owner is not None and pending.owner != owner):
+                continue
+            pending.generation += 1
+            pending.presented = False
+            if self.screen is pending.screen:
+                pending.screen.dismiss(None)
+
+    def _cancel_pending_prompts(
+        self, runtime: OperationRuntime, owner: str | None = None
+    ) -> None:
+        self._suspend_presented_prompt(runtime, owner=owner)
+        pending = [
+            request
+            for request in runtime._pending_prompts
+            if owner is None or request.owner == owner
+        ]
+        runtime._pending_prompts = [
+            request
+            for request in runtime._pending_prompts
+            if owner is not None and request.owner != owner
+        ]
+        for request in pending:
+            request.presented = False
+            if not request.future.done():
+                request.future.set_result(None)
+        self._refresh_operations_strip()
+        self._present_pending_prompt(runtime)
+
+    def _sync_thinking(self) -> None:
+        runtime = self._active_runtime
+        self.query_one("#thinking", Static).display = bool(
+            runtime is not None and runtime._thinking_depth
+        )
+
+    def _start_chat(self, text: str) -> None:
+        if self._active_runtime is not None:
+            self._active_runtime._start_chat(text)
+
+    def _shell_mode(self, command: str) -> None:
+        if self._active_runtime is not None:
+            self._active_runtime._shell_mode(command)
+
+    async def spawn_subagent(self, instruction: str, **kwargs: Any) -> str | None:
+        if self._active_runtime is None:
+            return None
+        return await self._active_runtime.spawn_subagent(instruction, **kwargs)
+
+    def stop_subagent(self, run_id: str | None = None) -> bool:
+        return self._active_runtime.stop_subagent(run_id) if self._active_runtime else False
+
+    def request_stop(self) -> None:
+        if self._active_runtime is not None:
+            self._active_runtime.request_stop()
 
     _DIM_STYLE = "dim text-dim"
 
@@ -867,7 +1130,15 @@ class SamuraiApp(
                 Tab(self.translator.t("tabs.bounty"), id="tab-bounty"),
                 Tab(self.translator.t("tabs.scope"), id="tab-scope"),
                 Tab(self.translator.t("tabs.loot"), id="tab-loot"),
+                *[
+                    Tab(
+                        self.translator.t(f"tabs.short-specialized-{view}"),
+                        id=self._SPECIALIZED_TAB[view],
+                    )
+                    for view in self._SPECIALIZED_VIEWS
+                ],
                 Tab(self.translator.t("tabs.more"), id="tab-more"),
+                Tab("▾", id="tab-more-picker"),
                 id="view-tabs",
                 active="",
             )
@@ -909,6 +1180,7 @@ class SamuraiApp(
         self._thread_id = threading.get_ident()
         # host shell.exec is confined to the trusted roots when bwrap is available
         self.execution.sandbox_policy = self._sandbox_policy
+        self.execution.working_directory = lambda: str(self._cwd)
         self.execution.autonomy_policy = self._autonomy_enabled
         self._apply_mouse()
         # the first selection of a session teaches the copy key: the terminal's
@@ -918,10 +1190,6 @@ class SamuraiApp(
         # selection while the app owns the mouse, so the selection must already
         # be on the clipboard by then — the way opencode does it
         self.watch(self.screen, "_selecting", self._on_selecting, init=False)
-        journal = self.query_one("#journal", BlockJournal)
-        journal.follow_changed = (
-            lambda _enabled: self.call_after_refresh(self._refresh_queue_bar)
-        )
         # the model may ask a question at any point of a run
         if getattr(self.orchestrator, "question_notice", None) is None:
             self.orchestrator.question_notice = self.question_notice_from_thread
@@ -938,6 +1206,7 @@ class SamuraiApp(
             self.operation = None
         if self.operation is not None:
             self._route_model = self.model_routing.active_model(self.operation.id)
+        self._activate_runtime(self._ensure_runtime(self.operation, initial=True))
 
         self._refresh_chrome()
         self._show_project_picker()
@@ -983,11 +1252,17 @@ class SamuraiApp(
             ("tab-scope", "tabs.scope"),
             ("tab-loot", "tabs.loot"),
             ("tab-more", "tabs.more"),
+            *[
+                (self._SPECIALIZED_TAB[view], f"tabs.short-specialized-{view}")
+                for view in self._SPECIALIZED_VIEWS
+            ],
         ):
             tab = tabs.query_one(f"#{tab_id}", Tab)
             tab.label = self.translator.t(key)
-        current = self.query_one("#views", ContentSwitcher).current or "journal"
-        self._mark_current_view(str(current))
+        current = self._logical_view(
+            str(self.query_one("#views", ContentSwitcher).current or "journal")
+        )
+        self._mark_current_view(current)
 
     def _chat_label(self) -> str:
         """The operation name lives in its own strip; the primary tab stays Journal."""
@@ -1019,7 +1294,7 @@ class SamuraiApp(
         """A click on the journal opens the newest collapsed block."""
         widget: Any = event.widget
         while widget is not None:
-            if getattr(widget, "id", None) == "journal":
+            if str(getattr(widget, "id", "")).startswith("journal"):
                 return
             widget = widget.parent
 
@@ -1109,6 +1384,8 @@ class SamuraiApp(
 
     def _attach_one(self, raw: str, literal: str) -> str:
         path = Path(raw)
+        if not path.is_absolute():
+            path = self._cwd / path
         if not path.is_file():
             self._write_dim(self.translator.t("input.attach-missing", path=raw))
             return literal
@@ -1412,7 +1689,9 @@ class SamuraiApp(
             )
             if pane == "journal" or self.query_one(f"#{tab}", Tab).display
         ]
-        current = self.query_one("#views", ContentSwitcher).current or "journal"
+        current = self._logical_view(
+            str(self.query_one("#views", ContentSwitcher).current or "journal")
+        )
         index = panes.index(current) if current in panes else 0
         self._switch_view(panes[(index + step) % len(panes)])
 
@@ -1480,6 +1759,7 @@ class SamuraiApp(
     def on_resize(self, event: events.Resize) -> None:
         """Narrow terminals fold the chrome away; the journal keeps the room."""
         self._apply_chrome_fit(event.size.width)
+        self._apply_view_tab_fit(event.size.width)
 
     def _apply_chrome_fit(self, width: int) -> None:
         narrow = width < self._NARROW_WIDTH
@@ -1527,7 +1807,9 @@ class SamuraiApp(
         return str(self.translator.t("clipboard.failed", error=result.error or result.backend))
 
     def on_tabs_tab_activated(self, event: Tabs.TabActivated) -> None:
-        if self._suppress_tab_activations:
+        if self._suppress_tab_activations or not (
+            event.tabs.is_mounted and event.tabs.is_attached
+        ):
             return
         # The Tabs widget fires one TabActivated for the first tab while
         # mounting; that one must not switch away from the chat journal.
@@ -1539,14 +1821,24 @@ class SamuraiApp(
             event.tabs.active = ""
             return
         pane = self._VIEW_BY_TAB.get(str(event.tab.id))
-        if str(event.tab.id) == "tab-more":
-            current = self.query_one("#views", ContentSwitcher).current or "journal"
-            self._suppress_tab_activations += 1
-            try:
-                event.tabs.active = self._TAB_BY_VIEW.get(str(current), "")
-            finally:
-                self._suppress_tab_activations -= 1
-            self._show_more_views()
+        if str(event.tab.id) in ("tab-more", "tab-more-picker"):
+            current = str(self.query_one("#views", ContentSwitcher).current or "journal")
+            self._restore_view_tab(current)
+            if str(event.tab.id) == "tab-more-picker" or not self._selected_specialized_view:
+                self._show_more_views()
+            else:
+                self._open_specialized_view(self._selected_specialized_view)
+            return
+        specialized = next(
+            (
+                view
+                for view, tab_id in self._SPECIALIZED_TAB.items()
+                if str(event.tab.id) == tab_id
+            ),
+            None,
+        )
+        if specialized is not None:
+            self._open_specialized_view(specialized)
             return
         if pane is None:
             return
@@ -1573,32 +1865,108 @@ class SamuraiApp(
         )
 
     def _on_more_view(self, choice: str | None) -> None:
-        if choice is None:
+        if choice is not None:
+            self._open_specialized_view(choice)
+
+    def _open_specialized_view(self, choice: str) -> None:
+        """Open a view through one path, whichever selector invoked it."""
+        if choice not in self._SPECIALIZED_VIEWS:
             return
+        if choice == "swarm" and not self.child_runs():
+            return
+        self._selected_specialized_view = choice
         if choice == "coverage":
-            self._selected_specialized_view = choice
+            self._restore_view_tab(
+                str(self.query_one("#views", ContentSwitcher).current or "journal")
+            )
             self._refresh_more_tab()
             self._show_coverage_board()
             return
         if choice == "attack":
-            self._selected_specialized_view = choice
             self._switch_view("journal")
             self._show_attack_path()
             return
         if choice == "bounty":
-            self._selected_specialized_view = choice
             self._switch_view("view-bounty")
             return
-        if choice == "hypotheses":
-            self._switch_view("view-hunt")
+        self._switch_view(self._SPECIALIZED_PANE[choice])
+
+    def _specialized_available(self, view: str) -> bool:
+        return view != "swarm" or bool(self.child_runs())
+
+    def _tab_cell_width(self, label: str) -> int:
+        return cell_len(label) + self._TAB_CHROME_CELLS
+
+    def _apply_view_tab_fit(self, width: int | None = None) -> None:
+        """Show the stable prefix of specialized views that really fits."""
+        if width is None:
+            width = self.size.width
+        brand = self.query_one("#brand", Static)
+        brand.display = width >= 140
+        primary_labels = [
+            self._chat_tab_label(),
+            *(self.translator.t(key) for key in ("tabs.ops", "tabs.bounty")),
+        ]
+        if self.operation is not None:
+            primary_labels.extend(
+                self.translator.t(key) for key in ("tabs.scope", "tabs.loot")
+            )
+        fixed = sum(self._tab_cell_width(label) for label in primary_labels)
+        fixed += self._tab_cell_width(self.translator.t("tabs.more"))
+        fixed += self._tab_cell_width("▾") + 5  # plus button
+        if brand.display:
+            fixed += cell_len("Samurai AI") + 2
+        remaining = max(0, width - fixed)
+        for view in self._SPECIALIZED_VIEWS:
+            tab = self.query_one(f"#{self._SPECIALIZED_TAB[view]}", Tab)
+            label = str(self.translator.t(f"tabs.short-specialized-{view}"))
+            needed = self._tab_cell_width(label)
+            visible = self._specialized_available(view) and needed <= remaining
+            tab.display = visible
+            if visible:
+                remaining -= needed
+        self.query_one("#tab-more", Tab).display = True
+        self.query_one("#tab-more-picker", Tab).display = True
+        current = self._logical_view(
+            str(self.query_one("#views", ContentSwitcher).current or "journal")
+        )
+        self._restore_view_tab(current)
+        self._refresh_more_tab()
+
+    def _tab_for_pane(self, pane: str) -> str:
+        specialized = next(
+            (
+                view
+                for view, specialized_pane in self._SPECIALIZED_PANE.items()
+                if pane == specialized_pane
+            ),
+            None,
+        )
+        if specialized is not None:
+            tab_id = self._SPECIALIZED_TAB[specialized]
+            if self.query_one(f"#{tab_id}", Tab).display:
+                return tab_id
+        return self._TAB_BY_VIEW.get(pane, "tab-chat")
+
+    def _restore_view_tab(self, pane: str) -> None:
+        tabs = self.query_one("#view-tabs", Tabs)
+        wanted = self._tab_for_pane(pane)
+        if tabs.active == wanted:
             return
-        if choice == "swarm":
-            self._switch_view("view-swarm")
+        self._suppress_tab_activations += 1
+        try:
+            tabs.active = wanted
+        finally:
+            self._suppress_tab_activations -= 1
 
     def _refresh_more_tab(self) -> None:
         tab = self.query_one("#tab-more", Tab)
         label = self.translator.t("tabs.more")
-        if self._selected_specialized_view:
+        selected_tab_id = self._SPECIALIZED_TAB.get(self._selected_specialized_view, "")
+        selected_is_visible = bool(
+            selected_tab_id and self.query_one(f"#{selected_tab_id}", Tab).display
+        )
+        if self._selected_specialized_view and not selected_is_visible:
             label = self.translator.t(
                 "tabs.more-current",
                 view=self.translator.t(
@@ -1608,7 +1976,7 @@ class SamuraiApp(
         tab.label = label
 
     def _mark_current_view(self, pane: str) -> None:
-        current_tab = self._TAB_BY_VIEW.get(pane, "tab-chat")
+        current_tab = self._tab_for_pane(pane)
         for tab in self.query("#view-tabs Tab"):
             tab.set_class(tab.id == current_tab, "view-current")
         self._refresh_more_tab()
@@ -1649,19 +2017,24 @@ class SamuraiApp(
         self._route_model = state.get("route_model")
         self._selected_specialized_view = state.get("selected_specialized_view", "")
 
+    def _logical_view(self, pane: str) -> str:
+        runtime = self._active_runtime
+        if runtime is not None and pane == runtime.view_id:
+            return "journal"
+        return pane
+
     def _switch_view(self, pane: str) -> None:
+        self._current_view = pane
         if pane in ("view-hunt", "view-swarm"):
             self._selected_specialized_view = (
                 "hypotheses" if pane == "view-hunt" else "swarm"
             )
-        tab = self._TAB_BY_VIEW.get(pane)
-        if tab is not None and self.query_one("#view-tabs", Tabs).active != tab:
-            self._suppress_tab_activations += 1
-            try:
-                self.query_one("#view-tabs", Tabs).active = tab
-            finally:
-                self._suppress_tab_activations -= 1
-        self.query_one("#views", ContentSwitcher).current = pane
+        tab = self._tab_for_pane(pane)
+        if self.query_one("#view-tabs", Tabs).active != tab:
+            self._restore_view_tab(pane)
+        runtime = self._active_runtime
+        actual_pane = runtime.view_id if pane == "journal" and runtime is not None else pane
+        self.query_one("#views", ContentSwitcher).current = actual_pane
         if pane != "journal":
             self._render_view(pane)
         self._mark_current_view(pane)
@@ -1825,25 +2198,7 @@ class SamuraiApp(
             self._open_tabs = [op for op in self._open_tabs if op != operation_id]
             self._refresh_operations_strip()
             return
-        self._store_tab_state()
-        self.operation = operation
-        self._route_model = None
-        self._auto_title = None
-        self._graph_used = False
-        self._last_ai_text = None
-        self._last_ai_code = None
-        self._last_user_text = ""
-        self._turn_todo = []
-        self._killchain_phase = ""
-        self._chat_history.clear()
-        self.query_one("#journal", BlockJournal).clear()
-        self._write_welcome()
-        self.reconcile_before_show()
-        self._restore_chat()
-        self._restore_tab_state()
-        self._write_dim(self.translator.t("resume.done", name=operation.name), process=False)
-        self._switch_view("journal")
-        self._refresh_chrome()
+        self._activate_runtime(self._ensure_runtime(operation))
 
     def _close_operation(self) -> None:
         """Close the tab and delete the operation: Ctrl+W means gone.
@@ -1852,36 +2207,36 @@ class SamuraiApp(
         operation back from `latest()` and the operator had to close it again.
         The operation row takes its events, runs and transcript with it.
         """
-        if self.operation is None:
+        if self.operation is None or self._active_runtime is None:
             return
-        if self._chat_busy:
+        runtime = self._active_runtime
+        if runtime.is_busy:
             self._write_dim(self.translator.t("chat.close-busy"))
             return
         closed = self.operation.id
+        journal = runtime.journal
         self._tab_states.pop(closed, None)
+        self._runtimes.pop(closed, None)
         try:
             self.service.delete(closed)
         except OperationNotFoundError:
             pass
         self._open_tabs = [op for op in self._open_tabs if op != closed]
+        self._discard_runtime(runtime, remove_journal=bool(self._open_tabs))
         if self._open_tabs:
-            self._open_operation(self._open_tabs[-1])
+            remaining = self.service.get(self._open_tabs[-1])
+            self._activate_runtime(self._ensure_runtime(remaining))
             self._write_dim(self.translator.t("chat.closed", name=closed), process=False)
             return
-        self.operation = None
-        self._selected_specialized_view = ""
-        self._last_user_text = ""
-        self._auto_title = None
-        self._graph_used = False
-        self._chat_history.clear()
-        self._last_ai_text = None
-        self._last_ai_code = None
-        self._last_user_text = ""
-        self._turn_todo = []
-        self._killchain_phase = ""
-        self.query_one("#journal", BlockJournal).clear()
-        self._write_welcome()
-        self._write_dim(self.translator.t("chat.closed", name=closed), process=False)
+        # Reuse the now-idle DOM journal for the single empty draft runtime.
+        fresh = OperationRuntime(self, None, runtime._cwd)
+        if journal is not None:
+            journal.clear()
+        if journal is not None:
+            self._bind_runtime_journal(fresh, journal)
+        self._active_runtime = fresh
+        fresh._write_welcome()
+        fresh._write_dim(self.translator.t("chat.closed", name=closed), process=False)
         self._switch_view("journal")
         self._refresh_chrome()
 
@@ -1924,57 +2279,93 @@ class SamuraiApp(
         except OperationNotFoundError:
             self._write_line("[error] " + self.translator.t("status.no-operation"))
             return
-        self.operation = operation
-        self._selected_specialized_view = ""
-        self._last_user_text = ""
-        self._auto_title = None
-        self._graph_used = False
-        self._chat_history.clear()
-        self._last_ai_text = None
-        self._last_ai_code = None
-        self.query_one("#journal", BlockJournal).clear()
-        self._write_welcome()
-        self.reconcile_before_show()
-        self._restore_chat()
+        self._activate_runtime(self._ensure_runtime(operation))
         self._write_dim(self.translator.t("resume.done", name=operation.name), process=False)
-        self._switch_view("journal")
-        self._refresh_chrome()
         self.restore_focus()
 
     def _show_new_operation(self) -> None:
+        """Folder first, then operation details, then the task input."""
+        self._new_operation_cwd = None
+        labels = [
+            (
+                path,
+                path
+                + (
+                    self.translator.t("project.current-marker")
+                    if path == str(self._cwd)
+                    else ""
+                ),
+            )
+            for path in self._known_projects()
+        ]
+        self.push_screen(
+            ProjectPickerScreen(
+                self.translator,
+                labels,
+                title_key="project.new-title",
+                hint_key="project.new-hint",
+            ),
+            self._on_new_operation_project,
+        )
+
+    def _on_new_operation_project(self, choice: tuple[str, str] | None) -> None:
+        if choice is None:
+            self.restore_focus()
+            return
+        _, path = choice
+        self._begin_new_operation_in(Path(path))
+
+    def _begin_new_operation_in(self, path: Path) -> None:
+        target = path.expanduser()
+        if not target.is_absolute():
+            target = self._cwd / target
+        target = target.resolve()
+        if not target.is_dir():
+            self._write_line(
+                "[error] " + self.translator.t("project.missing", path=str(target))
+            )
+            self.restore_focus()
+            return
+        self._new_operation_cwd = target
+        self._remember_project(str(target))
         self.push_screen(NewOperationScreen(self.translator), self._on_new_operation)
+
+    def _cmd_cd(self, argument: str) -> None:
+        if argument.strip():
+            self._begin_new_operation_in(Path(argument.strip()))
+            return
+        self._show_new_operation()
 
     def _on_new_operation(self, choice: tuple[str, str, str] | None) -> None:
         if choice is None:
+            self._new_operation_cwd = None
             self.restore_focus()
             return
         name, mode, scope = choice
         includes = tuple(rule.strip() for rule in scope.split(",") if rule.strip())
         operation = self.service.create(name, OperationMode(mode), ScopeContract(includes=includes))
-        self.operation = operation
-        self._route_model = None
-        self._selected_specialized_view = ""
-        self._last_user_text = ""
-        self._auto_title = None
-        self._graph_used = False
-        self._chat_history.clear()
-        self.query_one("#journal", BlockJournal).clear()
-        self._write_welcome()
+        cwd = self._new_operation_cwd
+        self._new_operation_cwd = None
+        runtime = self._ensure_runtime(operation, cwd=cwd)
+        # A fresh tab follows the current default until the operator explicitly
+        # chooses a model; it must not freeze the previous operation's route.
+        runtime._route_model = None
+        self._activate_runtime(runtime)
+        self._remember_project_operation(str(self._cwd), operation.id)
         self._write_dim(self.translator.t("newop.created", name=name, mode=mode))
-        self._switch_view("journal")
         self._refresh_chrome()
+        self.focus_command_input(force=True)
 
     def _render_view(self, pane: str) -> None:
         if pane == "view-scope":
             self._render_scope_view()
             return
         log = self.query_one(f"#{pane}", BlockJournal)
-        log.set_lines(
-            [
-                line if isinstance(line, Text) else self._styled(line)
-                for line in self._view_lines(pane)
-            ]
-        )
+        lines: list[Text] = [
+            line if isinstance(line, Text) else self._styled(line)
+            for line in self._view_lines(pane)
+        ]
+        log.set_lines(lines)
 
     def _view_lines(self, pane: str) -> list[str | Text]:
         if pane == "view-ops":
@@ -2423,7 +2814,7 @@ class SamuraiApp(
         popup.display = True
 
     def _suggestions_popup(self) -> OptionList:
-        return cast("OptionList", self.query_one("#command-suggestions", OptionList))
+        return self.query_one("#command-suggestions", OptionList)
 
     def suggestions_step(self, direction: int) -> bool:
         popup = self._suggestions_popup()
@@ -2509,15 +2900,22 @@ class SamuraiApp(
         self._switch_project(path)
 
     def _switch_project(self, path: str) -> None:
-        """Point the session at another directory and its last operation."""
-        self._store_tab_state()
-        self._cwd = Path(path)
-        self._remember_project(path)
-        self._saved_dir = path
-        last = self.settings.get_value(f"tui.project.last.{path}") or ""
+        """Startup-only project choice; never mutate an existing operation cwd."""
+        target = Path(path).expanduser().resolve()
+        if not target.is_dir():
+            self._write_line(
+                "[error] " + self.translator.t("project.missing", path=str(target))
+            )
+            return
+        self._remember_project(str(target))
+        runtime = self._active_runtime
+        if runtime is not None and runtime.operation is None:
+            runtime._cwd = target
+            self.loot_export.root = default_loot_root(target)
+        last = self.settings.get_value(f"tui.project.last.{target}") or ""
         if last:
             self._open_operation(last)
-        self._write_dim(self.translator.t("project.switched", path=path))
+        self._write_dim(self.translator.t("project.switched", path=str(target)))
         self._refresh_chrome()
 
     def _stored_trusted_dirs(self) -> list[str]:
@@ -4005,7 +4403,9 @@ class SamuraiApp(
         self._set_permission_mode(PermissionMode.NEVER)
 
     def _compact_now(self) -> None:
-        self.run_worker(self._compact_history(), exclusive=False)
+        runtime = self._active_runtime
+        if runtime is not None:
+            self.run_worker(runtime._compact_history(), exclusive=False)
 
     def _show_status(self) -> None:
         if not self.operation:
@@ -4831,9 +5231,12 @@ class SamuraiApp(
             if self.query_one("#views", ContentSwitcher).current == "view-swarm":
                 self._switch_view("journal")
         else:
-            self.query_one("#view-swarm", BlockJournal).set_lines(
-                self._swarm_lines(children)
-            )
+            swarm_lines: list[Text] = [
+                line if isinstance(line, Text) else self._styled(line)
+                for line in self._swarm_lines(children)
+            ]
+            self.query_one("#view-swarm", BlockJournal).set_lines(swarm_lines)
+        self._apply_view_tab_fit()
         if self.operation is None:
             panel.update("")
             return
@@ -5205,9 +5608,18 @@ class SamuraiApp(
             self._close_operation_by_id(operation_id)
             return
         if choice == CLOSE_OTHERS:
-            for other in list(self._open_tabs):
-                if other != operation_id:
-                    self._tab_states.pop(other, None)
+            targets = [other for other in self._open_tabs if other != operation_id]
+            if any(
+                other in self._runtimes and self._runtimes[other].is_busy
+                for other in targets
+            ):
+                self._write_dim(self.translator.t("chat.close-busy"))
+                return
+            for other in targets:
+                runtime = self._runtimes.pop(other, None)
+                if runtime is not None:
+                    self._discard_runtime(runtime)
+                self._tab_states.pop(other, None)
             self._open_tabs = [operation_id]
             if self.operation is None or self.operation.id != operation_id:
                 self._open_operation(operation_id)
@@ -5249,15 +5661,31 @@ class SamuraiApp(
             except OperationNotFoundError:
                 continue
             label = operation.name or op_id
-            busy = op_id != current_id and any(
+            runtime = self._runtimes.get(op_id)
+            agent_busy = any(
                 run.status is AgentRunStatus.RUNNING
                 for run in self.agents.list_runs(op_id)
             )
+            running = agent_busy or bool(runtime and runtime._chat_busy)
+            approvals = runtime.approval_count if runtime is not None else 0
+            notice = ""
+            if approvals:
+                notice = self.translator.t("tabmenu.approval", count=approvals)
+            elif runtime is not None and runtime._unread_error:
+                notice = self.translator.t("tabmenu.error")
+            elif runtime is not None and runtime._unread_completion:
+                notice = self.translator.t("tabmenu.new")
+            activity = runtime._current_tool[:24] if running and runtime is not None else ""
             tab = OperationTab(
                 op_id,
                 label,
-                busy=busy,
+                busy=running,
                 current=op_id == current_id,
+                approvals=approvals,
+                unread_completion=bool(runtime and runtime._unread_completion),
+                unread_error=bool(runtime and runtime._unread_error),
+                activity=activity,
+                notice=notice,
             )
             tab.add_class("operation-tab")
             tab.tooltip = self.translator.t("tabmenu.hint")
@@ -5270,7 +5698,14 @@ class SamuraiApp(
         if self.operation is not None and self.operation.id == operation_id:
             self._close_operation()
             return
+        runtime = self._runtimes.get(operation_id)
+        if runtime is not None and runtime.is_busy:
+            self._write_dim(self.translator.t("chat.close-busy"))
+            return
         self._open_tabs = [op for op in self._open_tabs if op != operation_id]
+        self._runtimes.pop(operation_id, None)
+        if runtime is not None:
+            self._discard_runtime(runtime)
         self._tab_states.pop(operation_id, None)
         try:
             self.service.delete(operation_id)
@@ -5720,13 +6155,7 @@ class SamuraiApp(
         if latest is None:
             self._write_line(self.translator.t("welcome.no-last"))
             return
-        self.operation = latest
-        self._chat_history.clear()
-        self.query_one("#journal", BlockJournal).clear()
-        self._write_welcome()
-        self.reconcile_before_show()
-        self._restore_chat()
-        self._refresh_chrome()
+        self._activate_runtime(self._ensure_runtime(latest))
 
     def _refresh_hint_bar(self) -> None:
         """The keys that matter in this screen and run state, from the live map."""
@@ -5885,6 +6314,7 @@ class SamuraiApp(
         item.tooltip = self.translator.t("next.open-hint")
 
     def _refresh_chrome(self) -> None:
+        self._sync_thinking()
         self._refresh_hint_bar()
         self._refresh_queue_bar()
         self._refresh_operations_strip()
@@ -5893,7 +6323,9 @@ class SamuraiApp(
         self._refresh_welcome()
         self.query_one("#brand", Static).update(self._brand_text())
         self.query_one("#tab-chat", Tab).label = self._chat_tab_label()
-        current_view = str(self.query_one("#views", ContentSwitcher).current or "journal")
+        current_view = self._logical_view(
+            str(self.query_one("#views", ContentSwitcher).current or "journal")
+        )
         self._mark_current_view(current_view)
         workspace = Text.assemble(
             (self.translator.t("side.workspace"), self.paint("dim text-faint")),
@@ -6005,12 +6437,14 @@ class SamuraiApp(
         self._refresh_ops_strip()
         self._refresh_hunt_tab()
         switcher = self.query_one("#views", ContentSwitcher)
-        current = str(switcher.current or "journal")
+        current = self._logical_view(str(switcher.current or "journal"))
         if current != "journal":
             self._render_view(current)
 
     def _status_tick(self) -> None:
         """While a turn runs the bar shows elapsed time and the current tool."""
+        if self._active_runtime is not None:
+            self._present_pending_prompt(self._active_runtime)
         if self._turn_started is not None:
             self._refresh_chrome()
             self._watch_stage_stall()
@@ -6037,12 +6471,12 @@ class SamuraiApp(
         )
 
     def _refresh_hunt_tab(self) -> None:
-        """Primary operation views plus a stable More selector."""
-        self.query_one("#tab-more", Tab).display = True
+        """Primary operation views plus an adaptive specialized selector."""
         # the scope tab edits the contract, so it only shows with an operation
         self.query_one("#tab-scope", Tab).display = self.operation is not None
         # loot (findings, creds, flags) is per-operation too
         self.query_one("#tab-loot", Tab).display = self.operation is not None
+        self._apply_view_tab_fit()
 
     def _refresh_goal_strip(self, item: Static) -> None:
         goal = self._current_goal()

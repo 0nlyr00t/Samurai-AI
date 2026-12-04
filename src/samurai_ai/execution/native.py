@@ -109,6 +109,7 @@ class NativeTool:
         self._runner = runner
         self._path = executable_path
         self._script_dir = script_dir
+        self.working_directory: str | None = None
         #: trusted roots and the unattended flag are supplied per run by the service
         self.sandbox_roots: tuple[str, ...] = ()
         self.autonomy_required = False
@@ -199,6 +200,7 @@ class NativeTool:
                 timeout_seconds=float(self.recipe.limits.timeout_seconds),
                 env=_env_allowlist(),
                 inherit_env=False,
+                cwd=self.working_directory,
             )
         )
         stderr = result.stderr

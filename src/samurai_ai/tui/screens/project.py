@@ -61,16 +61,23 @@ class ProjectPickerScreen(ModalScreen[tuple[str, str] | None]):
     """
 
     def __init__(
-        self, translator: Translator, projects: list[tuple[str, str]]
+        self,
+        translator: Translator,
+        projects: list[tuple[str, str]],
+        *,
+        title_key: str = "project.title",
+        hint_key: str = "project.hint",
     ) -> None:
         super().__init__()
         self.translator = translator
         self.projects = projects
+        self.title_key = title_key
+        self.hint_key = hint_key
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(id="project-dialog"):
-            yield Static(self.translator.t("project.title"), id="project-title")
-            yield Static(self.translator.t("project.hint"), id="project-hint")
+            yield Static(self.translator.t(self.title_key), id="project-title")
+            yield Static(self.translator.t(self.hint_key), id="project-hint")
             listed = OptionList(id="project-list")
             for path, label in self.projects:
                 listed.add_option(Option(label, id=path))
