@@ -65,7 +65,6 @@ from samurai_ai.domain.operations import (
     Operation,
     OperationEvent,
     OperationMode,
-    OperationStatus,
 )
 from samurai_ai.domain.permission import (
     PermissionMode,
@@ -366,13 +365,6 @@ class SamuraiApp(
         text-align: center;
         content-align: center middle;
         background: $surface;
-    }
-    #setup {
-        padding: 0 2;
-        height: auto;
-        color: $text-dim;
-        background: $surface;
-        display: none;
     }
     #thinking {
         height: 1;
@@ -1182,7 +1174,6 @@ class SamuraiApp(
             yield Horizontal(id="operation-tabs")
             yield PlusButton("+", id="new-tab")
         yield EvidenceRail(id="killchain")
-        yield Static(id="setup")
         yield Static(id="welcome")
         with Horizontal(id="body"):
             with ContentSwitcher(initial="journal", id="views"):
@@ -4518,20 +4509,84 @@ class SamuraiApp(
         findings = self.kernel.kernel.list_findings(self.operation.id)
         if not findings:
             return [self._styled("[findings] " + self.translator.t("findings.empty"))]
-        lines: list[Text] = []
-        for finding in findings:
-            duplicate = f" | duplicate-of={finding.duplicate_of}" if finding.duplicate_of else ""
+        groups = (
+            (
+                "findings.group.attention",
+                frozenset({FindingStatus.CANDIDATE, FindingStatus.VALIDATING}),
+            ),
+            (
+                "findings.group.confirmed",
+                frozenset({FindingStatus.VALIDATED, FindingStatus.REPORTED}),
+            ),
+            (
+                "findings.group.closed",
+                frozenset(
+                    {
+                        FindingStatus.FIXED,
+                        FindingStatus.FALSE_POSITIVE,
+                        FindingStatus.DUPLICATE,
+                    }
+                ),
+            ),
+        )
+        attention = sum(finding.status in groups[0][1] for finding in findings)
+        confirmed = sum(finding.status in groups[1][1] for finding in findings)
+        lines: list[Text] = [
+            Text(
+                self.translator.t(
+                    "findings.summary",
+                    total=len(findings),
+                    attention=attention,
+                    confirmed=confirmed,
+                ),
+                style=self.paint(self._DIM_STYLE),
+            )
+        ]
+        severity_order = {
+            "critical": 0,
+            "high": 1,
+            "medium": 2,
+            "low": 3,
+            "info": 4,
+        }
+        for label, statuses in groups:
+            group = sorted(
+                (finding for finding in findings if finding.status in statuses),
+                key=lambda finding: (
+                    severity_order[finding.severity.value],
+                    -finding.updated_at.timestamp(),
+                    finding.id,
+                ),
+            )
+            if not group:
+                continue
             lines.append(
-                Text.assemble(
-                    ("[finding] ", self.paint("accent-alt")),
-                    entity_span(finding.id, "finding", finding.id, base_style=self.paint("accent")),
-                    (
-                        f" | {finding.severity.value} | {finding.status.value} | "
-                        f"evidence={len(finding.evidence_ids)}{duplicate} | {finding.title}",
-                        self.paint("$text"),
-                    ),
+                Text(
+                    self.translator.t(label, count=len(group)),
+                    style=self.paint("bold $accent-alt"),
                 )
             )
+            for finding in group:
+                duplicate = (
+                    f" | duplicate-of={finding.duplicate_of}" if finding.duplicate_of else ""
+                )
+                status = self.translator.t(f"ev.status.{finding.status.value}")
+                lines.append(
+                    Text.assemble(
+                        ("  [finding] ", self.paint("accent-alt")),
+                        entity_span(
+                            finding.id,
+                            "finding",
+                            finding.id,
+                            base_style=self.paint("accent"),
+                        ),
+                        (
+                            f" | {finding.severity.value} | {status} | "
+                            f"evidence={len(finding.evidence_ids)}{duplicate} | {finding.title}",
+                            self.paint("$text"),
+                        ),
+                    )
+                )
         return lines
 
     def _show_findings(self) -> None:
@@ -6126,54 +6181,6 @@ class SamuraiApp(
             names.append(artifact.kind.value)
         return names
 
-    def _setup_steps(self) -> list[str]:
-        """Incomplete setup actions, derived fresh instead of persisted onboarding state."""
-        steps: list[str] = []
-        if not self._directory_trusted():
-            steps.append(self.translator.t("setup.project"))
-        model = self._active_chat_model()
-        provider_id = ""
-        model_verified = False
-        try:
-            provider_id = parse_model_id(model)[0] if model else ""
-            provider = self.models.registry.get_provider(provider_id)
-            if provider.api_family.value == "ollama":
-                model_verified = model in self._discovered_models.get(
-                    provider_id, frozenset()
-                )
-            elif model:
-                self.models.resolve_model(model)
-                model_verified = True
-        except (ModelError, ModelNotFoundError):
-            model_verified = False
-        if (
-            not provider_id
-            or not model_verified
-            or self._provider_health.get(provider_id) != "healthy"
-        ):
-            steps.append(self.translator.t("setup.model"))
-        operation = self.operation
-        if operation is None or operation.status is OperationStatus.COMPLETE:
-            steps.append(self.translator.t("setup.operation"))
-        elif not operation.scope.includes and not operation.scope.hosts:
-            steps.append(self.translator.t("setup.scope"))
-        if not self._last_user_text and not any(
-            is_operator_turn(message) for message in self._chat_history
-        ):
-            steps.append(self.translator.t("setup.first-prompt"))
-        return steps
-
-    def _refresh_setup_checklist(self) -> None:
-        setup = self.query_one("#setup", Static)
-        steps = self._setup_steps()
-        setup.display = bool(steps) and self.operation is not None
-        if not steps:
-            return
-        content = Text(self.translator.t("setup.title"), style=self.paint("bold accent"))
-        for step in steps:
-            content.append(f"\n{self._glyph('pending')} {step}", style=self.paint("text-dim"))
-        setup.update(content)
-
     def _refresh_welcome(self, *, width: int | None = None, height: int | None = None) -> None:
         welcome = self.query_one("#welcome", Static)
         body = self.query_one("#body", Horizontal)
@@ -6389,7 +6396,6 @@ class SamuraiApp(
         self._refresh_queue_bar()
         self._refresh_operations_strip()
         self._refresh_killchain()
-        self._refresh_setup_checklist()
         self._refresh_welcome()
         self.query_one("#brand", Static).update(self._brand_text())
         self.query_one("#tab-chat", Tab).label = self._chat_tab_label()

@@ -2354,9 +2354,9 @@ class ChatController:
         # Busy is taken here, not only when the worker's first frame runs: a
         # second Enter in the same frame used to fork a parallel turn.
         self._chat_busy = True
-        # the first words are an instant placeholder; a cheap model then
-        # replaces them with the task's gist (see _refine_title)
-        title = " ".join(text.split()[:6])
+        # A neutral label never leaks the prompt into chrome. The interactive
+        # path waits for the model's gist before starting the main turn.
+        title = self.translator.t("chat.new-task-title")
         fresh_title = False
         if not self.operation:
             # No ceremony: the first message spawns its own operation tab.
@@ -2384,18 +2384,26 @@ class ChatController:
             self._auto_title_enabled = not self.is_headless
         if fresh_title and self.operation is not None and self._auto_title_enabled:
             self.run_worker(
-                self._refine_title(text, model_id, self.operation.id, title),
+                self._chat_after_title(text, model_id, self.operation.id, title),
                 exclusive=False,
             )
-        self.run_worker(self._chat(text, model_id, None), exclusive=False)
+        else:
+            self.run_worker(self._chat(text, model_id, None), exclusive=False)
+
+    async def _chat_after_title(
+        self, text: str, model_id: str, operation_id: str, placeholder: str
+    ) -> None:
+        """Name the task before spending a main-turn call, without blocking the UI."""
+        await self._refine_title(text, model_id, operation_id, placeholder)
+        await self._chat(text, model_id, None)
 
     async def _refine_title(
         self, text: str, model_id: str, operation_id: str, placeholder: str
     ) -> None:
-        """Replace the first-words tab name with a gist from a cheap model.
+        """Replace the neutral tab name with a gist from a cheap model.
 
-        A nicety, never a blocker: any failure leaves the placeholder, and the
-        operator's own rename (or a tab switch) is never overwritten.
+        Any failure leaves the neutral placeholder and the main turn proceeds;
+        the operator's own rename (or a tab switch) is never overwritten.
         """
         fast = self.settings.get_value("model.fast") or model_id
         system, user = title_smith.build_prompt(text)
@@ -2419,7 +2427,7 @@ class ChatController:
         except Exception:  # noqa: BLE001 - the operation may be gone already
             return
         # a late title must never clobber an operator's own rename: only touch
-        # the name while it is still the first-words placeholder
+        # the name while it is still the neutral placeholder
         if current.name != placeholder:
             return
         try:

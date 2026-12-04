@@ -1,10 +1,9 @@
 """Name an operation's tab from the task, not from its first words.
 
-`" ".join(text.split()[:6])` makes a poor tab name: "получить user.txt и
-root.txt" says little and cuts mid-thought. A cheap model reads the task and
-answers a short gist (the target and the goal); when it is unavailable the
-caller keeps the first-words placeholder, so a broken smith never blocks the
-tab or the turn.
+A cheap model reads the task and answers a short gist (the target and the
+goal), rather than copying its first words. The interactive caller waits for
+this answer before the main turn; when the smith is unavailable, a neutral
+"New task" placeholder remains and the turn still proceeds.
 """
 
 from __future__ import annotations

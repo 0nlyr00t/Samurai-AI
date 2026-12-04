@@ -6,6 +6,7 @@ import sys
 
 from samurai_ai.agents.budgets import ModelBudget
 from samurai_ai.domain.execution import ApprovalRequiredError
+from samurai_ai.domain.models import DEFAULT_CLOUD_CONTEXT_LIMIT
 from samurai_ai.services.models import ModelService
 
 
@@ -46,7 +47,12 @@ def register_model_commands(
     )
     add.add_argument("model_id")
     add.add_argument("--display-name", dest="display_name", default="")
-    add.add_argument("--context-limit", dest="context_limit", type=int, default=32768)
+    add.add_argument(
+        "--context-limit",
+        dest="context_limit",
+        type=int,
+        default=DEFAULT_CLOUD_CONTEXT_LIMIT,
+    )
     add.add_argument(
         "--max-output-tokens", dest="max_output_tokens", type=int, default=4096
     )

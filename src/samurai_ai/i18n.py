@@ -354,12 +354,6 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "home.draft": "New draft",
         "home.note": "Describe the task — operation and scope are confirmed before execution",
         "home.current-directory": "current directory",
-        "setup.title": "Setup: only the remaining steps are shown",
-        "setup.project": "Project & trust: /trust",
-        "setup.model": "Verify a model: /connect",
-        "setup.operation": "Create an operation: /new",
-        "setup.scope": "Add the first target: a or /scope add <target>",
-        "setup.first-prompt": "Ask for a read-only first reconnaissance step",
         "welcome.palette": "Ctrl-P — every action in one place",
         "welcome.new": "/new — create an operation",
         "welcome.last": "/open — continue \"{name}\"",
@@ -445,6 +439,7 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         ),
         "error.unknown-command": "Unknown command: {name}. Use /help.",
         "chat.no-model": "No default model configured — pick one with /model.",
+        "chat.new-task-title": "New task",
         "chat.autonomy.never": (
             "Permission mode is 'never': the operator is not watching every "
             "call and will not answer questions, so decide yourself, note the "
@@ -740,6 +735,12 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "tasks.empty": "No current plan tasks",
         "gates.empty": "No current plan gates",
         "findings.empty": "No findings · ask for read-only evidence in Journal",
+        "findings.summary": (
+            "{total} findings · {attention} need review · {confirmed} confirmed"
+        ),
+        "findings.group.attention": "Needs review · {count}",
+        "findings.group.confirmed": "Confirmed · {count}",
+        "findings.group.closed": "Closed · {count}",
         "evidence.empty": "No artifacts",
         "approvals.empty": "No approvals",
         "snapshots.empty": "No snapshots",
@@ -830,7 +831,7 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "resume.done": "resumed operation: {name}",
         "tabs.chat": "Journal",
         "tabs.ops": "Plan",
-        "tabs.bounty": "Evidence",
+        "tabs.bounty": "Findings",
         "tabs.hunt": "Tasks",
         "tabs.scope": "Scope",
         "tabs.loot": "Loot",
@@ -1649,12 +1650,6 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "home.draft": "Новый draft",
         "home.note": "Опишите задачу — операция и scope будут подтверждены до запуска",
         "home.current-directory": "текущая директория",
-        "setup.title": "Настройка — показаны только оставшиеся шаги",
-        "setup.project": "Проект и доверие — /trust",
-        "setup.model": "Проверить модель — /connect",
-        "setup.operation": "Создать операцию — /new",
-        "setup.scope": "Добавить первую цель — a или /scope add <target>",
-        "setup.first-prompt": "Запросить первый read-only шаг разведки",
         "welcome.palette": "Ctrl-P — все действия в одном месте",
         "welcome.new": "/new — создать операцию",
         "welcome.last": "/open — продолжить \"{name}\"",
@@ -1740,6 +1735,7 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         ),
         "error.unknown-command": "Неизвестная команда: {name}. Используйте /help.",
         "chat.no-model": "Модель по умолчанию не настроена — выберите её через /model.",
+        "chat.new-task-title": "Новая задача",
         "chat.autonomy.never": (
             "Режим разрешений — never: оператор не смотрит каждый вызов и не "
             "будет отвечать на вопросы, поэтому решай сам, отмечай сделанные "
@@ -2033,6 +2029,12 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "tasks.empty": "Нет задач текущего плана",
         "gates.empty": "Нет гейтов текущего плана",
         "findings.empty": "Нет находок · запроси read-only доказательства в Journal",
+        "findings.summary": (
+            "Находок: {total} · требуют проверки: {attention} · подтверждено: {confirmed}"
+        ),
+        "findings.group.attention": "Требуют проверки · {count}",
+        "findings.group.confirmed": "Подтверждённые · {count}",
+        "findings.group.closed": "Закрытые · {count}",
         "evidence.empty": "Нет артефактов",
         "approvals.empty": "Нет согласований",
         "snapshots.empty": "Нет снимков",
@@ -2123,7 +2125,7 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "resume.done": "продолжаем операцию: {name}",
         "tabs.chat": "Журнал",
         "tabs.ops": "План",
-        "tabs.bounty": "Доказательства",
+        "tabs.bounty": "Находки",
         "tabs.hunt": "Задачи",
         "tabs.scope": "Скоуп",
         "tabs.loot": "Лут",

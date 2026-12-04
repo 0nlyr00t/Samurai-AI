@@ -10,6 +10,10 @@ _MODEL_ID = re.compile(
 )
 _PROVIDER_ID = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?\Z")
 
+#: Operational default when a cloud API does not disclose a model's real window.
+#: Curated presets and per-model overrides carry exact values; Ollama is separate.
+DEFAULT_CLOUD_CONTEXT_LIMIT = 1_000_000
+
 
 class ModelError(ValueError):
     pass

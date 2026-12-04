@@ -10,6 +10,7 @@ Fail-closed: unknown provider or model ids raise ModelNotFoundError.
 from __future__ import annotations
 
 from samurai_ai.domain.models import (
+    DEFAULT_CLOUD_CONTEXT_LIMIT,
     ApiFamily,
     ModelCapability,
     ModelDefinition,
@@ -461,7 +462,7 @@ class ModelRegistry:
                     provider_id=provider_id,
                     display_name=model_id,
                     api_family=provider.api_family,
-                    context_limit=32768,
+                    context_limit=DEFAULT_CLOUD_CONTEXT_LIMIT,
                     max_output_tokens=4096,
                     capabilities=frozenset({ModelCapability.STRUCTURED_OUTPUT}),
                 ),
