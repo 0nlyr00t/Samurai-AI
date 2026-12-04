@@ -1,7 +1,7 @@
-"""Startup project picker: which directory this session works in.
+"""Project picker for a new operation (`/new`, `/cd`).
 
-A harness that keeps state per folder must let the operator choose the folder
-instead of inheriting whatever the shell happened to be in.
+Bare startup uses the shell's current directory. Choosing another folder is an
+explicit part of creating an operation, never a startup interruption.
 """
 
 from __future__ import annotations

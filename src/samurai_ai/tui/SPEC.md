@@ -25,9 +25,10 @@ TUI показывает ход управляемой операции и ос�
 Статус-бар имеет бюджет ширины. Второстепенная телеметрия сокращается и
 исчезает раньше часов хода, текущего инструмента, заполнения контекста и
 счётчика важных событий. Статический хвост строки нельзя считать приоритетным:
-важность задаётся сегменту явно. Primary содержит permission, model/reasoning,
-nonzero context, elapsed/tool и notices; cwd, tokens, cache, cost и version
-остаются доступны в read-only F2 Status/Usage inspector.
+важность задаётся сегменту явно. Primary содержит permission, nonzero context,
+elapsed/tool и notices; model/provider/reasoning и health находятся непосредственно
+у composer и сокращаются по cell width, начиная со вторичных полей. Cwd, tokens,
+cache, cost и version остаются доступны в read-only F2 Status/Usage inspector.
 
 Next Action выбирает один существующий объект по приоритету approval → blocker →
 required validation → ready gate → todo. Click/Ctrl+Y открывает Inspector, board
@@ -52,8 +53,10 @@ active tab различается bold/underline, не только цветом
 во всех built-in темах. Выделение использует отдельные `selection`/
 `selection-text` tokens, поэтому high-contrast режим не ставит белый текст на
 белый фон. Custom themes получают те же fallback tokens и contrast diagnostics.
-Built-in `samurai` добавляет ink/steel/copper/jade и доступна через `/theme`;
-`dark` остаётся default и сохранённый выбор пользователя не перезаписывается.
+Built-in `samurai` сохраняет ink/steel/copper/jade. `samurai-ink` добавляет
+нейтральные surfaces и vermilion accent и является default только для fresh
+installs; `dark`, `light`, `samurai`, `high-contrast` и сохранённый выбор
+пользователя не перезаписываются.
 
 Находка, захваченный секрет и ошибка принадлежат одному notice-контуру:
 выделенный блок журнала, счётчик `⚑` и переход `/last`. Ошибка не должна
@@ -90,12 +93,16 @@ Clipboard результат различает подтверждённый nat
 Provider API keys вводятся в masked field и вставляются туда же: built-in prompt
 и custom endpoint не показывают символы секрета и не пишут его в журнал.
 
-При захвате мыши терминал не видит выделение, поэтому Cmd+C не работает: TUI
-копирует выделение при отпускании кнопки и показывает короткий toast. Копирование
-на каждом шаге drag запрещено; повтор того же выделения не копируется заново.
-`/autocopy` отключает поведение, и тогда показывается разовая подсказка про
-Ctrl+C. Clipboard-команды выбираются по сессии (WAYLAND_DISPLAY/DISPLAY) и
-перебираются при неудаче; headless-запуски системный буфер не трогают.
+На macOS `super+c` отображается как Cmd+C и копирует selection, если терминал
+передаёт extended keyboard event; Ctrl+Shift+C остаётся fallback на обеих ОС и
+основным copy на Linux. Ctrl+C всегда cancel/stop, включая selection и modal;
+повторный Ctrl+C выходит, а copy этот таймер не вооружает. Часть терминалов
+перехватывает Cmd+C или native selection, поэтому TUI также копирует выделение
+при отпускании кнопки и показывает короткий toast. Копирование на каждом шаге
+drag запрещено; повтор того же выделения не копируется заново. `/autocopy`
+отключает поведение и включает подсказку с платформенной copy-клавишей.
+Clipboard-команды выбираются по сессии (WAYLAND_DISPLAY/DISPLAY) и перебираются
+при неудаче; headless-запуски системный буфер не трогают.
 
 ## Окно контекста и бюджет токенов
 
@@ -137,6 +144,21 @@ steer-очередь и вливается в историю на границе
 неожиданным контекстом следующего хода. ESC по пустому полю снимает новейшее
 сообщение из очереди.
 
+## Запуск и Home
+
+Bare startup начинается с текущей директории и не открывает ProjectPicker.
+Неизвестная locale и untrusted cwd сохраняют свои явные prompts. Активен новый
+draft, а не последняя операция: до восьми recent operations видны вкладками, но
+их runtimes и journals создаются только при открытии. Overflow ведёт в полный
+keyboard-accessible список. `+` и `/cd` используют ProjectPicker уже внутри
+создания операции, предлагая current cwd первым.
+
+Home показывает адаптивный wordmark (56×6, compact, ASCII и hidden при высоте
+<12), cwd и поле первой задачи. Setup checklist, kill chain, side rail и
+рабочий journal на пустом Home скрыты и возвращаются с операцией. Модель и её
+состояние видны у composer; submit без модели сохраняет точный draft и открывает
+connect flow до создания domain operation.
+
 ## Параллельные операции
 
 Каждая открытая операция имеет собственный runtime: cwd, history, model route,
@@ -158,14 +180,16 @@ Approval/question принадлежит операции. Фоновый reques
 снимает экран без deny/approve и восстанавливает тот же pending request;
 completion/error скрытой операции дают разные unread indicators. Busy current,
 background и close-others delete paths отказывают без частичного удаления.
-Явное close/delete одной операции сохраняет прежнюю destructive semantics;
-close-others лишь выгружает idle tabs и сохраняет их domain records.
+Close/Ctrl+W лишь выгружает idle tab и сохраняет operation, events, runs,
+transcript и cwd для reopen. Delete — отдельное destructive действие с default
+Cancel и повторной busy-проверкой после подтверждения; только оно вызывает
+domain delete. Close-others также сохраняет domain records.
 
 `+` и `/new` ведут через ProjectPicker → NewOperationScreen → новый runtime →
 поле задачи. `/cd <path>` входит в тот же сценарий с выбранной папкой, bare
 `/cd` начинает с picker. Неверный путь и отмена ничего не меняют; cwd существующей
-операции неизменен и сохраняется в settings для reopen. Startup project picker
-не создаёт операцию и не переназначает cwd уже открытой работы.
+операции неизменен и сохраняется в settings для reopen. Startup использует cwd
+напрямую и не переназначает его через список прошлых проектов.
 
 ## Потоковые ответы
 

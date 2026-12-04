@@ -1,4 +1,4 @@
-"""Context menu for an operation tab: close it, or close the others."""
+"""Context menu: rename, non-destructive close, or confirmed deletion."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from samurai_ai.i18n import Translator
 
 CLOSE = "close"
 CLOSE_OTHERS = "close-others"
+DELETE = "delete"
 RENAME = "rename"
 
 
@@ -59,6 +60,7 @@ class TabMenuScreen(ModalScreen[str | None]):
             ]
             if self.others:
                 options.append(Option(self.translator.t("tabmenu.close-others"), id=CLOSE_OTHERS))
+            options.append(Option(self.translator.t("tabmenu.delete"), id=DELETE))
             yield OptionList(*options, id="tabmenu-list")
 
     def on_mount(self) -> None:

@@ -14,6 +14,7 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "input.attach-redacted": "{count} secrets masked",
         "input.attached": "[attach] inlined {path} ({chars} chars)",
         "input.placeholder": "Enter a command; /help lists Operation Kernel capabilities",
+        "input.home-placeholder": "Describe the task or enter a /command…",
         "welcome.help-hint": "Use /help to list available commands.",
         "help.help": "/help             Show available commands",
         "help.status": "/status           Show the current operation and kernel summary",
@@ -121,8 +122,8 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "help.experiment": "/experiment [start|off|resume]  Benchmark shadow-gene candidates",
         "help.copy": "/copy [code]      Copy the last reply (or its code block)",
         "help.select": (
-            "mouse select      Drag + Ctrl+C copies; native select for Cmd+C: Option+drag "
-            "(iTerm2), ⌘R (Terminal.app), Shift+drag (Linux)"
+            "mouse select      Drag; Cmd+C (macOS) / Ctrl+Shift+C copies; native select: "
+            "Option+drag (iTerm2), ⌘R (Terminal.app), Shift+drag (Linux)"
         ),
         "help.expand": "/expand           Reveal the collapsed tool output in full",
         "inspector.title": "Run {run} · {tool} v{version}",
@@ -164,7 +165,7 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "help.new": "/new              Create an operation in a chosen folder",
         "help.cd": "/cd [path]       Create an operation in another folder",
         "help.open": "/open             Open the most recent operation",
-        "help.close": "/close            Close the tab and delete the operation (Ctrl+W)",
+        "help.close": "/close            Close the tab; the operation stays saved (Ctrl+W)",
         "keys.title": "Keys",
         "keys.hint": "Enter rebinds · Esc closes",
         "keys.empty": "no bindable actions",
@@ -177,6 +178,7 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "keys.unsaved": "binding applied but not saved ({error})",
         "keys.problem": "keys: {problem}",
         "keys.action.quit": "stop the run / quit",
+        "keys.action.copy": "copy the selection",
         "keys.action.journal": "toggle journal",
         "keys.action.palette": "command palette",
         "keys.action.help": "key reference",
@@ -226,6 +228,7 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "theme.label.light": "light",
         "theme.label.high-contrast": "high contrast",
         "theme.label.samurai": "Samurai · ink / steel / copper",
+        "theme.label.samurai-ink": "Samurai Ink · ink / vermilion / steel",
         "theme.applied": "theme: {name}",
         "theme.unknown": "unknown theme {name}",
         "theme.unsaved": "theme applied but not saved ({error})",
@@ -348,6 +351,9 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "subagent.no-result": "subagent produced nothing: {error}",
         "subagent.stopped": "subagent {run} ended: {status}",
         "welcome.title": "No operation open",
+        "home.draft": "New draft",
+        "home.note": "Describe the task — operation and scope are confirmed before execution",
+        "home.current-directory": "current directory",
         "setup.title": "Setup: only the remaining steps are shown",
         "setup.project": "Project & trust: /trust",
         "setup.model": "Verify a model: /connect",
@@ -683,7 +689,8 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         ),
         "chat.restored-end": "— end of the restored history —",
         "chat.cleared": "history cleared ({count} messages)",
-        "chat.closed": "closed and deleted: {name}",
+        "chat.closed": "closed: {name}",
+        "chat.deleted": "deleted: {name}",
         "chat.close-busy": "a run is in flight — close when it finishes",
         "chat.parallel-limit": (
             "already running {count} main tasks — wait or stop one; "
@@ -903,14 +910,14 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "mouse.copied": "copied {chars} chars",
         "mouse.auto-copied": "copied {chars} chars to the clipboard",
         "mouse.autocopy-on": "copy on select on: a released mouse selection goes to the clipboard",
-        "mouse.autocopy-off": "copy on select off: select, then Ctrl+C copies",
+        "mouse.autocopy-off": "copy on select off: select, then Cmd+C / Ctrl+Shift+C copies",
         "ascii.on": "ASCII-only markers enabled; /ascii restores Unicode",
         "ascii.off": "Unicode markers enabled; /ascii restores ASCII",
         "mouse.nothing-selected": "nothing is selected",
         "mouse.copy-hint": (
-            "Ctrl+C copies the selection — Cmd+C / Ctrl+Shift+C are taken by the terminal. "
-            "For Cmd+C: Option+drag in iTerm2, ⌘R (Allow Mouse Reporting) in Terminal.app, "
-            "Shift+drag on Linux."
+            "Cmd+C on macOS / Ctrl+Shift+C copies the selection. If the terminal takes "
+            "Cmd+C: Option+drag in iTerm2, ⌘R (Allow Mouse Reporting) in Terminal.app, "
+            "Shift+drag on Linux. Ctrl+C always cancels."
         ),
         "clipboard.osc52-unconfirmed": (
             "sent {chars} chars via OSC 52; clipboard delivery is unconfirmed"
@@ -921,7 +928,7 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
             "via OSC 52 only. If paste is empty: install wl-clipboard or xclip, or in "
             "tmux enable `set -g set-clipboard on`."
         ),
-        "mouse.enabled": "mouse capture on (drag over the journal, then Ctrl+C copies)",
+        "mouse.enabled": "mouse capture on (drag to select; Cmd+C / Ctrl+Shift+C copies)",
         "sandbox.mode": "host shell confinement: {mode}",
         "sandbox.unavailable": (
             "confinement set to {mode}, but bwrap is not installed — "
@@ -1023,13 +1030,21 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
             "[goal] ceiling: {steps} steps / {seconds} s — progress does not buy past it"
         ),
         "tabmenu.rename": "Rename this tab",
-        "tabmenu.close": "Close this tab and delete the operation",
+        "tabmenu.close": "Close this tab (keep the operation)",
         "tabmenu.close-others": "Close the other tabs (they stay saved)",
+        "tabmenu.delete": "Delete… (permanent)",
         "tabmenu.name-prompt": "new operation name",
         "tabmenu.approval": "approval {count}",
         "tabmenu.error": "error",
         "tabmenu.new": "new",
-        "tabmenu.hint": "Click the active tab (or right-click any) for rename / close",
+        "tabmenu.hint": "Click the active tab (or right-click any) for rename / close / delete",
+        "delete.title": "Delete operation?",
+        "delete.consequences": (
+            "The journal, tool runs, findings and evidence will be permanently deleted."
+        ),
+        "delete.warning": "A running operation must be stopped before deletion.",
+        "delete.cancel": "Cancel",
+        "delete.confirm": "Delete operation",
         "operations.title": "Operations",
         "operations.hint": "Enter switches · r renames · d deletes (from the DB) · Esc closes",
         "operations.empty": "no operations yet",
@@ -1297,6 +1312,7 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "input.attach-cut": "[attach] {path}: первые {chars} из {size} байт",
         "input.attach-redacted": "замаскировано секретов: {count}",
         "input.placeholder": "Введите команду; /help показывает возможности ядра операции",
+        "input.home-placeholder": "Опишите задачу или введите /команду…",
         "welcome.help-hint": "Введите /help для списка команд.",
         "help.help": "/help             Показать доступные команды",
         "help.status": "/status           Показать текущую операцию и сводку ядра",
@@ -1313,7 +1329,8 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "help.runs": "/runs             Показать запуски инструментов текущей операции",
         "help.agents": "/agents          Показать запуски агентов текущей операции",
         "help.swarm": "/swarm           Показать параллельные swarm-запуски операции",
-        "chat.closed": "вкладка закрыта, операция удалена: {name}",
+        "chat.closed": "вкладка закрыта: {name}",
+        "chat.deleted": "операция удалена: {name}",
         "chat.close-busy": "прогон идёт — закрой, когда закончится",
         "chat.parallel-limit": (
             "уже выполняются {count} основные задачи — дождитесь завершения "
@@ -1405,8 +1422,8 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "help.experiment": "/experiment [start|off|resume]  Эксперименты с shadow-генами",
         "help.copy": "/copy [code]      Скопировать последний ответ (или блок кода)",
         "help.select": (
-            "выделение мышью  Drag + Ctrl+C копирует; для Cmd+C: Option+drag (iTerm2), "
-            "⌘R (Terminal.app), Shift+drag (Linux)"
+            "выделение мышью  Drag; Cmd+C (macOS) / Ctrl+Shift+C копирует; "
+            "native: Option+drag (iTerm2), ⌘R (Terminal.app), Shift+drag (Linux)"
         ),
         "help.expand": "/expand           Раскрыть свёрнутый вывод команд полностью",
                 "inspector.title": "Запуск {run} · {tool} v{version}",
@@ -1433,7 +1450,7 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "help.new": "/new              Создать операцию в выбранной папке",
         "help.cd": "/cd [path]       Создать операцию в другой папке",
         "help.open": "/open             Открыть последнюю операцию",
-        "help.close": "/close            Закрыть вкладку и удалить операцию (Ctrl+W)",
+        "help.close": "/close            Закрыть вкладку; операция сохраняется (Ctrl+W)",
         "keys.title": "Клавиши",
         "keys.hint": "Enter перебиндивает · Esc закрывает",
         "keys.empty": "нет действий для перебиндинга",
@@ -1446,6 +1463,7 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "keys.unsaved": "биндинг применён, но не сохранён ({error})",
         "keys.problem": "клавиши: {problem}",
         "keys.action.quit": "остановить прогон / выход",
+        "keys.action.copy": "копировать выделение",
         "keys.action.journal": "показать журнал",
         "keys.action.palette": "палитра команд",
         "keys.action.help": "справка по клавишам",
@@ -1495,6 +1513,7 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "theme.label.light": "светлая",
         "theme.label.high-contrast": "высокий контраст",
         "theme.label.samurai": "Samurai · ink / steel / copper",
+        "theme.label.samurai-ink": "Samurai Ink · чернила / киноварь / сталь",
         "theme.applied": "тема: {name}",
         "theme.unknown": "неизвестная тема {name}",
         "theme.unsaved": "тема применена, но не сохранена ({error})",
@@ -1627,6 +1646,9 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "subagent.no-result": "субагент ничего не дал: {error}",
         "subagent.stopped": "субагент {run} закончил: {status}",
         "welcome.title": "Операция не открыта",
+        "home.draft": "Новый draft",
+        "home.note": "Опишите задачу — операция и scope будут подтверждены до запуска",
+        "home.current-directory": "текущая директория",
         "setup.title": "Настройка — показаны только оставшиеся шаги",
         "setup.project": "Проект и доверие — /trust",
         "setup.model": "Проверить модель — /connect",
@@ -2183,14 +2205,16 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "mouse.autocopy-on": (
             "копирование при выделении включено: отпущенное выделение уходит в буфер"
         ),
-        "mouse.autocopy-off": "копирование при выделении выключено: выделите и нажмите Ctrl+C",
+        "mouse.autocopy-off": (
+            "копирование при выделении выключено: выделите и нажмите Cmd+C / Ctrl+Shift+C"
+        ),
         "ascii.on": "Включены ASCII-маркеры; /ascii вернёт Unicode",
         "ascii.off": "Включены Unicode-маркеры; /ascii вернёт ASCII",
         "mouse.nothing-selected": "ничего не выделено",
         "mouse.copy-hint": (
-            "Ctrl+C копирует выделение — Cmd+C / Ctrl+Shift+C забирает себе терминал. "
-            "Чтобы работал Cmd+C: Option+drag в iTerm2, ⌘R (Allow Mouse Reporting) в "
-            "Terminal.app, Shift+drag в Linux."
+            "Cmd+C на macOS / Ctrl+Shift+C копирует выделение. Если терминал перехватывает "
+            "Cmd+C: Option+drag в iTerm2, ⌘R (Allow Mouse Reporting) в Terminal.app, "
+            "Shift+drag в Linux. Ctrl+C всегда отменяет действие."
         ),
         "clipboard.osc52-unconfirmed": (
             "отправлено {chars} символов через OSC 52; доставка в буфер не подтверждена"
@@ -2201,7 +2225,9 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
             "отправлена только через OSC 52. Если вставляется пусто: установи "
             "wl-clipboard или xclip, а в tmux включи `set -g set-clipboard on`."
         ),
-        "mouse.enabled": "захват мыши включён (выделяй по журналу, Ctrl+C скопирует)",
+        "mouse.enabled": (
+            "захват мыши включён (выделяй по журналу; Cmd+C / Ctrl+Shift+C скопирует)"
+        ),
         "sandbox.mode": "изоляция хостового shell: {mode}",
         "sandbox.unavailable": (
             "изоляция {mode}, но bwrap не установлен — "
@@ -2258,13 +2284,21 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "project.new-hint": "Enter — параметры операции; Esc — отмена",
         "project.title": "Какой проект?",
         "tabmenu.rename": "Переименовать вкладку",
-        "tabmenu.close": "Закрыть вкладку и удалить операцию",
+        "tabmenu.close": "Закрыть вкладку (операция сохранится)",
         "tabmenu.close-others": "Закрыть остальные вкладки",
+        "tabmenu.delete": "Удалить… (необратимо)",
         "tabmenu.name-prompt": "новое название операции",
         "tabmenu.approval": "подтверждение {count}",
         "tabmenu.error": "ошибка",
         "tabmenu.new": "новое",
-        "tabmenu.hint": "Клик по активной вкладке (или правый клик) — переименовать / закрыть",
+        "tabmenu.hint": (
+            "Клик по активной вкладке (или правый клик) — переименовать / закрыть / удалить"
+        ),
+        "delete.title": "Удалить операцию?",
+        "delete.consequences": "Журнал, запуски, находки и доказательства будут удалены навсегда.",
+        "delete.warning": "Перед удалением работающую операцию нужно остановить.",
+        "delete.cancel": "Отмена",
+        "delete.confirm": "Удалить операцию",
         "operations.title": "Операции",
         "operations.hint": "Enter — открыть · r — переименовать · d — удалить из БД · Esc — выход",
         "operations.empty": "операций пока нет",

@@ -1,9 +1,8 @@
 """Switch, rename or delete any operation — the full list, not just open tabs.
 
-A keyboard-driven picker in the spirit of opencode's session list: on startup
-only the latest operation opens as a tab, so earlier ones were unreachable
-without the mouse. This lists every operation in the store and works entirely
-from the keyboard (right-click menus are unreliable across terminals).
+A keyboard-driven picker in the spirit of opencode's session list. Recent
+operations already appear as lazy tabs; this dialog also includes everything
+outside that bounded strip and works without a mouse.
 """
 
 from __future__ import annotations
@@ -21,7 +20,7 @@ from samurai_ai.i18n import Translator
 
 
 class OperationsScreen(ModalScreen["tuple[str, str] | None"]):
-    """All operations; Enter switches, d deletes (from the DB), r renames.
+    """All operations; Enter switches, d asks before delete, r renames.
 
     Dismisses with ``(action, operation_id)`` where action is ``"open"``,
     ``"delete"`` or ``"rename"``; Esc dismisses ``None``.
