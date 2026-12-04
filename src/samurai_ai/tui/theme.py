@@ -155,9 +155,29 @@ BUILTIN: dict[str, dict[str, str]] = {
         "selection": "#34414a",
         "selection-text": "#eee9dd",
     },
+    "samurai-ink": {
+        "surface": "#0b0d10",
+        "panel": "#11151a",
+        "panel-alt": "#181d23",
+        "border": "#3a424b",
+        "text": "#ece7dc",
+        "text-dim": "#a7aeb4",
+        "text-faint": "#89939b",
+        "accent": "#f06a5e",
+        "accent-alt": "#8fb8c9",
+        "success": "#72c9a5",
+        "warning": "#e6bc6a",
+        "danger": "#ff7b72",
+        "risk-low": "#72c9a5",
+        "risk-mid": "#e6bc6a",
+        "risk-high": "#ff7b72",
+        "selection": "#56312d",
+        "selection-text": "#fff4ec",
+    },
 }
 
-DEFAULT_THEME = "dark"
+# Fresh installs get the product identity; a saved preference always wins.
+DEFAULT_THEME = "samurai-ink"
 
 THEME_SUFFIX = ".json"
 

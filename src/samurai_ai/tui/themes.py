@@ -20,6 +20,7 @@ _LABELS = {
     "light": "theme.label.light",
     "high-contrast": "theme.label.high-contrast",
     "samurai": "theme.label.samurai",
+    "samurai-ink": "theme.label.samurai-ink",
 }
 
 

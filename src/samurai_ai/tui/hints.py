@@ -15,7 +15,7 @@ from textual.screen import ModalScreen, Screen
 
 from samurai_ai.tui import keys
 
-IDLE_ACTIONS = ("command_palette", "retry_turn", "show_help")
+IDLE_ACTIONS = ("command_palette", "copy_selection", "retry_turn", "show_help")
 RUNNING_ACTIONS = ("quit_requested", "steer", "shell_background")
 GENERIC_MODAL_HINTS = (("enter", "hint.select"), ("escape", "hint.close"))
 

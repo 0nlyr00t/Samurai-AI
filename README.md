@@ -76,7 +76,7 @@ samurai run "Local lab" \
   --model openai/gpt-4o-mini@v1
 ```
 
-Prefer an interactive workflow? Run `samurai tui` to create and manage an operation from the terminal UI.
+Prefer an interactive workflow? Run `samurai tui` from your working directory. It opens a fresh draft with the Samurai wordmark and model metadata; recent operations stay available as tabs. An untrusted directory prompts for trust instead of opening a startup project picker.
 
 <details>
 <summary><strong>Uninstall</strong></summary>
@@ -114,7 +114,7 @@ Removes the binary, the PATH block, the state directory (`~/.config/samurai`) an
 
 **Search progress.** The Progress tab shows how many brute-force, fuzzing and password-spray tasks are done out of the total (bar, percent, counter, refreshed every three minutes) and keeps the top findings in sight — by severity, live.
 
-**Stopping and the journal.** `Ctrl+C` stops the run, not the app: the step in flight reaches its results, the hypotheses get checked, the conclusion is printed, and only then does the work stand down. A second press leaves. Grey process lines fold into one line and open with `Ctrl+E`, Enter or a click; on a failure they open themselves. Text is selectable with the mouse at any moment: `Ctrl+C` copies a selection, a double click takes a word, `Ctrl+Shift+C` copies always.
+**Stopping and the journal.** `Ctrl+C` always means cancel, even with a selection: it stops the run, not the app — the step in flight reaches its results, the hypotheses get checked, the conclusion is printed, and only then does the work stand down. A second press leaves. On macOS `Cmd+C` copies a selection; on Linux use `Ctrl+Shift+C` (also available on macOS). Mouse release also auto-copies by default, covering terminals that intercept `Cmd+C`. Grey process lines fold into one line and open with `Ctrl+E`, Enter or a click; on a failure they open themselves. A double click selects a word.
 
 **Session.** A daemon on a local unix socket: work survives a closed terminal, a second client or the TUI screen (`Ctrl-D`) attaches to the stream, answers the agent and approves steps. Socket 0600, read-only clients, the shared access table decides.
 
@@ -134,7 +134,7 @@ Removes the binary, the PATH block, the state directory (`~/.config/samurai`) an
 
 **Autonomy.** The agent picks the step inside the plan, including the impact grade; outside it are the rails: scope, risk classes, approvals, subagents on tasks, campaign memory, lessons from closed findings, skills the agent learns from its own successful operations (gated before reuse), genes scored by eval, an evaluation harness, a headless mode for CI.
 
-**Interface.** A TUI with a block-based feed: every tool run is a collapsible block with a status icon and the error in its header, click or Enter expands it; text is selectable and copyable at any time (Ctrl+C / Ctrl+Shift+C); task, finding, artifact and approval ids are clickable — an inline summary first, Enter opens the full detail screen; the status bar shows the turn clock, the tool in flight and the token total. Journal, plan, findings and access tabs, an action palette, boards and a key overlay; RU/EN; three themes; rebindable keys. A CLI with a stable exit-code contract.
+**Interface.** A TUI with a block-based feed: every tool run is a collapsible block with a status icon and the error in its header, click or Enter expands it; text is selectable and copyable at any time (`Cmd+C` / `Ctrl+Shift+C`); task, finding, artifact and approval ids are clickable — an inline summary first, Enter opens the full detail screen. Model, provider and reasoning sit beside the composer; the status bar keeps the turn clock, current tool, context and notices, with detailed usage under F2. `Ctrl+W` closes a tab without deleting the operation; permanent deletion needs explicit confirmation. Journal, plan, findings and access tabs, an action palette, boards and a key overlay; RU/EN; five themes; rebindable keys. A CLI with a stable exit-code contract.
 
 </details>
 

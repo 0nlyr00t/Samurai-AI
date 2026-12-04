@@ -5,6 +5,7 @@ from samurai_ai.tui.screens.argument import ArgumentScreen
 from samurai_ai.tui.screens.board import BoardScreen, ItemDetailScreen
 from samurai_ai.tui.screens.connect import CUSTOM_ID, ConnectScreen
 from samurai_ai.tui.screens.custom_endpoint import CustomEndpointScreen
+from samurai_ai.tui.screens.delete_operation import DeleteOperationScreen
 from samurai_ai.tui.screens.help import HelpScreen
 from samurai_ai.tui.screens.inspector import InspectorScreen, Section
 from samurai_ai.tui.screens.key_capture import KeyCaptureScreen
@@ -36,6 +37,7 @@ __all__ = [
     "ArgumentScreen",
     "ConnectScreen",
     "CustomEndpointScreen",
+    "DeleteOperationScreen",
     "HelpScreen",
     "InspectorScreen",
     "Section",

@@ -9,6 +9,7 @@ the name of the action that already owns it.
 from __future__ import annotations
 
 import json
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -31,7 +32,8 @@ class Action:
 
 #: Every global action the operator may rebind, with its default key.
 ACTIONS: tuple[Action, ...] = (
-    Action("quit_requested", "ctrl+c", "keys.action.quit"),
+    Action("quit_requested", "ctrl+c", "keys.action.quit", priority=True),
+    Action("copy_selection", "ctrl+shift+c", "keys.action.copy", priority=True),
     Action("toggle_journal", "ctrl+o", "keys.action.journal"),
     Action("command_palette", "ctrl+p", "keys.action.palette", priority=True),
     Action("show_help", "f1", "keys.action.help"),
@@ -64,6 +66,7 @@ ACTIONS: tuple[Action, ...] = (
 )
 
 _BY_NAME = {action.name: action for action in ACTIONS}
+_COPY_FALLBACK = "ctrl+shift+c"
 
 
 class KeyMapError(ValueError):
@@ -96,13 +99,16 @@ def parse_key(key: str) -> tuple[list[str], str]:
     return modifiers, base
 
 
-def display_key(key: str) -> str:
-    """Readable form for the key sheet: ``ctrl+shift+tab`` → ``Ctrl+Shift+Tab``."""
+def display_key(key: str, *, platform: str = sys.platform) -> str:
+    """Readable, platform-native form; canonical ``super+c`` is Cmd+C on macOS."""
     try:
         modifiers, base = parse_key(key)
     except KeyMapError:
         return key
-    parts = [modifier.capitalize() for modifier in sorted(set(modifiers))]
+    labels = {
+        "super": "Cmd" if platform == "darwin" else "Super",
+    }
+    parts = [labels.get(modifier, modifier.capitalize()) for modifier in sorted(set(modifiers))]
     return "+".join([*parts, base.capitalize() if len(base) > 1 else base.upper()])
 
 
@@ -112,8 +118,11 @@ def normalize(key: str) -> str:
     return "+".join([*sorted(set(modifiers)), base])
 
 
-def default_map() -> dict[str, str]:
-    return {action.name: action.key for action in ACTIONS}
+def default_map(*, platform: str = sys.platform) -> dict[str, str]:
+    mapping = {action.name: action.key for action in ACTIONS}
+    if platform == "darwin":
+        mapping["copy_selection"] = "super+c"
+    return mapping
 
 
 def duplicates(mapping: dict[str, str]) -> dict[str, tuple[str, ...]]:
@@ -129,15 +138,31 @@ def duplicates(mapping: dict[str, str]) -> dict[str, tuple[str, ...]]:
 
 
 def duplicate_problems(mapping: dict[str, str]) -> list[str]:
-    return [
+    problems = [
         f"{key}: занято действиями {', '.join(names)}"
         for key, names in duplicates(mapping).items()
     ]
+    if mapping.get("copy_selection") != _COPY_FALLBACK:
+        for name, bound in mapping.items():
+            if name == "copy_selection":
+                continue
+            try:
+                if normalize(bound) == _COPY_FALLBACK:
+                    problems.append(f"{_COPY_FALLBACK}: занято действием {name} и copy fallback")
+            except KeyMapError:
+                continue
+    return problems
 
 
 def owner(key: str, mapping: dict[str, str], *, except_action: str = "") -> str | None:
     """The action currently holding ``key``, if any."""
     wanted = normalize(key)
+    if (
+        wanted == _COPY_FALLBACK
+        and except_action != "copy_selection"
+        and mapping.get("copy_selection") != _COPY_FALLBACK
+    ):
+        return "copy_selection"
     for name, bound in mapping.items():
         if name == except_action:
             continue
@@ -205,7 +230,7 @@ def save(path: Path, overrides: dict[str, str]) -> None:
 
 def to_bindings(mapping: dict[str, str], labels: dict[str, str]) -> list[Binding]:
     """Textual bindings for the effective map, in list order."""
-    return [
+    bindings = [
         Binding(
             mapping.get(action.name, action.key),
             action.name,
@@ -215,3 +240,14 @@ def to_bindings(mapping: dict[str, str], labels: dict[str, str]) -> list[Binding
         )
         for action in ACTIONS
     ]
+    if mapping.get("copy_selection") != _COPY_FALLBACK:
+        bindings.append(
+            Binding(
+                _COPY_FALLBACK,
+                "copy_selection",
+                labels.get("copy_selection", "keys.action.copy"),
+                show=False,
+                priority=True,
+            )
+        )
+    return bindings

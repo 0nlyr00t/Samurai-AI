@@ -11,7 +11,7 @@ from textual.widgets import Input, OptionList, RichLog, Static, Tabs
 
 
 class SelectableRichLog(RichLog, can_focus=False):
-    """RichLog that participates in mouse text selection (copy with Ctrl+C).
+    """RichLog that participates in mouse selection (Cmd/Ctrl+Shift+C).
 
     RichLog strips carry no text-offset metadata, so the compositor cannot
     map mouse coordinates back to text. render_line retags every strip with
@@ -114,7 +114,7 @@ class OperationTab(Static):
     """One open operation in the strip.
 
     Left-click an inactive tab to switch to it; left-click the active tab (or
-    right-click any tab) to open its menu — rename, close, close others. The
+    right-click any tab) to open its menu — rename, close, delete, close others. The
     left-click-on-active path exists because most terminals grab the right
     mouse button for their own context menu and never forward it to the app,
     so right-click alone is not a menu the operator can rely on.
@@ -166,7 +166,7 @@ class OperationTab(Static):
         # right-click opens the menu where the terminal forwards it; a left-click
         # on the tab the operator is already on opens the same menu — the path
         # that works in every terminal, since left-click is always delivered
-        if button == 3 or (button == 1 and self.current):
+        if button == 3 or (button == 1 and self.current and self.operation_id):
             menu = getattr(self.app, "_tab_menu", None)
             if menu is not None:
                 menu(self.operation_id, self.label)
@@ -302,10 +302,19 @@ class NextActionButton(Static):
 
 
 class PlusButton(Static):
-    """Clickable '+' in the topbar — opens the new-operation dialog."""
+    """Clickable '+' in the operations strip — opens the new-operation dialog."""
 
     def on_click(self) -> None:
         handler = getattr(self.app, "_show_new_operation", None)
+        if handler is not None:
+            handler()
+
+
+class OperationOverflow(Static):
+    """A keyboard-reachable operations list when every tab cannot fit."""
+
+    def on_click(self) -> None:
+        handler = getattr(self.app, "_show_operations", None)
         if handler is not None:
             handler()
 

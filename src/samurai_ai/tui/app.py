@@ -133,6 +133,7 @@ from samurai_ai.tui.commands import CommandSpec, command_path, find_command
 from samurai_ai.tui.glyphs import glyph
 from samurai_ai.tui.graph_board import GraphBoardController
 from samurai_ai.tui.hints import GENERIC_MODAL_HINTS, context_for, render_hints
+from samurai_ai.tui.home import composer_metadata, startup_home
 from samurai_ai.tui.hunt import REFRESH_SECONDS as HUNT_REFRESH_SECONDS
 from samurai_ai.tui.hunt import HuntController
 from samurai_ai.tui.journal import (  # noqa: F401
@@ -155,6 +156,7 @@ from samurai_ai.tui.screens import (
     ArgumentScreen,
     ConnectScreen,
     CustomEndpointScreen,
+    DeleteOperationScreen,
     HelpScreen,
     InspectorScreen,
     LanguagePromptScreen,
@@ -188,6 +190,7 @@ from samurai_ai.tui.widgets import (
     EvidenceRail,
     HistoryInput,
     NextActionButton,
+    OperationOverflow,
     OperationTab,
     PlusButton,
     ScopeList,
@@ -263,7 +266,7 @@ class SamuraiApp(
         height: 2;
         content-align: center middle;
         background: $panel-alt;
-        color: $success;
+        color: $accent;
         text-style: bold;
     }
     #new-tab:hover {
@@ -327,9 +330,30 @@ class SamuraiApp(
     #operations-strip {
         height: 1;
     }
+    #operation-tabs {
+        height: 1;
+        width: 1fr;
+    }
     #operations-strip OperationTab {
         width: auto;
         padding: 0 1;
+    }
+    #operations-strip OperationTab.operation-tab-current {
+        background: $panel-alt;
+        color: $text;
+        text-style: bold;
+    }
+    #operations-strip #new-tab {
+        width: 4;
+        height: 1;
+        padding: 0;
+    }
+    #operations-strip .operation-overflow {
+        width: auto;
+        height: 1;
+        padding: 0 1;
+        color: $accent;
+        background: $panel-alt;
     }
     .strip-item {
         width: auto;
@@ -338,7 +362,10 @@ class SamuraiApp(
     }
     #welcome {
         padding: 1 2;
-        height: auto;
+        height: 1fr;
+        text-align: center;
+        content-align: center middle;
+        background: $surface;
     }
     #setup {
         padding: 0 2;
@@ -362,8 +389,15 @@ class SamuraiApp(
     }
     #command-input {
         height: 3;
-        border-left: solid $accent-alt;
+        border-left: solid $accent;
         background: $panel;
+    }
+    #composer-meta {
+        height: 1;
+        padding: 0 1;
+        border-left: solid $accent;
+        background: $panel;
+        color: $text-dim;
     }
     #hint-bar {
         height: 1;
@@ -444,7 +478,7 @@ class SamuraiApp(
     }
 
     BINDINGS = [
-        Binding("ctrl+c", "quit_requested", "Copy / stop / quit", show=False),
+        Binding("ctrl+c", "quit_requested", "Stop / quit", show=False),
         # copy without the ladder: the gesture people expect from a terminal
         Binding("ctrl+shift+c", "copy_selection", "Copy selection", show=False, priority=True),
         Binding("ctrl+o", "toggle_journal", "Toggle journal", show=False),
@@ -624,7 +658,7 @@ class SamuraiApp(
         self._exec_group_fail = 0
         self._tab_activations_seen: int = 0
         self._suppress_tab_activations = 0
-        #: debounces the one-time "Ctrl+C copies" hint while a drag is live
+        #: debounces the one-time platform copy-key hint while a drag is live
         self._copy_hint_timer: Timer | None = None
         self._copy_hint_shown = False
         #: the last text copied on release, so re-releasing the same
@@ -1142,10 +1176,11 @@ class SamuraiApp(
                 id="view-tabs",
                 active="",
             )
-            yield PlusButton("+", id="new-tab")
             yield Static(id="topbar-space")
             yield Static(id="brand")
-        yield Horizontal(id="operations-strip")
+        with Horizontal(id="operations-strip"):
+            yield Horizontal(id="operation-tabs")
+            yield PlusButton("+", id="new-tab")
         yield EvidenceRail(id="killchain")
         yield Static(id="setup")
         yield Static(id="welcome")
@@ -1173,6 +1208,7 @@ class SamuraiApp(
         yield OptionList(id="command-suggestions")
         yield Static(id="queue-bar")
         yield HistoryInput(placeholder=self.translator.t("input.placeholder"), id="command-input")
+        yield Static(id="composer-meta")
         yield Static(id="hint-bar")
         yield Static(id="status-bar")
 
@@ -1208,8 +1244,9 @@ class SamuraiApp(
             self._route_model = self.model_routing.active_model(self.operation.id)
         self._activate_runtime(self._ensure_runtime(self.operation, initial=True))
 
+        self._remember_project(str(self._cwd))
+        self._load_recent_operation_tabs()
         self._refresh_chrome()
-        self._show_project_picker()
         for problem in self._theme_problems:
             self._write_dim(self.translator.t("theme.problem", problem=problem))
         for problem in self._key_problems:
@@ -1279,16 +1316,8 @@ class SamuraiApp(
         return label
 
     def _write_welcome(self) -> None:
-        journal = self.query_one("#journal", BlockJournal)
-        journal.write(self._banner())
+        # Home is a dedicated viewport, not a second banner inside the journal.
         self._write_dim(self.translator.t("welcome.help-hint"))
-
-    def _banner(self) -> Text:
-        """Opening frame: name and version, nothing else."""
-        block = Text()
-        block.append("Samurai AI", style=self.paint("bold accent"))
-        block.append(f"  v{__version__}", style=self.paint("dim text-faint"))
-        return block
 
     def on_click(self, event: events.Click) -> None:
         """A click on the journal opens the newest collapsed block."""
@@ -1309,6 +1338,10 @@ class SamuraiApp(
                 return
         popup.display = False
         command = self._attach_paths(self._expand_pastes(event.value.strip()))
+        if command and not command.startswith("/") and self._active_chat_model() is None:
+            # Model setup must not swallow the first task the operator typed.
+            self._show_connect()
+            return
         event.input.value = ""
         if not command and self._collapsed:
             # Enter on an empty line opens the newest collapsed block
@@ -1599,7 +1632,7 @@ class SamuraiApp(
         """What is selected, the focused input's selection included.
 
         Text selected inside the command input is not a screen selection, so
-        without this Ctrl+C there armed the quit instead of copying.
+        copy actions include both the focused input and the journal.
         """
         focused = self.focused
         if isinstance(focused, Input):
@@ -1613,7 +1646,7 @@ class SamuraiApp(
         return text or None
 
     def action_copy_selection(self) -> None:
-        """Ctrl+Shift+C: copy the selection, always, in every screen."""
+        """Cmd+C / Ctrl+Shift+C: copy selection without arming stop or quit."""
         text = self._selected_text()
         if text is None:
             self._write_dim(self.translator.t("mouse.nothing-selected"))
@@ -1630,13 +1663,10 @@ class SamuraiApp(
         the step in flight finishes, the next one is not started — so nothing is
         left half-done; interrupting again is how you leave anyway.
         """
-        # a selection is what the operator wants to copy; quitting is the rare
-        # case once something is highlighted
-        selected = self._selected_text()
-        if selected is not None:
-            self.copy_to_clipboard(self._selection_clipboard_text(selected))
-            result = self._clipboard_result or ClipboardResult("headless", confirmed=False)
-            self._write_dim(self.clipboard_status_text(result, len(selected)))
+        # Selection never changes the meaning of Ctrl+C: copy has its own key.
+        if isinstance(self.screen, ModalScreen):
+            self.screen.dismiss(None)
+            self._last_quit_request = 0.0
             return
         now = time.monotonic()
         if now - self._last_quit_request <= self._QUIT_CONFIRM_SECONDS:
@@ -1760,6 +1790,9 @@ class SamuraiApp(
         """Narrow terminals fold the chrome away; the journal keeps the room."""
         self._apply_chrome_fit(event.size.width)
         self._apply_view_tab_fit(event.size.width)
+        self._refresh_welcome(width=event.size.width, height=event.size.height)
+        self._refresh_composer_metadata(width=event.size.width)
+        self._refresh_operations_strip(width=event.size.width)
 
     def _apply_chrome_fit(self, width: int) -> None:
         narrow = width < self._NARROW_WIDTH
@@ -1913,7 +1946,7 @@ class SamuraiApp(
             )
         fixed = sum(self._tab_cell_width(label) for label in primary_labels)
         fixed += self._tab_cell_width(self.translator.t("tabs.more"))
-        fixed += self._tab_cell_width("▾") + 5  # plus button
+        fixed += self._tab_cell_width("▾")
         if brand.display:
             fixed += cell_len("Samurai AI") + 2
         remaining = max(0, width - fixed)
@@ -2201,44 +2234,9 @@ class SamuraiApp(
         self._activate_runtime(self._ensure_runtime(operation))
 
     def _close_operation(self) -> None:
-        """Close the tab and delete the operation: Ctrl+W means gone.
-
-        Closing used to only hide the tab, so the next start loaded the same
-        operation back from `latest()` and the operator had to close it again.
-        The operation row takes its events, runs and transcript with it.
-        """
-        if self.operation is None or self._active_runtime is None:
-            return
-        runtime = self._active_runtime
-        if runtime.is_busy:
-            self._write_dim(self.translator.t("chat.close-busy"))
-            return
-        closed = self.operation.id
-        journal = runtime.journal
-        self._tab_states.pop(closed, None)
-        self._runtimes.pop(closed, None)
-        try:
-            self.service.delete(closed)
-        except OperationNotFoundError:
-            pass
-        self._open_tabs = [op for op in self._open_tabs if op != closed]
-        self._discard_runtime(runtime, remove_journal=bool(self._open_tabs))
-        if self._open_tabs:
-            remaining = self.service.get(self._open_tabs[-1])
-            self._activate_runtime(self._ensure_runtime(remaining))
-            self._write_dim(self.translator.t("chat.closed", name=closed), process=False)
-            return
-        # Reuse the now-idle DOM journal for the single empty draft runtime.
-        fresh = OperationRuntime(self, None, runtime._cwd)
-        if journal is not None:
-            journal.clear()
-        if journal is not None:
-            self._bind_runtime_journal(fresh, journal)
-        self._active_runtime = fresh
-        fresh._write_welcome()
-        fresh._write_dim(self.translator.t("chat.closed", name=closed), process=False)
-        self._switch_view("journal")
-        self._refresh_chrome()
+        """Ctrl+W unloads the tab; the operation remains available to reopen."""
+        if self.operation is not None:
+            self._close_operation_by_id(self.operation.id)
 
     def _show_replay(self) -> None:
         """Scrub the operation's event journal in a side panel."""
@@ -2286,17 +2284,15 @@ class SamuraiApp(
     def _show_new_operation(self) -> None:
         """Folder first, then operation details, then the task input."""
         self._new_operation_cwd = None
+        current = str(self._cwd)
+        paths = [current, *(path for path in self._known_projects() if path != current)]
         labels = [
             (
                 path,
                 path
-                + (
-                    self.translator.t("project.current-marker")
-                    if path == str(self._cwd)
-                    else ""
-                ),
+                + (self.translator.t("project.current-marker") if path == current else ""),
             )
-            for path in self._known_projects()
+            for path in paths
         ]
         self.push_screen(
             ProjectPickerScreen(
@@ -2877,46 +2873,11 @@ class SamuraiApp(
                 listed.append(directory)
         return [d for d in listed if Path(d).is_dir()]
 
-    def _show_project_picker(self) -> None:
-        """Ask which project this session works in; a single one opens itself."""
-        projects = self._known_projects()
-        current = str(self._cwd)
-        if len(projects) <= 1 and (not projects or projects[0] == current):
-            self._remember_project(current)
-            return
-        labels = [
-            (path, path + self.translator.t("project.current-marker") if path == current else path)
-            for path in projects
-        ]
-        self.push_screen(
-            ProjectPickerScreen(self.translator, labels), self._on_project_chosen
-        )
-
-    def _on_project_chosen(self, choice: tuple[str, str] | None) -> None:
-        if choice is None:
-            self._remember_project(str(self._cwd))
-            return
-        _, path = choice
-        self._switch_project(path)
-
-    def _switch_project(self, path: str) -> None:
-        """Startup-only project choice; never mutate an existing operation cwd."""
-        target = Path(path).expanduser().resolve()
-        if not target.is_dir():
-            self._write_line(
-                "[error] " + self.translator.t("project.missing", path=str(target))
-            )
-            return
-        self._remember_project(str(target))
-        runtime = self._active_runtime
-        if runtime is not None and runtime.operation is None:
-            runtime._cwd = target
-            self.loot_export.root = default_loot_root(target)
-        last = self.settings.get_value(f"tui.project.last.{target}") or ""
-        if last:
-            self._open_operation(last)
-        self._write_dim(self.translator.t("project.switched", path=str(target)))
-        self._refresh_chrome()
+    def _load_recent_operation_tabs(self) -> None:
+        """Show recent work without resuming it or mounting every runtime."""
+        for operation in list(reversed(self.service.list_all()))[:8]:
+            if operation.id not in self._open_tabs:
+                self._open_tabs.append(operation.id)
 
     def _stored_trusted_dirs(self) -> list[str]:
         raw = self.settings.get_value("tui.trusted_dirs") or "[]"
@@ -5584,7 +5545,7 @@ class SamuraiApp(
             self._refresh_operations_strip()
             return
         if action == "delete":
-            self._close_operation_by_id(operation_id)
+            self._request_delete_operation(operation_id)
             return
         if action == "rename":
             self.run_worker(self._rename_operation(operation_id), exclusive=False)
@@ -5599,13 +5560,16 @@ class SamuraiApp(
     def _on_tab_menu(self, choice: str | None, operation_id: str) -> None:
         if choice is None:
             return
-        from samurai_ai.tui.screens.tab_menu import CLOSE, CLOSE_OTHERS, RENAME
+        from samurai_ai.tui.screens.tab_menu import CLOSE, CLOSE_OTHERS, DELETE, RENAME
 
         if choice == RENAME:
             self.run_worker(self._rename_operation(operation_id), exclusive=False)
             return
         if choice == CLOSE:
             self._close_operation_by_id(operation_id)
+            return
+        if choice == DELETE:
+            self._request_delete_operation(operation_id)
             return
         if choice == CLOSE_OTHERS:
             targets = [other for other in self._open_tabs if other != operation_id]
@@ -5641,30 +5605,29 @@ class SamuraiApp(
             self.operation = self.service.get(operation_id)
         self._refresh_chrome()
 
-    def _refresh_operations_strip(self) -> None:
-        """One row of open operations; the current one is marked."""
-        strip = self.query_one("#operations-strip", Horizontal)
-        # the current operation is always a tab, so the strip shows (and its
-        # right-click menu — rename, close — is reachable) even for a single one.
-        # Nothing else appended _open_tabs, so without this the strip never drew.
+    def _refresh_operations_strip(self, *, width: int | None = None) -> None:
+        """Recent operations and a draft, with lazy runtimes and bounded chrome."""
+        container = self.query_one("#operations-strip", Horizontal)
+        strip = self.query_one("#operation-tabs", Horizontal)
         if self.operation is not None and self.operation.id not in self._open_tabs:
             self._open_tabs.append(self.operation.id)
-        if not self._open_tabs:
-            strip.display = False
-            return
-        strip.display = True
+        container.display = True
         strip.remove_children()
         current_id = self.operation.id if self.operation else ""
+        width = (self.size.width or 120) if width is None else width
+        label_width = 18 if width < 80 else 24
+        entries: list[tuple[OperationTab, int]] = []
         for op_id in self._open_tabs:
             try:
                 operation = self.service.get(op_id)
             except OperationNotFoundError:
                 continue
-            label = operation.name or op_id
+            full_label = operation.name or op_id
+            label_text = Text(full_label)
+            label_text.truncate(label_width, overflow="ellipsis")
             runtime = self._runtimes.get(op_id)
             agent_busy = any(
-                run.status is AgentRunStatus.RUNNING
-                for run in self.agents.list_runs(op_id)
+                run.status is AgentRunStatus.RUNNING for run in self.agents.list_runs(op_id)
             )
             running = agent_busy or bool(runtime and runtime._chat_busy)
             approvals = runtime.approval_count if runtime is not None else 0
@@ -5675,10 +5638,14 @@ class SamuraiApp(
                 notice = self.translator.t("tabmenu.error")
             elif runtime is not None and runtime._unread_completion:
                 notice = self.translator.t("tabmenu.new")
-            activity = runtime._current_tool[:24] if running and runtime is not None else ""
+            activity = (
+                runtime._current_tool[:24]
+                if running and runtime is not None and width >= 100
+                else ""
+            )
             tab = OperationTab(
                 op_id,
-                label,
+                str(label_text),
                 busy=running,
                 current=op_id == current_id,
                 approvals=approvals,
@@ -5688,31 +5655,110 @@ class SamuraiApp(
                 notice=notice,
             )
             tab.add_class("operation-tab")
-            tab.tooltip = self.translator.t("tabmenu.hint")
+            cwd = self.settings.get_value(f"tui.operation.cwd.{op_id}") or ""
+            tab.tooltip = "\n".join(
+                part for part in (full_label, cwd, self.translator.t("tabmenu.hint")) if part
+            )
             if op_id == current_id:
                 tab.add_class("operation-tab-current")
-            strip.mount(tab)
+            entries.append((tab, tab.render_label(str(label_text)).cell_len + 4))
+
+        draft_width = 0
+        if self.operation is None:
+            draft = OperationTab("", self.translator.t("home.draft"), current=True)
+            draft.add_class("operation-tab-current")
+            strip.mount(draft)
+            draft_width = draft.render_label(self.translator.t("home.draft")).cell_len + 4
+
+        # Reserve room for + and a possible overflow picker. The active tab is
+        # pinned; inactive tabs yield first instead of disappearing off-screen.
+        used = draft_width + 12
+        visible: set[str] = set()
+        for tab, tab_width in entries:
+            if tab.current:
+                used += tab_width
+                visible.add(tab.operation_id)
+        hidden = 0
+        for tab, tab_width in entries:
+            if tab.current:
+                continue
+            if used + tab_width <= width:
+                used += tab_width
+                visible.add(tab.operation_id)
+            else:
+                hidden += 1
+        for tab, _tab_width in entries:
+            if tab.operation_id in visible:
+                strip.mount(tab)
+        if hidden:
+            overflow = OperationOverflow(f"+{hidden} ▾", classes="operation-overflow")
+            overflow.tooltip = self.translator.t("operations.title")
+            strip.mount(overflow)
 
     def _close_operation_by_id(self, operation_id: str) -> None:
-        """Right-click close deletes the operation, whichever tab it is."""
-        if self.operation is not None and self.operation.id == operation_id:
-            self._close_operation()
-            return
+        self._unload_operation_by_id(operation_id, delete=False)
+
+    def _request_delete_operation(self, operation_id: str) -> None:
+        """Open the destructive boundary; a close never reaches service.delete."""
         runtime = self._runtimes.get(operation_id)
         if runtime is not None and runtime.is_busy:
             self._write_dim(self.translator.t("chat.close-busy"))
             return
-        self._open_tabs = [op for op in self._open_tabs if op != operation_id]
-        self._runtimes.pop(operation_id, None)
-        if runtime is not None:
-            self._discard_runtime(runtime)
-        self._tab_states.pop(operation_id, None)
         try:
-            self.service.delete(operation_id)
+            operation = self.service.get(operation_id)
         except OperationNotFoundError:
-            pass
-        self._write_dim(self.translator.t("chat.closed", name=operation_id), process=False)
-        self._refresh_operations_strip()
+            self._open_tabs = [op for op in self._open_tabs if op != operation_id]
+            self._refresh_operations_strip()
+            return
+        self.push_screen(
+            DeleteOperationScreen(self.translator, operation.name or operation.id),
+            lambda confirmed: self._on_delete_confirmed(operation_id, confirmed),
+        )
+
+    def _on_delete_confirmed(self, operation_id: str, confirmed: bool) -> None:
+        if not confirmed:
+            self.restore_focus()
+            return
+        self._unload_operation_by_id(operation_id, delete=True)
+
+    def _unload_operation_by_id(self, operation_id: str, *, delete: bool) -> None:
+        """Atomically unload one idle tab, deleting its record only on request."""
+        runtime = self._runtimes.get(operation_id)
+        # Recheck after the confirm: a background turn may have started meanwhile.
+        if runtime is not None and runtime.is_busy:
+            self._write_dim(self.translator.t("chat.close-busy"))
+            return
+        active = self.operation is not None and self.operation.id == operation_id
+        journal = runtime.journal if runtime is not None else None
+        cwd = runtime._cwd if runtime is not None else self._cwd
+        self._tab_states.pop(operation_id, None)
+        self._runtimes.pop(operation_id, None)
+        self._open_tabs = [op for op in self._open_tabs if op != operation_id]
+        if delete:
+            try:
+                self.service.delete(operation_id)
+            except OperationNotFoundError:
+                pass
+        if runtime is not None:
+            self._discard_runtime(runtime, remove_journal=bool(self._open_tabs))
+        message = self.translator.t("chat.deleted" if delete else "chat.closed", name=operation_id)
+        if active and self._open_tabs:
+            remaining = self.service.get(self._open_tabs[-1])
+            self._activate_runtime(self._ensure_runtime(remaining))
+            self._write_dim(message, process=False)
+            self._refresh_chrome()
+            return
+        if active:
+            # Reuse the idle DOM journal for the single empty draft runtime.
+            fresh = OperationRuntime(self, None, cwd)
+            if journal is not None:
+                journal.clear()
+                self._bind_runtime_journal(fresh, journal)
+            self._active_runtime = fresh
+            fresh._write_welcome()
+            self._switch_view("journal")
+        self._write_dim(message, process=False)
+        self._refresh_chrome()
 
     def _evidence_summary(self) -> EvidenceSummary:
         """Current proof facts only; no phase ownership is invented for findings."""
@@ -6120,7 +6166,7 @@ class SamuraiApp(
     def _refresh_setup_checklist(self) -> None:
         setup = self.query_one("#setup", Static)
         steps = self._setup_steps()
-        setup.display = bool(steps)
+        setup.display = bool(steps) and self.operation is not None
         if not steps:
             return
         content = Text(self.translator.t("setup.title"), style=self.paint("bold accent"))
@@ -6128,27 +6174,51 @@ class SamuraiApp(
             content.append(f"\n{self._glyph('pending')} {step}", style=self.paint("text-dim"))
         setup.update(content)
 
-    def _refresh_welcome(self) -> None:
+    def _refresh_welcome(self, *, width: int | None = None, height: int | None = None) -> None:
         welcome = self.query_one("#welcome", Static)
+        body = self.query_one("#body", Horizontal)
+        command_input = self.query_one("#command-input", Input)
         if self.operation is not None:
             welcome.display = False
+            body.display = True
+            command_input.placeholder = self.translator.t("input.placeholder")
             return
         welcome.display = True
-        latest = self.service.latest()
-        lines = Text()
-        lines.append(self.translator.t("welcome.title"), style=self.paint("bold $accent"))
-        lines.append("\n\n")
-        lines.append(self.translator.t("welcome.palette"), style=self.paint("$text"))
-        lines.append("\n")
-        lines.append(self.translator.t("welcome.new"), style=self.paint("$text"))
-        if latest is not None:
-            lines.append("\n")
-            lines.append(
-                self.translator.t("welcome.last", name=latest.name), style=self.paint("$text")
+        body.display = False
+        command_input.placeholder = self.translator.t("input.home-placeholder")
+        directory = f"{self._short_cwd()} · {self.translator.t('home.current-directory')}"
+        welcome.update(
+            startup_home(
+                width=self.size.width if width is None else width,
+                height=self.size.height if height is None else height,
+                ascii_only=self._ascii_enabled(),
+                version=__version__,
+                cwd=directory,
+                note=self.translator.t("home.note"),
+                paint=self.paint,
             )
-        lines.append("\n\n")
-        lines.append(self.translator.t("welcome.hint"), style=self.paint("$text-dim"))
-        welcome.update(lines)
+        )
+
+    def _refresh_composer_metadata(self, *, width: int | None = None) -> None:
+        model = self._active_chat_model()
+        provider = ""
+        if model:
+            provider = model.split("/", 1)[0] if "/" in model else ""
+        health = self._provider_health.get(provider, "unchecked") if provider else "unchecked"
+        health_label = (
+            self.translator.t(f"connect.health-{health}") if provider and health else ""
+        )
+        self.query_one("#composer-meta", Static).update(
+            composer_metadata(
+                width=max(0, (self.size.width if width is None else width) - 4),
+                model_id=model,
+                reasoning=self.models.default_reasoning_effort() or "off",
+                health=health,
+                health_label=health_label,
+                no_model_label=self.translator.t("status.no-model"),
+                paint=self.paint,
+            )
+        )
 
     def _open_latest_operation(self) -> None:
         latest = self.service.latest()
@@ -6338,7 +6408,7 @@ class SamuraiApp(
         self.query_one("#side-workspace", Static).update(workspace)
         self._refresh_swarm_panel()
         self._refresh_side_blocks()
-        model = self._active_chat_model()
+        self._refresh_composer_metadata()
         compact = self.size.width < self._NARROW_WIDTH
         segments: list[StatusSegment] = []
         # Green dot: ask before running OS commands; red dot: never ask.
@@ -6360,14 +6430,6 @@ class SamuraiApp(
         if self._autonomy_enabled():
             mode_text.append(" · auto", style=self.paint("bold risk-mid"))
         segments.append(StatusSegment(mode_text, 20))
-        if model:
-            reasoning = self.models.default_reasoning_effort() or "off"
-            model_text = model.split("/")[-1] if compact else f"model={model}"
-            if reasoning != "off":
-                model_text += f" ~{reasoning}" if compact else f" reasoning={reasoning}"
-            segments.append(
-                StatusSegment(Text(model_text, style=self.paint("dim $text-dim")), 30, 8)
-            )
         limit = self._context_limit()
         if limit:
             ratio = self._ctx_tokens / limit
@@ -6768,6 +6830,7 @@ class SamuraiApp(
         generation = self._provider_health_generation.get(provider_id, 0) + 1
         self._provider_health_generation[provider_id] = generation
         self._provider_health[provider_id] = "checking"
+        self.call_after_refresh(self._refresh_composer_metadata)
         return generation
 
     def _settle_provider_health(
@@ -6776,6 +6839,7 @@ class SamuraiApp(
         if self._provider_health_generation.get(provider_id) != generation:
             return False
         self._provider_health[provider_id] = state
+        self.call_after_refresh(self._refresh_composer_metadata)
         if isinstance(self.screen, ConnectScreen):
             self.screen.update_provider_health(provider_id, state)
         return True
