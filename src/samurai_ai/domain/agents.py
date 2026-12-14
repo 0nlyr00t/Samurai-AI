@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from samurai_ai.domain.evidence import EvidenceRef, ExpectedFailureRule, FindingProof
 from samurai_ai.domain.swarm import AgentSpecialization
 
 
@@ -55,6 +56,52 @@ class NoteCommand(BaseModel):
     value: str = Field(max_length=4096)
 
 
+class OpenIntentCommand(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["open_intent"]
+    title: str = Field(min_length=1, max_length=200)
+    parent_fact_id: str = Field(default="", max_length=64)
+    next_test: str = Field(default="", max_length=200)
+    stop_condition: str = Field(default="", max_length=200)
+
+
+class TestIntentCommand(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["test_intent"]
+    intent_id: str = Field(min_length=1, max_length=64)
+
+
+class RecordFactCommand(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["record_fact"]
+    intent_id: str = Field(min_length=1, max_length=64)
+    summary: str = Field(min_length=1, max_length=2000)
+    artifact_ids: tuple[str, ...] = Field(default=(), max_length=8)
+    run_ids: tuple[str, ...] = Field(default=(), max_length=8)
+    negative: bool = False
+    oracle: ExpectedFailureRule | None = None
+
+
+class CloseIntentCommand(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["close_intent"]
+    intent_id: str = Field(min_length=1, max_length=64)
+    outcome: Literal["done", "blocked", "exhausted"]
+    reason: str = Field(default="", max_length=500)
+
+
+class ValidateFindingCommand(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["validate_finding"]
+    finding_id: str = Field(min_length=1, max_length=64)
+    proof: FindingProof | None = None
+
+
 class ProposeFindingCommand(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -85,6 +132,7 @@ class RecordImpactCommand(BaseModel):
     finding_id: str = Field(min_length=1, max_length=64)
     level: Literal["read", "write", "auth-bypass", "data-export", "rce"]
     evidence: tuple[str, ...] = Field(min_length=1, max_length=8)
+    refs: tuple[EvidenceRef, ...] = Field(default=(), max_length=12)
     #: how to undo it; required for every level except `read`
     rollback: str = Field(default="", max_length=1024)
     outcome: Literal["confirmed", "refuted"] = "confirmed"
@@ -145,6 +193,11 @@ AgentCommand = Annotated[
     RequestToolRunCommand
     | RequestToolProvisionCommand
     | NoteCommand
+    | OpenIntentCommand
+    | TestIntentCommand
+    | RecordFactCommand
+    | CloseIntentCommand
+    | ValidateFindingCommand
     | ProposeFindingCommand
     | ProposeHypothesisCommand
     | RecordImpactCommand

@@ -15,6 +15,8 @@ from typing import Any, Protocol
 from uuid import uuid4
 
 from samurai_ai.domain.execution import (
+    ExternalOutcome,
+    FailureClass,
     ToolExecutionError,
     ToolScopeError,
     ToolValidationError,
@@ -29,11 +31,13 @@ class SessionError(ToolExecutionError):
 
 
 class SessionNotFoundError(SessionError):
-    pass
+    failure_class = FailureClass.VALIDATION
+    external_outcome = ExternalOutcome.NOT_ATTEMPTED
 
 
 class SessionRetryError(SessionError):
-    pass
+    failure_class = FailureClass.TRANSPORT_UNKNOWN
+    external_outcome = ExternalOutcome.UNOBSERVED
 
 
 class SessionStatus(StrEnum):
@@ -47,11 +51,6 @@ class CommandStatus(StrEnum):
     FAILED = "failed"
     CANCELLED = "cancelled"
     UNKNOWN = "unknown"
-
-
-class ExternalOutcome(StrEnum):
-    OBSERVED = "observed"
-    UNOBSERVED = "unobserved"
 
 
 @dataclass
