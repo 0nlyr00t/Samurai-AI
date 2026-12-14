@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -23,6 +24,7 @@ from samurai_ai.domain.sandbox import (
     SandboxError,
     SandboxProfile,
     SandboxSignatureError,
+    SandboxUnavailableError,
     sign_profiles,
     verify_profiles,
 )
@@ -45,19 +47,27 @@ _MAX_SECRET_ENV_BYTES = 8192
 
 
 @dataclass(frozen=True)
+class SandboxMount:
+    """A trusted controlled-workspace mount; never a model-provided host path."""
+
+    source: Path
+    target: str
+    read_only: bool
+    executable: bool = False
+
+
+@dataclass(frozen=True)
 class SandboxRunOutcome:
     result: ProcessResult
     proxy_token: str | None = None
     egress_events: tuple[dict[str, Any], ...] = ()
 
+
 SANDBOX_PROFILES: tuple[SandboxProfile, ...] = (
     SandboxProfile(
         id="sandbox.default@v1",
         description="Networkless busybox sandbox for trivial lookups and text processing",
-        image=(
-            "busybox@sha256:"
-            "bdf57e528e45e4433820e045b29b4597825a1c9e38353532d90a01445013f82e"
-        ),
+        image=("busybox@sha256:bdf57e528e45e4433820e045b29b4597825a1c9e38353532d90a01445013f82e"),
         allowed_executables=("echo", "cat", "grep", "wc", "head", "sort", "uniq"),
         cpu_limit="1.0",
         memory_mb=128,
@@ -70,10 +80,7 @@ SANDBOX_PROFILES: tuple[SandboxProfile, ...] = (
         id="sandbox.scoped@v1",
         description="Busybox sandbox whose only egress path is the scoped, "
         "token-authenticated host egress proxy",
-        image=(
-            "busybox@sha256:"
-            "bdf57e528e45e4433820e045b29b4597825a1c9e38353532d90a01445013f82e"
-        ),
+        image=("busybox@sha256:bdf57e528e45e4433820e045b29b4597825a1c9e38353532d90a01445013f82e"),
         allowed_executables=("echo", "cat", "grep", "wc", "head", "sort", "uniq", "wget"),
         cpu_limit="1.0",
         memory_mb=128,
@@ -237,8 +244,7 @@ SANDBOX_PROFILES: tuple[SandboxProfile, ...] = (
         description="Path fuzzer (ffuf) behind the scoped egress proxy; the "
         "wordlist arrives over stdin, so no host mount is needed",
         image=(
-            "secsi/ffuf@sha256:"
-            "ee0390afbb0471c18cb6c0407191b424d86dc4ab30c04fb93b3908751a33bc5e"
+            "secsi/ffuf@sha256:ee0390afbb0471c18cb6c0407191b424d86dc4ab30c04fb93b3908751a33bc5e"
         ),
         allowed_executables=("ffuf",),
         cpu_limit="1.0",
@@ -314,6 +320,44 @@ SANDBOX_PROFILES: tuple[SandboxProfile, ...] = (
         proxy_via_env=True,
     ),
     SandboxProfile(
+        id="sandbox.fuzzing@v1",
+        description=(
+            "Pinned multi-arch AFL++/Clang libFuzzer toolchain for artifact-native "
+            "networkless local binary campaigns"
+        ),
+        image=(
+            "aflplusplus/aflplusplus@sha256:"
+            "4616a24e6e6d78ee6610c1b05f8719536925e246df0f3a112e0f405e3b97c825"
+        ),
+        allowed_executables=("python3",),
+        cpu_limit="2.0",
+        memory_mb=2048,
+        pids_limit=256,
+        timeout_seconds=900,
+        max_output_bytes=1048576,
+        stall_seconds=0,
+        network_mode="none",
+    ),
+    SandboxProfile(
+        id="sandbox.source-analysis@v1",
+        description=(
+            "Pinned Clang AST parser for bounded networkless C/C++ source and "
+            "patch candidate analysis"
+        ),
+        image=(
+            "aflplusplus/aflplusplus@sha256:"
+            "4616a24e6e6d78ee6610c1b05f8719536925e246df0f3a112e0f405e3b97c825"
+        ),
+        allowed_executables=("python3",),
+        cpu_limit="1.0",
+        memory_mb=1024,
+        pids_limit=128,
+        timeout_seconds=180,
+        max_output_bytes=65536,
+        stall_seconds=0,
+        network_mode="none",
+    ),
+    SandboxProfile(
         id="sandbox.camoufox@v1",
         description="Anti-detect Firefox (camoufox) driven by an inline python "
         "script; the only network path is the scoped proxy",
@@ -384,9 +428,7 @@ def all_profiles() -> tuple[SandboxProfile, ...]:
     from samurai_ai.config import profiles_directory, tools_directory
     from samurai_ai.services.manifests import ManifestStore
 
-    extra = tuple(
-        manifest.profile() for manifest in ManifestStore(tools_directory()).load_all()
-    )
+    extra = tuple(manifest.profile() for manifest in ManifestStore(tools_directory()).load_all())
     return (*SANDBOX_PROFILES, *extra, *load_profile_files(profiles_directory()))
 
 
@@ -440,14 +482,10 @@ class DockerSandboxRunner:
         if any("\x00" in argument for argument in args):
             raise ToolValidationError("sandbox args cannot contain NUL bytes")
 
-    def validate_secret_env(
-        self, profile: SandboxProfile, secret_env: dict[str, str]
-    ) -> None:
+    def validate_secret_env(self, profile: SandboxProfile, secret_env: dict[str, str]) -> None:
         """Secret values stay out of argv: only declared names may be passed."""
         if len(secret_env) > MAX_ENV_NAMES:
-            raise ToolValidationError(
-                f"at most {MAX_ENV_NAMES} secret env variables per run"
-            )
+            raise ToolValidationError(f"at most {MAX_ENV_NAMES} secret env variables per run")
         for name, value in secret_env.items():
             if name not in profile.env_names:
                 raise ToolValidationError(
@@ -457,13 +495,10 @@ class DockerSandboxRunner:
             if not value:
                 raise ToolValidationError(f"secret env variable {name!r} is empty")
             if "\n" in value or "\r" in value:
-                raise ToolValidationError(
-                    f"secret env variable {name!r} must be a single line"
-                )
+                raise ToolValidationError(f"secret env variable {name!r} must be a single line")
             if len(value.encode("utf-8")) > _MAX_SECRET_ENV_BYTES:
                 raise ToolValidationError(
-                    f"secret env variable {name!r} exceeds "
-                    f"{_MAX_SECRET_ENV_BYTES} bytes"
+                    f"secret env variable {name!r} exceeds {_MAX_SECRET_ENV_BYTES} bytes"
                 )
 
     def build_argv(
@@ -477,6 +512,8 @@ class DockerSandboxRunner:
         secret_env: dict[str, str] | None = None,
         hosts: dict[str, str] | None = None,
         network: str | None = None,
+        mounts: tuple[SandboxMount, ...] = (),
+        user: str | None = None,
     ) -> list[str]:
         self.validate_invocation(profile, executable, args)
         mode = network or _forced_network() or profile.network_mode
@@ -484,23 +521,41 @@ class DockerSandboxRunner:
             raise SandboxError(f"unknown network mode {mode!r}")
         if secret_env:
             self.validate_secret_env(profile, secret_env)
+        if user is not None and not re.fullmatch(r"\d{1,7}:\d{1,7}", user):
+            raise ToolValidationError("sandbox user override must be numeric UID:GID")
         argv = [
             DOCKER_EXECUTABLE,
             "run",
             "--rm",
+            "--pull=never",
             # docker only forwards our stdin into the container with -i; the
             # process stdin is always closed, so a tool sees EOF either way.
             "--interactive",
         ]
+        for mount in mounts:
+            if mount.target not in ("/work/input", "/work/output"):
+                raise ToolValidationError(
+                    f"sandbox mount target is not allowlisted: {mount.target!r}"
+                )
+            if (
+                not mount.source.is_absolute()
+                or "\x00" in str(mount.source)
+                or ":" in str(mount.source)
+            ):
+                raise ToolValidationError("sandbox mount source must be an absolute safe path")
+            access = "ro" if mount.read_only else "rw"
+            mount_execution = "exec" if mount.executable else "noexec"
+            argv += [
+                "--volume",
+                f"{mount.source}:{mount.target}:{access},{mount_execution},nosuid",
+            ]
         # an aliased vhost must resolve inside the container too, or the tool
         # gets a name the sandbox DNS does not know
         for name, address in sorted((hosts or {}).items()):
             argv += ["--add-host", f"{name}:{address}"]
         if mode == "scoped":
             if proxy_url is None:
-                raise SandboxError(
-                    f"sandbox profile {profile.id} requires a scoped egress proxy"
-                )
+                raise SandboxError(f"sandbox profile {profile.id} requires a scoped egress proxy")
             argv += [
                 "--add-host",
                 "host.docker.internal:host-gateway",
@@ -523,19 +578,19 @@ class DockerSandboxRunner:
             argv += ["--add-host", "host.docker.internal:host-gateway"]
         for name, value in (env or {}).items():
             argv += ["--env", f"{name}={value}"]
-        for name in (secret_env or {}):
+        for name in secret_env or {}:
             # Value comes from the docker CLI environment, so it stays out of argv.
             argv += ["--env", name]
         argv += [
             "--read-only",
             "--tmpfs",
-            "/tmp:rw,noexec,nosuid",
+            "/tmp:rw,noexec,nosuid,size=64m",
             "--cap-drop",
             "ALL",
             "--security-opt",
             "no-new-privileges",
             "--user",
-            profile.user,
+            profile.user if user is None else user,
             "--cpus",
             profile.cpu_limit,
             "--memory",
@@ -562,11 +617,7 @@ class DockerSandboxRunner:
         except Exception:
             return "unknown"
         signature = self.signature_path.read_text(encoding="utf-8")
-        return (
-            "signed"
-            if verify_profiles(master_key, all_profiles(), signature)
-            else "invalid"
-        )
+        return "signed" if verify_profiles(master_key, all_profiles(), signature) else "invalid"
 
     def verify_allowlist_signature(self) -> str | None:
         """Keep the allowlist signed; re-sign on drift and say so.
@@ -582,8 +633,7 @@ class DockerSandboxRunner:
             return None
         if status == "unknown":
             raise SandboxSignatureError(
-                "sandbox allowlist signature cannot be checked: the vault master "
-                "key is unavailable"
+                "sandbox allowlist signature cannot be checked: the vault master key is unavailable"
             )
         master_key = self.master_key_loader()
         sign_allowlist(self.signature_path, master_key)
@@ -639,7 +689,7 @@ class DockerSandboxRunner:
     async def preflight(self, profile: SandboxProfile) -> str | None:
         notice = self.verify_allowlist_signature()
         if not await self.docker_available():
-            raise SandboxError(
+            raise SandboxUnavailableError(
                 "docker is not available; sandbox.exec requires a running Docker daemon"
             )
         if not await self.image_present(profile.image):
@@ -651,10 +701,9 @@ class DockerSandboxRunner:
                     " — the GHCR belt packages are private, so run "
                     "`docker login ghcr.io` once with a token that has read:packages"
                 )
-            raise SandboxError(
+            raise SandboxUnavailableError(
                 f"sandbox image is not present locally: {profile.image}; "
-                "pull it manually as a trusted operator action (auto-pull is disabled)"
-                + hint
+                "pull it manually as a trusted operator action (auto-pull is disabled)" + hint
             )
         return notice
 
@@ -670,11 +719,22 @@ class DockerSandboxRunner:
         secret_env: dict[str, str] | None = None,
         stdin_data: bytes | None = None,
         network: str | None = None,
+        mounts: tuple[SandboxMount, ...] = (),
+        user: str | None = None,
     ) -> SandboxRunOutcome:
         return asyncio.run(
             self._run(
-                profile, run_id, executable, args, scope, env, secret_env,
-                stdin_data, network,
+                profile,
+                run_id,
+                executable,
+                args,
+                scope,
+                env,
+                secret_env,
+                stdin_data,
+                network,
+                mounts,
+                user,
             )
         )
 
@@ -690,14 +750,25 @@ class DockerSandboxRunner:
         secret_env: dict[str, str] | None = None,
         stdin_data: bytes | None = None,
         network: str | None = None,
+        mounts: tuple[SandboxMount, ...] = (),
+        user: str | None = None,
     ) -> SandboxRunOutcome:
         """Same as `run`, for callers that already own an event loop.
 
         A tunnel or a watcher can then live in the same loop as the process.
         """
         return await self._run(
-            profile, run_id, executable, args, scope, env, secret_env,
-            stdin_data, network,
+            profile,
+            run_id,
+            executable,
+            args,
+            scope,
+            env,
+            secret_env,
+            stdin_data,
+            network,
+            mounts,
+            user,
         )
 
     async def _run(
@@ -711,15 +782,15 @@ class DockerSandboxRunner:
         secret_env: dict[str, str] | None = None,
         stdin_data: bytes | None = None,
         network: str | None = None,
+        mounts: tuple[SandboxMount, ...] = (),
+        user: str | None = None,
     ) -> SandboxRunOutcome:
         proxy: EgressProxy | None = None
         proxy_url: str | None = None
         mode = network or _forced_network() or profile.network_mode
         if mode == "scoped":
             if scope is None:
-                raise SandboxError(
-                    f"sandbox profile {profile.id} requires the operation scope"
-                )
+                raise SandboxError(f"sandbox profile {profile.id} requires the operation scope")
             token = generate_proxy_token()
             proxy = EgressProxy(
                 scope,
@@ -729,8 +800,7 @@ class DockerSandboxRunner:
             )
             _, proxy_port = await proxy.start()
             proxy_url = (
-                f"{profile.proxy_scheme}://samurai:{token}"
-                f"@host.docker.internal:{proxy_port}"
+                f"{profile.proxy_scheme}://samurai:{token}@host.docker.internal:{proxy_port}"
             )
         if proxy_url is not None and profile.proxy_flag is not None:
             args = [*args, profile.proxy_flag, proxy_url]
@@ -744,6 +814,8 @@ class DockerSandboxRunner:
             secret_env,
             hosts=scope.hosts if scope is not None else None,
             network=network,
+            mounts=mounts,
+            user=user,
         )
         await self.preflight(profile)
         # the watcher is per profile: nmap and a browser legitimately go quiet
@@ -824,6 +896,7 @@ __all__ = [
     "installed_profile",
     "DockerSandboxRunner",
     "SandboxRunOutcome",
+    "SandboxMount",
     "get_profile",
     "sign_allowlist",
 ]
