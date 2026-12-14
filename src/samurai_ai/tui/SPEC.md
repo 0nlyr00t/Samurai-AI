@@ -14,6 +14,40 @@ TUI показывает ход управляемой операции и ос�
 риску и продолжению работы. Журнал, доски и модальные экраны — представления
 доменных сервисов; политика и исполнение остаются вне интерфейса.
 
+## Surface coverage
+
+Coverage board и HUD читают CoverageService snapshot, когда у операции есть
+SurfaceGraph. TUI только отображает domain state, причину и bounded
+Observation/EvidenceRef provenance; она не вычисляет applicability, version
+prior или covered totals. Pending, stale, blocked и not-applicable различимы.
+Enter открывает существующий task board, не запускает draft. Для старых операций
+без surface observations сохраняется compatibility projection по scope/plan.
+
+## Hunt ranking
+
+Hypotheses view читает ActionScheduler для всех tasks операции. Порядок и
+recommended intent совпадают с shadow executor; UI не имеет второй scoring formula.
+Для live intents отображаются ordinal EV total и impact/information/cost/risk/
+repeat/staleness components, а не процентная вероятность. Evidence links и bounded
+provenance остаются доступны; score не выполняет open/test/close или tool call.
+
+## Tool retrieval
+
+Chat получает catalog_list/catalog_schema как read-only governed tools. При explicit
+shortlist UI передаёт максимум два дополнительных non-core ToolSpecs; scope, evidence,
+intents, finalization, plan/operator и active experiment controls не исчезают. Full
+и shadow сохраняют идентичные specs. Discovery call создаёт обычный ToolRun, поэтому
+находка не получает execution authority просто из-за возвращённой schema.
+
+## Контекст и prompt cache
+
+Stable system prompt не переписывается каждый round. Operation snapshot содержит
+constraints/frontier/state/goal и bounded persisted Observation tail; последний
+redact-ится и ссылается на store, а не заменяет его. Fold не разрывает tool pairs,
+narrative остаётся unverified, vault secrets удаляются до summary model и brief.
+Cache hit, compaction reasons и calibration читаются из ModelService/PromptMetrics,
+а не из самоприсвоенного verdict. Artifact reads журналируют только IDs.
+
 ## Ориентация и обратная связь
 
 Нижний chrome отвечает на текущий контекст, а не перечисляет все возможности.
@@ -171,6 +205,12 @@ Home показывает адаптивный wordmark (56×6, compact, ASCII �
 состояние видны у composer; submit без модели сохраняет точный draft и открывает
 connect flow до создания domain operation.
 
+## Общая работа и handback
+
+Native graph/finalization tools и JSON orchestrator используют один
+WorkApplicationService. `record_impact` создаёт proposal без points и без
+подтверждённого level; independent validation не делегируется модели.
+
 ## Параллельные операции
 
 Каждая открытая операция имеет собственный runtime: cwd, history, model route,
@@ -324,8 +364,12 @@ run record. Провал раскрывается сам и начинается
 
 Фазы и критерии выхода выводятся из плана и подтверждённых доказательств. Ссылка
 фазы ведёт на связанную задачу или gate, но не продвигает операцию и не создаёт
-работу. На узком терминале текущая фаза и счётчик сохраняются, а второстепенные
-описания отбрасываются.
+работу. `working_phase` использует keywords только как подсказку текущей работы;
+`achieved_phase` меняется только идемпотентным `capability.achieved` с typed
+predicate и resolved EvidenceRefs; `reported_phase` следует finding status.
+Compatibility `current` остаётся working, benchmark читает achieved. Широкий HUD
+показывает achieved/reported при наличии. На узком терминале текущая фаза и
+счётчик сохраняются, а второстепенные описания отбрасываются.
 
 Evidence Rail добавляет к `PhaseView` агрегированные candidate/validated, фактическое
 число artifacts и stale по существующему `_evidence_stale`. Findings не получают
@@ -358,8 +402,12 @@ run, а не его собственные заметки: статус зада
 runs в её окне времени, findings со статусами и evidence ids, привязанные
 артефакты, число отклонённых команд и причина завершения. Модель получает записи
 JSON с id для ссылок; собственные заметки subagent следуют отдельно и помечены
-как непроверенные, недоказанная задача — как lead. Журнал оператора получает
-однострочный gist. При сбое чтения хранилища возвращаются прежние заметки.
+как непроверенные, недоказанная задача — как lead. Добавлены typed outcome,
+EvidenceRefs и observation IDs. Parent повторно разрешает refs; невалидное
+evidence не принимается как proven. `subagent.handback` сохраняет records до
+model message и идемпотентен по child run ID, поэтому stop/callback не создают
+второе завершение. При сбое чтения результат остаётся unavailable/unproven,
+а прежние заметки не выходят за статус unverified.
 
 ## LOOT
 
@@ -370,10 +418,12 @@ Credential и flag в основной вкладке LOOT являются enti
 взаимодействия локализована, findings используют обычный drill-down.
 
 LOOT — это только забранное: credentials из vault и флаги CTF. Уровень доступа
-лутом не является: эвристика по подтверждённым фактам аннотирует строку TARGETS
-(` · level`), отдельных строк LOOT не создаёт и не вводит оператора в
-заблуждение значком добычи. Отдельная attack-map над журналом не дублирует те
-же факты и не занимает основной экран.
+лутом не является: typed current Capability graph аннотирует строку TARGETS
+(` · level`), а legacy keyword projection по подтверждённым фактам применяется
+только к hosts без typed chain. Stale/revoked typed host не получает current level
+из старого free-text fact; последний privilege transition определяет текущий
+уровень. Отдельных строк LOOT уровень не создаёт. Отдельная attack-map над
+журналом не дублирует те же факты и не занимает основной экран.
 
 ## Scope
 
@@ -519,8 +569,12 @@ offensive-run: иначе generic гипотезы и субагент съед�
 
 `domain/evidence.py` задаёт единственное определение «доказано» для обоих
 агентных циклов, `domain/completion.py` — правила финишной черты. Факт
-`confirmed` только при ссылке на завершённый run или привязанный артефакт;
-иначе он `claimed` lead и не закрывает интент как done. Импорт артефакта без
+`confirmed` только при проверяемом run или привязанном артефакте; иначе он
+`claimed` lead и не закрывает интент как done. Positive fact не принимает FAILED
+без ExpectedFailureRule с проверяемым exit/output assertion; negative observation
+может использовать FAILED. Finding validation требует typed source+reproduction
+refs, а post-validation evidence проходит resolver и меняет evidence version.
+Импорт артефакта без
 `source_run_id` — заявление агента; с ним run должен принадлежать операции, быть
 завершённым и упоминать файл в параметрах. Задача закрывается только
 собственными привязанными артефактами или подтверждёнными фактами её графа.

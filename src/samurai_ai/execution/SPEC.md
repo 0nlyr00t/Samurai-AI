@@ -28,12 +28,126 @@ root: ready markers и ControlMaster socket должны быть видны par
 private tmpfs. Остальная файловая система остаётся read-only; host `DISPLAY`
 заменяется собственным Xvfb внутри namespace.
 
+## Stateful WebSession
+
+`web.session` — sequential R3 HTTP adapter над WebSessionService с typed
+open/navigate/click/fill/submit/wait/request/replay/snapshot/close. Начальный
+backend — governed raw HTTP + DOM, без JavaScript rendering или screenshots;
+stateless research.read/search остаются отдельными. Один runtime владеет
+dолгоживущим service, а per-session async/thread-safe lock сериализует blocking
+requests. Rate/request budgets ограничены.
+
+Named auth contexts разделяют cookies, credentials, DOM и fills. Redirect observer
+обновляет cookies и пересчитывает Cookie для следующего origin, удаляя её при
+смене host. Navigation, redirect, form action и parsed subresources проверяют
+scope до соответствующего request. Request/response каждой redirect/final
+ступени поступают в TrafficService через общий boundary; оба bodies redact-ятся.
+Open credentials и fill values требуют точный vault placeholder до resolution.
+DOM/text, links, forms, artifacts и reports redact-ят credentials/cookies.
+
+RequestTemplate versioned/redacted; secret-bearing template требует новый explicit
+request вместо replay с потерянным секретом. Optional expected template_version
+отклоняет replay после замены template. Open сохраняет bounded identity_id для
+auth-role matrix; cookies/credentials остаются boundary-only. State-changing POST после
+UNOBSERVED сохраняет sticky fingerprint и не повторяется. Close очищает
+cookies/credentials/DOM/templates и backend authority. Migration 39 хранит только
+inspection metadata/status; restart не восстанавливает cookies или authority по
+session ID, persisted OPEN становится EXPIRED при попытке использования.
+
+WebSession request templates также сохраняют bounded non-managed headers и исходный
+request URL, а не только final redirect URL. Sensitive headers требуют vault
+placeholder до resolution и redact-ятся в template/result evidence; Cookie, Host,
+Content-Length и hop-by-hop headers закрыты. Cross-origin redirect очищает custom
+headers вместе с несовместимыми cookies, а max_redirects остаётся bounded. Sticky
+UNKNOWN для state-changing requests игнорирует header cosmetics, поэтому смена
+header не разрешает повтор того же method/URL/body.
+
+## Parameter/API fuzzing
+
+`api.fuzz` — sequential R3 orchestration adapter с closed plan/run/status schema.
+Он принимает saved template и optional artifact IDs, но не host paths или
+самостоятельный network target. Outer run не выполняет скрытый HTTP: FuzzingService
+создаёт отдельные governed WebSession ToolRuns с собственным approval и intent/task
+attribution. OpenAPI 3 JSON и GraphQL introspection/query extraction детерминированы;
+unsupported schemas и GraphQL mutations fail-closed. Generic state-changing POST
+tребует explicit opt-in, но не расширяет read-only WP10 verifier.
+
+Каждый candidate Observation содержит cluster и versioned request/control/run/traffic
+handoff. Он остаётся source claim, не finding/impact. Campaign artifact и stdout
+не содержат raw response corpus; полное доказательство остаётся в inner runs.
+
+## Local binary fuzzing
+
+`binary.fuzz` — sequential R3 networkless adapter с closed build/run/resume/minimize/
+reproduce/status actions. Все source/harness/seed входы — immutable FILE artifacts,
+не host paths или произвольные engine args. Pinned `sandbox.fuzzing@v1` содержит
+AFL++ и Clang libFuzzer, принимает только fixed Python drivers и имеет CPU/RAM/PID/
+time/output limits. Docker использует `--pull=never`; preflight проходит до campaign
+creation. Trusted per-invocation UID/GID соответствует private workspace ownership
+(для root-host — explicit 65534 chown), без world-readable operation data. Writable
+output имеет live file/byte quota с kill process group при overflow, `/tmp` ограничен
+64 MiB. `/work/input` read-only/noexec, `/work/output` controlled, а exec
+включается только там, где сохранённый instrumented build должен выполняться.
+
+Build обязателен и имеет fingerprint из source SHA, engine, profile и image. Run
+сохраняет deterministic corpus snapshot, coverage summary и raw crash inputs.
+Minimize и clean reproduce — отдельные ToolRuns; reproduce использует fresh workspace
+без corpus и требует structured signal или sanitizer при nonzero target. Generic
+nonzero, clean exit, timeout и missing/truncated/ambiguous stack не дают REPRODUCED.
+Crash groups нормализуют application frames, addresses и workspace paths, сохраняя
+каждый raw/minimized artifact. Shared multi-crash или overflow log не атрибутируется
+одному input. Только successful outer Docker result может завершить job или replay;
+inner timeout/quota остаются inconclusive. После commit artifacts/Observations
+controlled input/output удаляются, manifests и immutable evidence сохраняются.
+Tool передаёт candidates и EvidenceRefs, но не создаёт finding, impact или exploit.
+
+## Source taint and patch reachability
+
+`source.analyze` — sequential read-only R1 adapter для operation-owned C/C++
+sources и optional unified diff. Logical paths служат только controlled staging и
+сопоставлению ranges; host paths и model-provided compiler argv запрещены. Fixed
+Clang AST driver работает в pinned networkless sandbox без stall watchdog, но с
+hard timeout и 16 MiB AST limit на translation unit. Process/result truncation,
+syntax failure и malformed patch не создают positive candidates; stall и hard
+timeout остаются TIMEOUT/UNOBSERVED.
+
+Ranges вычисляются из Clang offsets и фактических source bytes и повторно
+проверяются adapter. Call graph использует referenced declaration identity и
+previousDecl aliases, а не bare names. Только direct terminal DeclRef или
+nonvirtual MemberExpr образуют edge; comma/conditional/function-pointer,
+ambiguous и unresolved external calls не участвуют в reachability. Changed-path
+memoization сохраняет changed/unchanged contexts и предпочитает путь с patch
+evidence. Unified diff сверяет declared/body counts; empty new-side hunks не
+помечают функции changed. Patch guard words остаются text metadata.
+
+Analyzer выдаёт только static/reachable candidates. Reachable status требует
+entrypoint taint и changed function на доказанном call path. Result и text-only
+patch report — immutable ProducedArtifacts; Observations имеют kind CANDIDATE и
+result provenance. Falsifiable reproduction drafts не открывают intents и не
+вызывают WP07/WP09/WP10/WP19 автоматически.
+
 ## Outcomes
 
 Команда имеет `RUNNING/SUCCEEDED/FAILED/CANCELLED/UNKNOWN` и external outcome
-`OBSERVED/UNOBSERVED`. Timeout или потеря transport без наблюдаемого remote verdict
-дают `UNKNOWN + UNOBSERVED`, а не ordinary failure. `retry` после UNKNOWN запрещён
-до reconciliation; reconnect помечает активные команды UNKNOWN и не делает replay.
+`NOT_ATTEMPTED/OBSERVED/UNOBSERVED`. Preflight/scope refusal не совершает external
+attempt. Локальный watchdog даёт `TIMEOUT + UNOBSERVED`; явная потеря remote
+verdict — `UNKNOWN + UNOBSERVED`, а не ordinary failure. Неизменённый `retry`
+после TIMEOUT или UNKNOWN запрещён до reconciliation; reconnect помечает активные
+команды UNKNOWN и не делает replay.
+
+Terminal tool events и `ToolRun` сохраняют `failure_class`, bounded
+`failure_detail_redacted`, `external_outcome` и `recovery_action`. Класс создаётся
+на adapter boundary из typed exception/status, а не из свободного текста. Набор:
+scope, policy, validation, tool_missing, target_unreachable, dns, timeout,
+transport_unknown, auth, rate_limit, waf, parser, provider, budget, internal.
+Unknown exception становится internal. Наблюдаемый nonzero exit без typed причины
+сохраняет `failure_class=null`; старые/повреждённые records читаются как
+`legacy_unclassified`, без retrospective догадок. Detail подвергается secret и
+absolute-path redaction до журнала и model feedback.
+
+Recovery — рекомендация, а не разрешение на повтор: transport_unknown требует
+reconcile, timeout — изменить bound/узкость вызова, scope — отдельного scope
+решения. Эти подсказки не обходят sticky UNKNOWN/TIMEOUT guard или approvals.
 
 `CANCELLED + UNOBSERVED` означает, что локальный процесс остановлен, но remote
 outcome не подтверждён; retry после него тоже запрещён до reconciliation.
@@ -46,6 +160,42 @@ outcome не подтверждён; retry после него тоже запр
 
 RPC `RunRegistry` сохраняет verdict work callback: `PARTIAL` и `FAILED` становятся
 `partial` и `failed`, а не daemon-level `done`; отсутствие verdict остаётся `done`.
+
+Terminal `ToolResult` содержит IDs своих immutable observations. Адаптер может
+вернуть структурированные ObservationDraft для host/service/endpoint/version/
+research; shell без такого structured output получает generic observation.
+Raw output остаётся в source-run-bound artifact, а observation value проходит
+redaction. Тип не выводится из свободного текста ошибки. Observation recording
+происходит после terminal run commit, чтобы сбой памяти не стёр доказательство
+уже совершённого внешнего действия.
+
+## Artifact-native exploit pipeline
+
+`exploit.analyze/build/run` v2 принимают только artifact IDs. Store проверяет
+operation ownership, bounded immutable path и SHA-256; host path, source и script
+не являются параметрами запуска. `exploit.run` требует FILE artifact с typed build
+provenance и terminal successful `exploit.build`, поэтому rebuild и handoff
+работают после restart. Операторский artifact import остаётся входом source/binary,
+но не может подменить governed build output.
+
+Каждый job имеет durable workspace с manifest и единственными `/work/input` и
+`/work/output`. Analyze/build используют network=none и noexec mounts; run получает
+отдельный executable output и R3 approval. Pinned image digest, tool/compiler
+versions, source/output hashes и build/run IDs входят в Artifact.metadata и JSON
+manifest. Дополнительные binary/text outputs возвращаются как ProducedArtifact,
+но регистрирует их ToolExecutionService с source run/task/finding ownership —
+adapter не пишет evidence store напрямую. Reads и output collection ограничены;
+symlinks и неалфавитные/опасные extensions не становятся путями evidence.
+
+Run сохраняет stdout/stderr, collected outputs, egress и OBSERVED/UNOBSERVED.
+Одинаковый run после TIMEOUT/UNKNOWN отклоняется до approval/preflight/spawn.
+Manifest выдаёт source RUN + reproduction ARTIFACT + supporting build refs;
+`ExploitArtifactStore.handoff` повторно проверяет их, но verdict принадлежит
+независимому EvidenceResolver/WorkApplicationService. Exit 0 остаётся UNPROVEN.
+`exploit.cleanup` проверяет finding ownership и terminal owner до удаления,
+удаляет только input/output и добавляет cleanup evidence; immutable artifacts и
+job manifest сохраняются. Как и прежде, scoped tunnel/proxy фиксирует свой egress,
+но не является утверждением об аудите произвольных raw sockets approved payload.
 
 ## Shell filesystem
 
@@ -106,6 +256,23 @@ JSON request и ждёт результат, не открывая новый de
 web-ресурсов, координатный GUI остаётся fallback. `force_native=True` означает,
 что Docker belt не содержит RDP display tooling и не выдаётся за поддерживаемый.
 
+## Structured security output
+
+`execution/parsers.py` — closed deterministic registry versioned schemas для
+nmap, nuclei, ffuf, httpx, dnsx, subfinder, WPScan, Shodan/Censys и research.
+Parser не вызывает model/embedding и не принимает caller-defined schema. Он
+возвращает typed ObservationDraft, issues, extraction metrics и bounded asset
+correlation groups. Unsupported schema/version — PARSER failure; malformed
+records не получают выдуманные поля; truncated/timed-out input не создаёт typed
+observations. Nuclei/WPScan используют ObservationKind.CANDIDATE и confidence
+source claim, а не finding status.
+
+Security adapters и ManifestTool сохраняют полный parser input как source-run
+ProducedArtifact с parser metadata. Small output сохраняет existing raw view;
+big output отдаёт модели только bounded summary/digest и ссылку на artifact.
+ObservationService привязывает первый raw artifact к каждому typed draft.
+Shodan/Censys tabular text распознаётся отдельно, без version guesses из banner.
+
 ## Web research OPSEC
 
 `research.read/search` принимают только закрытый `user_agent_profile`:
@@ -121,6 +288,62 @@ WAF-сигнал, а 429 или явный IP-block маркер — лишь п
 VPN/proxy меняется вручную вне агента. В never/headless направление становится
 `blocked/ip_block_operator_required`, а не продолжается молча.
 
+`research.lookup` — отдельный sequential R2 adapter для queued product/version
+requests. Он принимает request ID и source enum, но не caller URL или target.
+Closed registry выбирает CVE/GHSA/OSV/KEV/Exploit-DB/web endpoint; источники
+используют HttpEgressBroker с source-scoped DNS/TLS/redirect checks и byte budget.
+Query исключает asset identity, а KEV фильтрует публичный catalog локально.
+Fresh per-source SQLite cache обслуживается без adapter/model call. Offline
+исключение из internet-denial относится только к этому adapter: cache miss/stale
+возвращаются до вызова source, поэтому network authority не появляется.
+
+Внешний текст sanitize-ится PromptInjectionScanner до cache и Observations.
+Tool output содержит hypothesis/context drafts с machine citations и source-bound
+traffic для fresh network response; cache hit не подделывает новый traffic.
+Adapter не создаёт findings и не получает exploit/state-changing capability.
+
+## Stage-based tool retrieval
+
+`ToolRetrievalService` вычисляет versioned `stage-capability-v1` projection для
+execution definitions и chat specs. Stage, specialization, SurfaceGraph asset kinds,
+auth и offline определяют recommended shortlist; default full сохраняет все schemas,
+shadow меняет только telemetry. Explicit `agent.tool_retrieval=shortlist` ограничивает
+prompt, но не registry, scope, approvals или invoke authority. Core evidence,
+intents, finalization, scope, plan/operator и discovery всегда включены, даже сверх
+лимита дополнительных tools. Privileged remote/admin требует auth evidence; offline
+shortlist исключает network tools, а full diagnostic остаётся доступен.
+
+R0 local `catalog.list` и `catalog.schema` — полный discovery fallback. Первый
+фильтрует registered capabilities и bounded list, второй возвращает versioned schema
+по ID. Trusted registry передаётся execution injection; discovery не выполняет найденный
+tool. Каждый retrieval snapshot заново читает SurfaceGraph revisions и журналирует
+IDs, reasons, fingerprint, full/recommended/actual schema chars и savings без targets
+или secrets. Это char estimates, не выдуманные provider token measurements. При
+сильном context trim orchestrator сохраняет discovery-only catalog.
+
+## Safe scheduling и model reservations
+
+`ExecutionScheduler` принимает bounded jobs с dependencies, read_only,
+execution_mode, risk и typed hashed target/tool/session/asset/provider keys.
+Только R0/R1 read-only parallel jobs разделяют batch; sequential/stateful/risky
+получают barrier. Global/resource concurrency и min-interval backpressure
+ограничены, results сохраняют исходный порядок. Stop не запускает новые jobs;
+started UNKNOWN не replay-ится. Chat, orchestrator и swarm используют этот
+scheduler; unsafe shell не считается read-only по свободному тексту, а swarm
+read-only members проходят существующий read_only_only gate.
+
+Model.call дополнительно хранит request bytes, tool schema chars, rough token estimate
+и provider actual/cached tokens. Reservation upper bound использует тот же request-size
+helper. Эти данные поддерживают PromptTelemetryService, но не меняют model verdict.
+
+Migration 41 хранит model_budget_reservations. Каждый provider attempt атомарно
+проверяет recorded usage + active/UNKNOWN reservations + conservative request
+upper bound в BEGIN IMMEDIATE. Success settlement и model.call записываются одной
+transaction; NOT_ATTEMPTED release освобождает budget, UNOBSERVED/stale UNKNOWN
+сохраняют conservative reserved usage. Token upper bound — request bytes + output
+cap; unknown tariff при cost budget отклоняется. Повторный settle/release
+идемпотентен, crash recovery не превращает UNKNOWN в свободный budget.
+
 ## Agent execution
 
 `execution_mode` различает independent read-only batches и stateful/destructive
@@ -135,10 +358,19 @@ result и продолжает тот же turn с фактическим status
 background tools аналогично дожидаются результатов и drain перед terminal verdict;
 cancelled parked future оставляет `cancelled + outcome unobserved`, а не пустую очередь.
 
+ToolRun может нести validated intent_id для общего scheduler. Единственный
+RUNNING intent связывает JSON и native model-initiated calls; неоднозначный intent
+не угадывается. Budget/ownership refusal происходит до approval и adapter invoke.
+
 Run завершается только после recovery/closing и проверки task/evidence. `repair_interrupted`
 не выполняет tools: он либо подтверждает уже достигнутый task, либо завершает run
 как interrupted с причиной и предлагает новый run. Subagent получает результат,
 но не privileged `admin/sessions/c2` execution; эти вызовы принадлежат родителю.
+
+Task routing меняет только model candidates на ModelService boundary и не меняет
+agent command authority. Orchestrator передаёт typed planning/mechanical kind,
+reviewer — verification. Independent verification route fail-closed и не становится
+finding/capability verdict при provider failure.
 
 `CircuitBreakerOpenError` не становится model-correctable command rejection:
 orchestrator прекращает run с typed `process circuit open` причиной вместо нового
