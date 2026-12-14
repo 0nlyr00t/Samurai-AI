@@ -8,7 +8,7 @@ import urllib.parse
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from samurai_ai.domain.execution import ToolExecutionError
+from samurai_ai.domain.execution import ExternalOutcome, FailureClass, ToolExecutionError
 
 #: `<namespace>.<name>@v<N>`: the core uses the `sandbox` namespace, a plugin
 #: profile carries the plugin's own namespace.
@@ -39,12 +39,19 @@ class SandboxError(ToolExecutionError):
     pass
 
 
+class SandboxUnavailableError(SandboxError):
+    failure_class = FailureClass.TOOL_MISSING
+    external_outcome = ExternalOutcome.NOT_ATTEMPTED
+
+
 class SandboxProfileError(SandboxError):
-    pass
+    failure_class = FailureClass.VALIDATION
+    external_outcome = ExternalOutcome.NOT_ATTEMPTED
 
 
 class SandboxSignatureError(SandboxError):
-    pass
+    failure_class = FailureClass.POLICY
+    external_outcome = ExternalOutcome.NOT_ATTEMPTED
 
 
 class SandboxProfile(BaseModel):
