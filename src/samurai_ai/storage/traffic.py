@@ -15,8 +15,9 @@ class TrafficRepository:
                 """
                 INSERT INTO traffic_pairs(
                     id, operation_id, method, url, status, request_body,
-                    response_body, truncated, sha256, created_by, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    response_body, truncated, sha256, created_by, source_run_id,
+                    created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     pair.id,
@@ -29,6 +30,7 @@ class TrafficRepository:
                     int(pair.truncated),
                     pair.sha256,
                     pair.created_by,
+                    pair.source_run_id,
                     pair.created_at.isoformat(),
                 ),
             )
@@ -110,5 +112,6 @@ def _pair(row: object) -> TrafficPair:
         truncated=bool(data["truncated"]),
         sha256=data["sha256"],
         created_by=data["created_by"],
+        source_run_id=data["source_run_id"],
         created_at=data["created_at"],
     )

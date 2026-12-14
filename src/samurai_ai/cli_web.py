@@ -13,13 +13,17 @@ import secrets
 import sys
 import time
 import webbrowser
-from pathlib import Path
 from typing import Any
 
+from samurai_ai.domain.reports import ReportError
 from samurai_ai.web.server import Surface
 
-REPORT_MEDIA = {"pdf": "application/pdf", "html": "text/html; charset=utf-8",
-                "json": "application/json", "md": "text/markdown; charset=utf-8"}
+REPORT_MEDIA = {
+    "pdf": "application/pdf",
+    "html": "text/html; charset=utf-8",
+    "json": "application/json",
+    "markdown": "text/markdown; charset=utf-8",
+}
 
 
 def register_web_commands(
@@ -44,6 +48,7 @@ class _Services:
         self.operations = services[0]
         self.kernel = services[1]
         self.report_repository = services[10].reports
+        self.report_service = services[10]
 
     def operation(self) -> dict[str, Any]:
         operation = self.operations.get(self.operation_id)
@@ -97,25 +102,40 @@ class _Services:
         ]
 
     def reports(self) -> list[dict[str, Any]]:
-        return [
-            {
+        result: list[dict[str, Any]] = []
+        for report in self.report_repository.list_reports(self.operation_id):
+            status = "legacy"
+            signed = False
+            if report.document_id is not None:
+                try:
+                    projection = self.report_service.document_status(
+                        self.operation_id, report.document_id
+                    )
+                    status = str(projection["status"])
+                    signed = bool(projection["signed"])
+                except (ReportError, LookupError):
+                    status = "stale"
+            result.append({
                 "id": report.id,
                 "format": report.format.value,
                 "size_bytes": report.size_bytes,
-            }
-            for report in self.report_repository.list_reports(self.operation_id)
-        ]
+                "document_status": status,
+                "signed": signed,
+            })
+        return result
 
     def report_file(self, report_id: str) -> tuple[str, bytes] | None:
         report = self.report_repository.get_report(report_id)
         if report is None or report.operation_id != self.operation_id:
             return None
-        root = self.report_repository.report_root
-        path = root / self.operation_id / Path(report.path).name
-        if not path.exists():
+        try:
+            report, data = self.report_service.read_signed_report(report_id)
+        except (ReportError, LookupError, OSError):
+            return None
+        if report.operation_id != self.operation_id:
             return None
         media = REPORT_MEDIA.get(report.format.value, "application/octet-stream")
-        return media, path.read_bytes()
+        return media, data
 
 
 def handle_web_command(args: argparse.Namespace, services: tuple[Any, ...]) -> int | None:

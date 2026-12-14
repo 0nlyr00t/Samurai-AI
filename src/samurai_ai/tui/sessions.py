@@ -17,6 +17,7 @@ from uuid import uuid4
 from samurai_ai.agents.blackboard import Blackboard
 from samurai_ai.agents.provider import Message
 from samurai_ai.domain.agents import AgentError, AgentPlanError, AgentRun, AgentRunStatus
+from samurai_ai.domain.evidence import EvidenceResolutionError
 from samurai_ai.domain.execution import SecretRedactor
 from samurai_ai.domain.kernel import (
     PlanTask,
@@ -25,10 +26,12 @@ from samurai_ai.domain.kernel import (
     TaskOutcomeKind,
     TaskStatus,
 )
+from samurai_ai.domain.operations import OperationEvent
 from samurai_ai.domain.subagent_report import SubagentReport, build_report
 from samurai_ai.domain.swarm import AgentSpecialization
 from samurai_ai.domain.workload import is_document_objective
 from samurai_ai.execution import CircuitBreakerOpenError
+from samurai_ai.services.evidence import EvidenceResolver
 
 #: A subagent hands back what it learned, not a transcript.
 _SPAWN_MAX_NOTES = 8
@@ -238,6 +241,7 @@ class SessionController:
                 spawn,
                 summary or self.translator.t("subagent.no-notes", run=run.id),
                 status=run.status.value,
+                report=report,
             )
         self._refresh_chrome()
 
@@ -271,6 +275,9 @@ class SessionController:
                 tool_runs=self.execution.list_runs(operation_id),
                 findings={f.id: f for f in repository.list_findings(operation_id)},
                 artifacts=repository.list_artifacts(operation_id),
+                observations=self.execution.observations.repository.for_operation(
+                    operation_id
+                ),
                 events=[(event.event_type, event.payload) for event in events],
                 notes=Blackboard.from_events(events).visible_for(run.id),
             )
@@ -294,12 +301,60 @@ class SessionController:
             )[:_SPAWN_MAX_CHARS]
         return SecretRedactor().redact(text).text
 
-    def _hand_back(self, spawn: _Spawn, text: str, status: str = "none") -> None:
-        """Feed the outcome back to the chat model; it runs on a later call."""
+    def _hand_back(
+        self,
+        spawn: _Spawn,
+        text: str,
+        status: str = "none",
+        report: SubagentReport | None = None,
+    ) -> None:
+        """Journal one checked child result before exposing it to the parent."""
+        evidence_valid = True
+        if report is not None and self.operation is not None:
+            resolver = EvidenceResolver(self.service, self.kernel)
+            for ref in report.evidence_refs:
+                try:
+                    resolver.resolve(
+                        ref, operation_id=self.operation.id, positive=False
+                    )
+                except EvidenceResolutionError:
+                    evidence_valid = False
+                    break
+        if self.operation is not None and spawn.run_id:
+            events = self.service.repository.events(self.operation.id)
+            if any(
+                event.event_type == "subagent.handback"
+                and event.payload.get("run_id") == spawn.run_id
+                for event in events
+            ):
+                return
+            records = report.records() if report is not None else {}
+            self.service.repository.append_event(
+                OperationEvent(
+                    operation_id=self.operation.id,
+                    event_type="subagent.handback",
+                    payload={
+                        "run_id": spawn.run_id,
+                        "task_id": spawn.task_id,
+                        "status": status,
+                        "outcome": (
+                            report.outcome.value if report is not None else "unavailable"
+                        ),
+                        "proven": bool(report.proven and evidence_valid)
+                        if report is not None
+                        else False,
+                        "evidence_valid": evidence_valid,
+                        "evidence_refs": records.get("evidence_refs", []),
+                        "observation_ids": records.get("observation_ids", []),
+                        "records": records,
+                    },
+                )
+            )
+        warning = "" if evidence_valid else "[evidence invalid: child verdict not accepted]\n"
         message = Message(
             role="user",
             content=f"[tool agent_spawn result run={spawn.run_id} task={spawn.task_id} "
-            f"status={status}]\n{text}",
+            f"status={status}]\n{warning}{text}",
         )
         self._remember(message)
         ready = getattr(self, "_subagent_result_ready", None)

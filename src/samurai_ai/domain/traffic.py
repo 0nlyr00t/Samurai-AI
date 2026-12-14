@@ -55,6 +55,7 @@ class TrafficPair(BaseModel):
     truncated: bool = False
     sha256: str = Field(min_length=64, max_length=64)
     created_by: str = "agent"
+    source_run_id: str | None = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
 

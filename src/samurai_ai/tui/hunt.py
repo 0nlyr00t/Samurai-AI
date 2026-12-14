@@ -10,7 +10,6 @@ Nothing here decides anything: it counts statuses the kernel already holds.
 
 from __future__ import annotations
 
-import re
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -18,6 +17,7 @@ from rich.text import Text
 
 from samurai_ai.domain.graph import NodeKind, NodeState
 from samurai_ai.domain.kernel import Finding, FindingStatus
+from samurai_ai.domain.scheduling import RankedAction, legacy_hypothesis_score
 from samurai_ai.tui.journal import entity_span
 from samurai_ai.tui.todo import ordered_todo
 
@@ -89,15 +89,6 @@ def ranked(findings: list[Finding]) -> list[Finding]:
     )[:FINDINGS_LIMIT]
 
 
-#: evidence-free priors by hypothesis class, strongest first
-_PRIOR: tuple[tuple[float, tuple[str, ...]], ...] = (
-    (0.85, ("ssti", "rce", "sql", "injec", "инъекц", "forg", "поддел", "auth bypass", "обход")),
-    (0.65, ("upload", "загрузк", "traversal", "idor", "template", "ssrf", "xxe", "deserial")),
-    (0.45, ("default", "дефолт", "weak", "brute", "брут", "spray", "перебор")),
-    (0.25, ("misconfig", "конфиг", "exposure", "утечк", "leak", "debug")),
-)
-
-
 def _age_of(node: Any) -> str:
     """How long the hypothesis has been open, coarse enough to scan."""
     created = getattr(node, "created_at", None)
@@ -111,23 +102,8 @@ def _age_of(node: Any) -> str:
 
 
 def hypothesis_score(title: str, facts: list[str]) -> float:
-    """Probability that a hypothesis pays off: class prior × evidence so far.
-
-    Every confirmed fact that shares a content word with the title adds weight;
-    the score drives board order and the «most probable first» rule.
-    """
-    lowered = title.lower()
-    prior = next(
-        (score for score, markers in _PRIOR if any(m in lowered for m in markers)),
-        0.15,
-    )
-    words = {w for w in re.findall(r"[a-zа-я0-9]{5,}", lowered)}
-    boost = 0.0
-    for fact in facts:
-        fact_words = set(re.findall(r"[a-zа-я0-9]{5,}", fact.lower()))
-        if words & fact_words:
-            boost += 0.1
-    return min(0.99, prior + min(boost, 0.5))
+    """Compatibility view of the old ordinal prior, not a probability."""
+    return legacy_hypothesis_score(title, facts)
 
 
 class HuntController:
@@ -137,6 +113,7 @@ class HuntController:
         operation: Any
         kernel: Any
         graph: Any
+        execution: Any
         translator: Any
 
         def paint(self, token: str) -> str: ...
@@ -207,14 +184,16 @@ class HuntController:
         lines.append(
             Text(self.translator.t("hunt.title-hypotheses"), style=self.paint("bold $accent"))
         )
-        for row in self._hypothesis_rows():
+        rows = self._hypothesis_rows()
+        for row in rows:
             line = Text()
             for part in row:
                 line.append_text(part)
             lines.append(line)
-        if not self._hypothesis_rows():
-            lines.append(Text(self.translator.t("hunt.no-hypotheses"),
-                              style=self.paint("dim text-faint")))
+        if not rows:
+            lines.append(
+                Text(self.translator.t("hunt.no-hypotheses"), style=self.paint("dim text-faint"))
+            )
         lines.append(Text())
         lines.append(
             Text(
@@ -256,7 +235,6 @@ class HuntController:
             for node in nodes
             if node.kind is NodeKind.FACT and node.state is NodeState.CONFIRMED
         ]
-        fact_texts = [str(node.payload.get("summary") or node.text()) for node in facts]
         intents = [node for node in nodes if node.kind is NodeKind.INTENT]
         live = {"running", "open"}
 
@@ -267,20 +245,27 @@ class HuntController:
                 else len(self._HYPOTHESIS_ORDER)
             )
 
+        by_intent = {}
+        for task_id in sorted({intent.task_id for intent in intents}):
+            snapshot = self.execution.action_scheduler.rank(self.operation.id, task_id)
+            by_intent.update({action.intent_id: action for action in snapshot.actions})
         intents.sort(
             key=lambda node: (
                 0 if node.state.value in live else 1,
-                -hypothesis_score(node.text(), fact_texts)
-                if node.state.value in live
+                -by_intent[node.id].score.total
+                if node.id in by_intent and node.state.value in live
                 else order_index(node),
+                node.id,
             )
         )
         rows: list[list[Text]] = []
         for node in intents[:12]:
-            rows.append(self._hypothesis_line(node, facts))
+            rows.append(self._hypothesis_line(node, facts, by_intent.get(node.id)))
         return rows
 
-    def _hypothesis_line(self, node: Any, facts: list[Any]) -> list[Text]:
+    def _hypothesis_line(
+        self, node: Any, facts: list[Any], ranked: RankedAction | None = None
+    ) -> list[Text]:
         """One hypothesis: mark, title, evidence counts, plan and age."""
         support, refute = self._evidence_for(node, facts)
         mark = self._HYPOTHESIS_MARKS.get(node.state.value, "?")
@@ -292,14 +277,25 @@ class HuntController:
         ]
         if quality is not None:
             line.append(Text(f"  {self.translator.t(quality[1])}", style=self.paint(quality[2])))
-        if support or refute:
+        if ranked is not None:
+            score = ranked.score
             line.append(
-                Text(f"  +{support}/−{refute}", style=self.paint("dim text-dim"))
+                Text(
+                    f"  EV {score.total:+.2f} "
+                    f"(impact={score.impact:.2f} info={score.information_gain:.2f} "
+                    f"cost={score.model_cost + score.tool_cost + score.time_cost:.2f} "
+                    f"risk={score.risk:.2f} repeat={score.repetition_penalty:.2f} "
+                    f"stale={score.staleness_penalty:.2f})",
+                    style=self.paint("dim text-dim"),
+                )
             )
+        if support or refute:
+            line.append(Text(f"  +{support}/−{refute}", style=self.paint("dim text-dim")))
             for fact in self._evidence_links(node, facts)[:3]:
                 line.append(Text(" "))
-                line.append(entity_span(fact[0][:6], "node", fact[1],
-                                       base_style=self.paint("dim text-dim")))
+                line.append(
+                    entity_span(fact[0][:6], "node", fact[1], base_style=self.paint("dim text-dim"))
+                )
         next_test = str(node.payload.get("next_test") or "")
         if next_test:
             line.append(Text(f"  → {next_test}", style=self.paint("dim text-dim")))
@@ -316,10 +312,7 @@ class HuntController:
                 )
             )
         outcome = str(
-            node.payload.get("outcome")
-            or node.blocked_reason
-            or node.payload.get("reason")
-            or ""
+            node.payload.get("outcome") or node.blocked_reason or node.payload.get("reason") or ""
         )
         if outcome and not live:
             line.append(Text(f"  — {outcome}", style=self.paint("dim text-dim")))

@@ -3,32 +3,47 @@ from __future__ import annotations
 import hashlib
 import html
 import json
-import shutil
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 from samurai_ai.domain.execution import SecretRedactor
 from samurai_ai.domain.kernel import ArtifactKind, Finding, FindingStatus
-from samurai_ai.domain.operations import Operation, OperationEvent, OperationStatus
+from samurai_ai.domain.operations import Operation, OperationEvent, OperationMode, OperationStatus
 from samurai_ai.domain.playbooks import AssetLedgerEntry, scope_target_for_asset
 from samurai_ai.domain.reports import (
     BountyReport,
     ManifestFile,
+    ReportDocument,
     ReportFormat,
     ReportManifest,
     ReportNotFoundError,
     ReportScopeViolationError,
+    ReportSignoff,
     ReportStateError,
 )
 from samurai_ai.execution.pdf import PdfPrinter
 from samurai_ai.services.impact import ImpactService
 from samurai_ai.services.kernel import KernelService
+from samurai_ai.services.killchain import KillchainService
 from samurai_ai.services.operations import OperationService
 from samurai_ai.services.playbooks import PlaybookService
+from samurai_ai.services.redaction import redact_json_value
+from samurai_ai.services.report_exports import ReportExportService
+from samurai_ai.services.reporting import ReportComposer
 from samurai_ai.services.vault import VaultService
 from samurai_ai.storage.reports import ReportRepository
 
 _ALLOWED_STATUSES = (OperationStatus.VERIFICATION, OperationStatus.REPORTING)
+
+
+def _report_operation(operation: object) -> dict[str, Any]:
+    """Stable operation metadata: lifecycle status/version/timestamps are noise."""
+    data: dict[str, Any] = dict(operation.model_dump(mode="json"))  # type: ignore[attr-defined]
+    for key in ("status", "version", "updated_at", "created_at"):
+        data.pop(key, None)
+    return data
 
 
 class ReportService:
@@ -40,6 +55,7 @@ class ReportService:
         reports: ReportRepository,
         vault: VaultService | None = None,
         impact: ImpactService | None = None,
+        capabilities: KillchainService | None = None,
         pdf: PdfPrinter | None = None,
     ) -> None:
         self.operations = operations
@@ -48,6 +64,7 @@ class ReportService:
         self.reports = reports
         self.vault = vault
         self.impact = impact
+        self.capabilities = capabilities or KillchainService(operations, kernel)
         self._pdf = pdf
 
     @property
@@ -77,13 +94,51 @@ class ReportService:
                 f"operation {operation_id} is in {operation.status.value}; "
                 "reports can be generated in verification or reporting"
             )
-        findings = self.kernel.kernel.list_findings(
-            operation_id, status=FindingStatus.VALIDATED
-        )
+        findings = [
+            finding
+            for finding in self.kernel.kernel.list_findings(operation_id)
+            if finding.status in (
+                FindingStatus.VALIDATED,
+                FindingStatus.REPORTED,
+                FindingStatus.FIXED,
+            )
+        ]
         if not findings:
             raise ReportStateError(
                 f"operation {operation_id} has no validated findings to report"
             )
+        if evidence_version is not None:
+            current = max(finding.evidence_version for finding in findings)
+            if current != evidence_version:
+                raise ReportStateError(
+                    f"evidence moved: report was written against version "
+                    f"{evidence_version}, current is {current} — re-read and regenerate"
+                )
+        assets = self.playbooks.list_assets(operation_id)
+        capability_chain = self._capability_chain(operation_id)
+        self._check_report_scope(operation, findings, assets, capability_chain)
+
+        document = ReportComposer(
+            self.operations,
+            self.kernel,
+            self.playbooks,
+            impact=self.impact,
+            capabilities=self.capabilities,
+            vault=self.vault,
+        ).compose(
+            operation_id,
+            title=f"Bug Bounty Report: {operation.name}",
+            created_by=created_by,
+            sections=self._sections_for_operation(operation_id),
+        )
+        from samurai_ai.services.report_rendering import ReportRenderer
+
+        if not document.chains:
+            raise ReportStateError(
+                f"operation {operation_id} has no validated findings with current strict proof"
+            )
+        accepted = {chain.finding_id for chain in document.chains}
+        findings = [finding for finding in findings if finding.id in accepted]
         if min_impact_points:
             below = [
                 finding
@@ -96,27 +151,20 @@ class ReportService:
                     f"impact below {min_impact_points} points: {listed}; "
                     "escalate first or drop the threshold"
                 )
-        if evidence_version is not None:
-            current = max(finding.evidence_version for finding in findings)
-            if current != evidence_version:
-                raise ReportStateError(
-                    f"evidence moved: report was written against version "
-                    f"{evidence_version}, current is {current} — re-read and regenerate"
-                )
-        assets = self.playbooks.list_assets(operation_id)
-        self._check_report_scope(operation, findings, assets)
-
-        redactor = self._build_redactor(operation_id)
         if format is ReportFormat.JSON:
-            content = self._render_json(operation, findings, assets)
+            redacted = ReportRenderer.render_json(document)
         elif format in (ReportFormat.HTML, ReportFormat.PDF):
-            # a PDF is the HTML document printed: the same renderer, so the two
-            # can never drift apart
-            content = self._render_html(operation, findings, assets)
+            redacted = ReportRenderer.render_html(document)
         else:
-            content = self._render_markdown(operation, findings, assets)
-        redacted = redactor.redact(content).text
-
+            redacted = ReportRenderer.render_markdown(document)
+        self.reports.add_document(
+            document,
+            OperationEvent(
+                operation_id=operation_id,
+                event_type="report.documented",
+                payload={"document_id": document.id, "sha256": document.sha256},
+            ),
+        )
         report_id = f"rep_{uuid4().hex[:12]}"
         suffix = {
             ReportFormat.JSON: "json",
@@ -139,6 +187,9 @@ class ReportService:
             finding_ids=tuple(finding.id for finding in findings),
             asset_count=len(assets),
             created_by=created_by,
+            document_id=document.id,
+            document_sha256=document.sha256,
+            evidence_fingerprint=document.evidence_fingerprint,
         )
         directory = self.reports.report_root / operation_id
         directory.mkdir(parents=True, exist_ok=True)
@@ -181,6 +232,13 @@ class ReportService:
         self.kernel.register_artifact(
             operation_id,
             ArtifactKind.FILE,
+            document.model_dump_json(indent=2),
+            summary=f"Canonical report document {document.id}",
+            created_by=created_by,
+        )
+        self.kernel.register_artifact(
+            operation_id,
+            ArtifactKind.FILE,
             redacted,
             summary=f"Bug bounty report {report.id}",
             requirement="final-report",
@@ -190,8 +248,91 @@ class ReportService:
         )
         return report
 
+    def signoff_document(
+        self, operation_id: str, document_id: str, *, actor: str = "operator"
+    ) -> ReportSignoff:
+        document = self.reports.get_document(operation_id, document_id)
+        if document is None:
+            raise ReportNotFoundError(
+                f"document {document_id} not found in operation {operation_id}"
+            )
+        return self._exporter().signoff(
+            document, self._sections_for(document), actor=actor
+        )
+
+    def document_status(self, operation_id: str, document_id: str) -> dict[str, Any]:
+        document = self.reports.get_document(operation_id, document_id)
+        if document is None:
+            raise ReportNotFoundError(
+                f"document {document_id} not found in operation {operation_id}"
+            )
+        return self._exporter().status(document, self._sections_for(document))
+
+    def assert_report_exportable(self, report: BountyReport) -> None:
+        if report.document_id is None:
+            raise ReportStateError("legacy reports require regeneration before export")
+        document = self.reports.get_document(report.operation_id, report.document_id)
+        if document is None or document.sha256 != report.document_sha256:
+            raise ReportStateError("report document is missing or does not match the rendition")
+        self._exporter().assert_exportable(document, self._sections_for(document))
+
+    def read_signed_report(self, report_id: str) -> tuple[BountyReport, bytes]:
+        report = self.reports.get_report(report_id)
+        if report is None:
+            raise ReportNotFoundError(f"report not found: {report_id}")
+        with self.operations.repository.database.transaction():
+            self.assert_report_exportable(report)
+            root = (self.reports.report_root / report.operation_id).resolve()
+            path = (self.reports.report_root.parent / report.path).resolve()
+            if not path.is_relative_to(root):
+                raise ReportStateError("report path escapes the controlled report store")
+            data = path.read_bytes()
+            if (
+                len(data) != report.size_bytes
+                or hashlib.sha256(data).hexdigest() != report.sha256
+            ):
+                raise ReportStateError("report rendition hash or size does not match its record")
+            return report, data
+
+    def _exporter(self) -> ReportExportService:
+        return ReportExportService(
+            self.operations, self.kernel, self.playbooks, self.reports, self.vault
+        )
+
+    def _sections_for(self, document: ReportDocument) -> dict[str, Any]:
+        return self._sections_for_operation(document.operation_id)
+
+    def _sections_for_operation(self, operation_id: str) -> dict[str, Any]:
+        operation = self.operations.get(operation_id)
+        if operation.mode is OperationMode.CTF_HTB:
+            from samurai_ai.services.ctf import CtfService
+            from samurai_ai.storage.ctf import CtfRepository
+
+            return CtfService(
+                self.operations,
+                self.kernel,
+                CtfRepository(self.operations.repository.database),
+                self.vault,
+            ).reporting_sections(operation_id)
+        if operation.mode is OperationMode.RED_TEAM:
+            from samurai_ai.services.redteam import RedTeamService
+            from samurai_ai.storage.redteam import RedTeamRepository
+
+            return RedTeamService(
+                self.operations,
+                self.kernel,
+                RedTeamRepository(self.operations.repository.database),
+                self.vault,
+            ).reporting_sections(operation_id)
+        return self.reporting_sections(operation_id)
+
     def export(
-        self, operation_id: str, report_id: str, dest_dir: Path
+        self,
+        operation_id: str,
+        report_id: str,
+        dest_dir: Path,
+        *,
+        actor: str = "operator",
     ) -> ReportManifest:
         self.operations.get(operation_id)
         report = self.reports.get_report(report_id)
@@ -199,51 +340,23 @@ class ReportService:
             raise ReportNotFoundError(
                 f"report {report_id} not found in operation {operation_id}"
             )
-        dest = Path(dest_dir)
-        dest.mkdir(parents=True, exist_ok=True)
-        files: list[ManifestFile] = []
-
-        suffix = "json" if report.format is ReportFormat.JSON else "md"
-        report_target = dest / f"report.{suffix}"
-        shutil.copyfile(self.reports.report_root.parent / report.path, report_target)
-        files.append(self._manifest_entry(report_target, report_target.name))
-
-        artifacts_dir = dest / "artifacts"
-        for finding_id in report.finding_ids:
-            finding = self.kernel.kernel.get_finding(finding_id)
-            if finding is None:
-                continue
-            for evidence_id in finding.evidence_ids:
-                artifact = self.kernel.kernel.get_artifact(evidence_id)
-                if artifact is None:
-                    continue
-                artifacts_dir.mkdir(exist_ok=True)
-                target = artifacts_dir / f"{artifact.id}.txt"
-                shutil.copyfile(
-                    self.reports.report_root.parent / artifact.path, target
-                )
-                files.append(self._manifest_entry(target, f"artifacts/{artifact.id}.txt"))
-
-        manifest = ReportManifest(
+        if report.document_id is None:
+            raise ReportStateError("legacy reports require regeneration before export")
+        document = self.reports.get_document(operation_id, report.document_id)
+        if document is None or document.sha256 != report.document_sha256:
+            raise ReportStateError("report document is missing or does not match the rendition")
+        return self._exporter().export(
+            document=document,
             report_id=report.id,
-            operation_id=operation_id,
-            files=tuple(files),
+            format=report.format,
+            rendition_path=self.reports.report_root.parent / report.path,
+            rendition_sha256=report.sha256,
             finding_ids=report.finding_ids,
-        )
-        (dest / "manifest.json").write_text(
-            manifest.model_dump_json(indent=2), encoding="utf-8"
-        )
-        event = OperationEvent(
-            operation_id=operation_id,
+            sections=lambda: self._sections_for_operation(operation_id),
+            dest_dir=dest_dir,
+            actor=actor,
             event_type="report.exported",
-            payload={
-                "report_id": report.id,
-                "dest": str(dest),
-                "files": len(files),
-            },
         )
-        self.operations.repository.append_event(event)
-        return manifest
 
     def mark_reported(self, operation_id: str, finding_ids: list[str]) -> list[Finding]:
         self.operations.get(operation_id)
@@ -253,11 +366,53 @@ class ReportService:
             updated.append(finding)
         return updated
 
+    def reporting_sections(self, operation_id: str) -> dict[str, Any]:
+        operation = self.operations.get(operation_id)
+        assets = self.playbooks.list_assets(operation_id)
+        findings = [
+            finding
+            for finding in self.kernel.kernel.list_findings(operation_id)
+            if finding.status in (
+                FindingStatus.VALIDATED,
+                FindingStatus.REPORTED,
+                FindingStatus.FIXED,
+            )
+        ]
+        accepted = {
+            chain.finding_id
+            for chain in ReportComposer(
+                self.operations,
+                self.kernel,
+                self.playbooks,
+                impact=self.impact,
+                capabilities=self.capabilities,
+                vault=self.vault,
+            ).compose(operation_id).chains
+        }
+        findings = [finding for finding in findings if finding.id in accepted]
+        return {
+            "operation": _report_operation(operation),
+            "assets": [asset.model_dump(mode="json") for asset in assets],
+            "findings": [
+                {
+                    **finding.model_dump(mode="json"),
+                    "evidence": [
+                        artifact.model_dump(mode="json")
+                        for artifact_id in finding.evidence_ids
+                        if (artifact := self.kernel.kernel.get_artifact(artifact_id))
+                        is not None
+                    ],
+                }
+                for finding in findings
+            ],
+        }
+
     def _check_report_scope(
         self,
         operation: Operation,
         findings: list[Finding],
         assets: list[AssetLedgerEntry],
+        capability_chain: dict[str, Any],
     ) -> None:
         targets = {
             scope_target_for_asset(entry.kind, entry.value) for entry in assets
@@ -266,6 +421,10 @@ class ReportService:
             record = self.playbooks.playbooks.get_fingerprint_for_finding(finding.id)
             if record is not None:
                 targets.add(record.asset)
+        for achievement in capability_chain["achievements"]:
+            asset = achievement["context"].get("asset")
+            if asset:
+                targets.add(str(asset))
         violations = [
             target
             for target in sorted(targets)
@@ -282,11 +441,24 @@ class ReportService:
                 f"report references out-of-scope targets: {', '.join(violations)}"
             )
 
+    @classmethod
+    def _redact_json_value(cls, value: Any, redactor: SecretRedactor) -> Any:
+        return redact_json_value(value, redactor)
+
+    def _capability_chain(self, operation_id: str) -> dict[str, Any]:
+        snapshot = self.capabilities.access_snapshot(operation_id)
+        chain: dict[str, Any] = snapshot.model_dump(
+            mode="json", exclude={"drafts"}
+        )
+        for health in chain["health"]:
+            health.pop("runtime_id", None)
+        return chain
+
     def _build_redactor(self, operation_id: str) -> SecretRedactor:
         redactor = SecretRedactor()
         if self.vault is not None:
             for metadata in self.vault.list_metadata(operation_id):
-                redactor.register(self.vault.get(metadata.name, operation_id))
+                redactor.register(self.vault.get(metadata.name, metadata.operation_id))
         return redactor
 
     def _render_markdown(
@@ -294,6 +466,7 @@ class ReportService:
         operation: Operation,
         findings: list[Finding],
         assets: list[AssetLedgerEntry],
+        capability_chain: dict[str, Any],
     ) -> str:
         lines = [
             f"# Bug Bounty Report: {operation.name}",
@@ -315,6 +488,7 @@ class ReportService:
         else:
             lines.append("(no assets recorded)")
         lines.append("")
+        lines.extend(self._markdown_capability_chain(capability_chain))
         lines.append("## Validated Findings")
         lines.append("")
         for finding in findings:
@@ -339,6 +513,80 @@ class ReportService:
                 )
             lines.append("")
         return "\n".join(lines)
+
+    @staticmethod
+    def _markdown_capability_chain(chain: dict[str, Any]) -> list[str]:
+        lines = ["## Capability Chain", "", "### Current Access", ""]
+        if chain["current"]:
+            for current in chain["current"]:
+                lines.append(
+                    f"- `{current['asset']}` level={current['level']} "
+                    f"identity={current['identity_id']} session={current['session_id']} "
+                    f"capability={current['capability_id']}"
+                )
+        else:
+            lines.append("(no current access authority)")
+        lines.extend(["", "### Historical Capabilities", ""])
+        if not chain["achievements"]:
+            lines.append("(no typed access capabilities)")
+        for achievement in chain["achievements"]:
+            asset = achievement["context"].get("asset") or "-"
+            refs = ",".join(ref["id"] for ref in achievement["evidence_refs"])
+            lines.append(
+                f"- `{achievement['id']}` {achievement['kind']} phase={achievement['phase']} "
+                f"asset={asset} actor={achievement['created_by']} evidence={refs}"
+            )
+        lines.extend(["", "### Session Health", ""])
+        if not chain["health"]:
+            lines.append("(no session health events)")
+        for health in chain["health"]:
+            refs = ",".join(ref["id"] for ref in health["evidence_refs"])
+            lines.append(
+                f"- `{health['session_id']}` {health['state']} reason={health['reason']} "
+                f"evidence={refs}"
+            )
+        lines.append("")
+        return lines
+
+    @staticmethod
+    def _html_capability_chain(
+        chain: dict[str, Any], esc: Callable[[object], str]
+    ) -> list[str]:
+        lines = ["<h2>Capability Chain</h2>", "<h3>Current Access</h3>"]
+        if chain["current"]:
+            lines.append("<ul>")
+            for current in chain["current"]:
+                lines.append(
+                    f"<li><code>{esc(current['asset'])}</code> "
+                    f"level={esc(current['level'])} identity={esc(current['identity_id'])} "
+                    f"session={esc(current['session_id'])} "
+                    f"capability={esc(current['capability_id'])}</li>"
+                )
+            lines.append("</ul>")
+        else:
+            lines.append("<p>(no current access authority)</p>")
+        lines.append("<h3>Historical Capabilities</h3>")
+        if not chain["achievements"]:
+            lines.append("<p>(no typed access capabilities)</p>")
+        for achievement in chain["achievements"]:
+            asset = achievement["context"].get("asset") or "-"
+            refs = ",".join(ref["id"] for ref in achievement["evidence_refs"])
+            lines.append(
+                f"<p><code>{esc(achievement['id'])}</code> "
+                f"{esc(achievement['kind'])} phase={esc(achievement['phase'])} "
+                f"asset={esc(asset)} actor={esc(achievement['created_by'])} "
+                f"evidence={esc(refs)}</p>"
+            )
+        lines.append("<h3>Session Health</h3>")
+        if not chain["health"]:
+            lines.append("<p>(no session health events)</p>")
+        for health in chain["health"]:
+            refs = ",".join(ref["id"] for ref in health["evidence_refs"])
+            lines.append(
+                f"<p><code>{esc(health['session_id'])}</code> {esc(health['state'])} "
+                f"reason={esc(health['reason'])} evidence={esc(refs)}</p>"
+            )
+        return lines
 
     def _impact_points(self, finding_id: str) -> int:
         if self.impact is None:
@@ -367,6 +615,7 @@ class ReportService:
         operation: Operation,
         findings: list[Finding],
         assets: list[AssetLedgerEntry],
+        capability_chain: dict[str, Any],
     ) -> str:
         def esc(value: object) -> str:
             return html.escape(str(value))
@@ -405,6 +654,7 @@ class ReportService:
             lines.append("</ul>")
         else:
             lines.append("<p>(no assets recorded)</p>")
+        lines.extend(self._html_capability_chain(capability_chain, esc))
         lines.append("<h2>Validated Findings</h2>")
         for finding in findings:
             lines.append(
@@ -440,6 +690,7 @@ class ReportService:
         operation: Operation,
         findings: list[Finding],
         assets: list[AssetLedgerEntry],
+        capability_chain: dict[str, Any],
     ) -> str:
         payload = {
             "operation": {
@@ -451,6 +702,7 @@ class ReportService:
             "assets": [
                 {"kind": entry.kind.value, "value": entry.value} for entry in assets
             ],
+            "capability_chain": capability_chain,
             "findings": [
                 {
                     "id": finding.id,

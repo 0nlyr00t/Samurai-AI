@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from samurai_ai.domain.evidence import EvidenceRef
 from samurai_ai.domain.kernel import PlanTask, RiskClass, StageGate
 from samurai_ai.domain.playbooks import PlaybookTemplate
 from samurai_ai.domain.reports import ReportFormat
@@ -123,6 +124,9 @@ class Hypothesis(BaseModel):
     category: ChallengeCategory | None = None
     status: HypothesisStatus = HypothesisStatus.OPEN
     notes: str = ""
+    evidence_refs: tuple[EvidenceRef, ...] = ()
+    intent_id: str | None = None
+    operator_decision: str = ""
     version: int = Field(default=1, ge=1)
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
@@ -136,6 +140,8 @@ class Hypothesis(BaseModel):
         self._touch()
 
     def confirm(self, notes: str = "") -> None:
+        if not self.evidence_refs:
+            raise HypothesisStateError("confirmed hypothesis requires evidence refs")
         if self.status is not HypothesisStatus.TESTING:
             raise HypothesisStateError(
                 f"hypothesis {self.id} must be testing before confirmation, "
@@ -146,6 +152,8 @@ class Hypothesis(BaseModel):
         self._touch()
 
     def refute(self, notes: str = "") -> None:
+        if not self.evidence_refs:
+            raise HypothesisStateError("refuted hypothesis requires evidence refs")
         if self.status is not HypothesisStatus.TESTING:
             raise HypothesisStateError(
                 f"hypothesis {self.id} must be testing before refutation, "
@@ -163,6 +171,21 @@ class Hypothesis(BaseModel):
             )
         self.status = HypothesisStatus.ABANDONED
         self._apply_notes(notes)
+        self._touch()
+
+    def link_intent(self, intent_id: str) -> None:
+        if self.intent_id is not None and self.intent_id != intent_id:
+            raise HypothesisStateError("hypothesis is already linked to another intent")
+        self.intent_id = intent_id
+        self._touch()
+
+    def allow_blocker(self, reason: str) -> None:
+        if self.status is not HypothesisStatus.ABANDONED:
+            raise HypothesisStateError("only an abandoned hypothesis can be allowed as a blocker")
+        if not reason.strip():
+            raise HypothesisStateError("operator blocker allowance needs a reason")
+        self.notes = reason.strip()
+        self.operator_decision = "allowed"
         self._touch()
 
     def _apply_notes(self, notes: str) -> None:
@@ -198,6 +221,9 @@ class CtfWriteup(BaseModel):
     flag_ids: tuple[str, ...]
     hypothesis_count: int = Field(ge=0)
     created_by: str = "system"
+    document_id: str | None = None
+    document_sha256: str | None = Field(default=None, min_length=64, max_length=64)
+    evidence_fingerprint: str | None = Field(default=None, min_length=64, max_length=64)
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
 

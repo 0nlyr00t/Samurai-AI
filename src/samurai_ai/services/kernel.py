@@ -9,12 +9,17 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict
 
 from samurai_ai.domain.evidence import (
+    EvidenceKind,
+    EvidenceRef,
+    EvidenceRole,
+    FindingProof,
     artifact_is_bound,
     fact_has_artifacts,
     fact_is_positive,
     fact_is_proven,
 )
 from samurai_ai.domain.graph import NodeKind
+from samurai_ai.domain.hypotheses import hypothesis_coverage
 from samurai_ai.domain.kernel import (
     Approval,
     ApprovalStateError,
@@ -24,6 +29,7 @@ from samurai_ai.domain.kernel import (
     ArtifactKind,
     Finding,
     FindingSeverity,
+    FindingStateError,
     FindingStatus,
     GateStateError,
     GateStatus,
@@ -156,9 +162,7 @@ class KernelService:
             if task is None:
                 raise TaskStateError(f"unknown task {task_id} in plan {plan.id}")
             if task.status != TaskStatus.PENDING:
-                raise TaskStateError(
-                    f"task {task_id} cannot start from {task.status.value}"
-                )
+                raise TaskStateError(f"task {task_id} cannot start from {task.status.value}")
             for dependency_id in task.depends_on:
                 dependency = plan.task_by_id(dependency_id)
                 if dependency is None or dependency.status not in (
@@ -186,9 +190,7 @@ class KernelService:
             if task is None:
                 raise TaskStateError(f"unknown task {task_id} in plan {plan.id}")
             if task.status != TaskStatus.IN_PROGRESS:
-                raise TaskStateError(
-                    f"task {task_id} cannot complete from {task.status.value}"
-                )
+                raise TaskStateError(f"task {task_id} cannot complete from {task.status.value}")
             self._validate_task_completion(operation_id, task, force, no_finding)
             task.status = TaskStatus.DONE
             return "task.completed", {
@@ -208,16 +210,17 @@ class KernelService:
     ) -> None:
         task_id = str(task.id)
         self._validate_required_artifacts(operation_id, task)
-        if force:
-            return
+        coverage = hypothesis_coverage(self.graph.for_task(task_id, operation_id))
         open_intents = [
             node.id
-            for node in self.graph.for_task(task_id)
+            for node in self.graph.for_task(task_id, operation_id)
             if node.kind is NodeKind.INTENT and node.open
         ]
         if open_intents:
+            raise TaskEvidenceError(f"task {task_id} has open intents: {', '.join(open_intents)}")
+        if coverage.unapproved_ids:
             raise TaskEvidenceError(
-                f"task {task_id} has open intents: {', '.join(open_intents)}"
+                f"task {task_id} has unapproved blockers: " + ", ".join(coverage.unapproved_ids)
             )
         if no_finding.strip() and self._task_has_finding(operation_id, task_id):
             raise TaskEvidenceError(
@@ -226,12 +229,14 @@ class KernelService:
         if (
             no_finding.strip()
             and task.outcome is TaskOutcomeKind.FINDING
-            and self._task_has_positive_facts(task_id)
+            and self._task_has_positive_facts(operation_id, task_id)
         ):
             raise TaskEvidenceError(
                 f"task {task_id} has positive artifact-backed facts; "
                 "no_finding cannot override evidence"
             )
+        if force:
+            return
         if not self._task_has_evidence(operation_id, task_id):
             raise TaskEvidenceError(
                 f"task {task_id} has no evidence: run a tool, record a fact with an "
@@ -251,15 +256,13 @@ class KernelService:
     def _validate_required_artifacts(self, operation_id: str, task: PlanTask) -> None:
         for requirement in task.required_artifacts:
             if not self.kernel.artifact_exists(operation_id, requirement, task_id=task.id):
-                raise ArtifactError(
-                    f"task {task.id} is missing required artifact {requirement!r}"
-                )
+                raise ArtifactError(f"task {task.id} is missing required artifact {requirement!r}")
 
-    def _task_has_positive_facts(self, task_id: str) -> bool:
+    def _task_has_positive_facts(self, operation_id: str, task_id: str) -> bool:
         """Positive, artifact-backed facts contradict a no-finding verdict."""
         return any(
             fact_is_positive(node) and fact_has_artifacts(node)
-            for node in self.graph.for_task(task_id)
+            for node in self.graph.for_task(task_id, operation_id)
         )
 
     def _task_has_finding(self, operation_id: str, task_id: str) -> bool:
@@ -272,8 +275,7 @@ class KernelService:
         if not own:
             return False
         return any(
-            own & set(finding.evidence_ids)
-            for finding in self.kernel.list_findings(operation_id)
+            own & set(finding.evidence_ids) for finding in self.kernel.list_findings(operation_id)
         )
 
     def _task_has_evidence(self, operation_id: str, task_id: str) -> bool:
@@ -287,7 +289,7 @@ class KernelService:
             for artifact in self.kernel.list_artifacts(operation_id)
         ):
             return True
-        return any(fact_is_proven(node) for node in self.graph.for_task(task_id))
+        return any(fact_is_proven(node) for node in self.graph.for_task(task_id, operation_id))
 
     def reset_task(self, operation_id: str, task_id: str) -> OperationPlan:
         """Return a task to pending: after a stopped subagent, or to redo it."""
@@ -309,9 +311,7 @@ class KernelService:
             if task is None:
                 raise TaskStateError(f"unknown task {task_id} in plan {plan.id}")
             if task.status in (TaskStatus.DONE, TaskStatus.SKIPPED):
-                raise TaskStateError(
-                    f"task {task_id} cannot skip from {task.status.value}"
-                )
+                raise TaskStateError(f"task {task_id} cannot skip from {task.status.value}")
             task.status = TaskStatus.SKIPPED
             return "task.skipped", {"plan_id": plan.id, "task_id": task_id}
 
@@ -323,9 +323,7 @@ class KernelService:
             if task is None:
                 raise TaskStateError(f"unknown task {task_id} in plan {plan.id}")
             if task.status in (TaskStatus.DONE, TaskStatus.BLOCKED):
-                raise TaskStateError(
-                    f"task {task_id} cannot block from {task.status.value}"
-                )
+                raise TaskStateError(f"task {task_id} cannot block from {task.status.value}")
             task.status = TaskStatus.BLOCKED
             return "task.blocked", {"plan_id": plan.id, "task_id": task_id}
 
@@ -444,6 +442,8 @@ class KernelService:
         data: bytes | None = None,
         extension: str = "txt",
         source_run_id: str | None = None,
+        artifact_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> Artifact:
         """Register evidence. ``data`` carries binary evidence (a PDF, an image)."""
         self.operations.get(operation_id)
@@ -463,7 +463,9 @@ class KernelService:
                 )
 
         payload = data if data is not None else content.encode("utf-8")
-        artifact_id = f"art_{uuid4().hex[:12]}"
+        artifact_id = artifact_id or f"art_{uuid4().hex[:12]}"
+        if not extension.isalnum() or not 1 <= len(extension) <= 10:
+            raise ArtifactError("artifact extension must be 1..10 alphanumeric characters")
         relative_path = f"artifacts/{operation_id}/{artifact_id}.{extension}"
         artifact = Artifact(
             id=artifact_id,
@@ -479,6 +481,7 @@ class KernelService:
             path=relative_path,
             created_by=created_by,
             source_run_id=source_run_id,
+            metadata=metadata or {},
         )
         directory = self.kernel.artifact_root / operation_id
         directory.mkdir(parents=True, exist_ok=True)
@@ -497,6 +500,31 @@ class KernelService:
         )
         self.kernel.add_artifact(artifact, event)
         return artifact
+
+    def read_artifact(
+        self, operation_id: str, artifact_id: str, *, max_bytes: int = 1_048_576
+    ) -> tuple[Artifact, bytes]:
+        """Read a bounded immutable artifact after ownership and digest checks."""
+        artifact = self.kernel.get_artifact(artifact_id)
+        if artifact is None or artifact.operation_id != operation_id:
+            raise ArtifactError("artifact is missing or belongs to another operation")
+        if artifact.size_bytes > max_bytes:
+            raise ArtifactError("artifact exceeds the reader size limit")
+        database_root = self.kernel.database.path.parent
+        artifacts_root = (database_root / "artifacts").resolve()
+        path = (database_root / artifact.path).resolve()
+        if not path.is_relative_to(artifacts_root):
+            raise ArtifactError("artifact path escapes the controlled artifact store")
+        try:
+            with path.open("rb") as handle:
+                data = handle.read(max_bytes + 1)
+        except OSError as exc:
+            raise ArtifactError("artifact content is unavailable") from exc
+        if len(data) > max_bytes:
+            raise ArtifactError("artifact exceeds the reader size limit")
+        if hashlib.sha256(data).hexdigest() != artifact.sha256:
+            raise ArtifactError("artifact SHA-256 does not match its record")
+        return artifact, data
 
     def create_finding(
         self,
@@ -550,42 +578,106 @@ class KernelService:
 
     def attach_evidence(self, finding_id: str, artifact_id: str) -> Finding:
         finding = self._get_finding(finding_id)
+        if finding.status not in (FindingStatus.CANDIDATE, FindingStatus.VALIDATING):
+            raise FindingStateError(
+                f"finding {finding_id} cannot accept unresolved evidence in {finding.status.value}"
+            )
+        return self._attach_artifact(finding, artifact_id, bump_version=False)
+
+    def attach_resolved_evidence(self, finding_id: str, artifact_id: str) -> Finding:
+        """Attach resolver-checked evidence after validation and invalidate old reports."""
+        finding = self._get_finding(finding_id)
+        if finding.status not in (
+            FindingStatus.VALIDATED,
+            FindingStatus.REPORTED,
+            FindingStatus.FIXED,
+        ):
+            raise FindingStateError(
+                f"finding {finding_id} is not ready for resolved post-validation evidence"
+            )
+        artifact = self.kernel.get_artifact(artifact_id)
+        if artifact is None or not artifact_is_bound(artifact):
+            raise ArtifactError(f"evidence artifact {artifact_id} is not bound proof")
+        return self._attach_artifact(finding, artifact_id, bump_version=True)
+
+    def _attach_artifact(
+        self, finding: Finding, artifact_id: str, *, bump_version: bool
+    ) -> Finding:
         artifact = self.kernel.get_artifact(artifact_id)
         if artifact is None or artifact.operation_id != finding.operation_id:
             raise ArtifactError(
                 f"evidence artifact {artifact_id} not found in operation {finding.operation_id}"
             )
         expected_version = finding.version
+        is_new = artifact_id not in finding.evidence_ids
         finding.attach_evidence(artifact_id)
+        if bump_version and is_new:
+            finding.evidence_version += 1
         event = OperationEvent(
             operation_id=finding.operation_id,
             event_type="finding.evidence-attached",
-            payload={"finding_id": finding_id, "artifact_id": artifact_id},
+            payload={
+                "finding_id": finding.id,
+                "artifact_id": artifact_id,
+                "evidence_version": finding.evidence_version,
+            },
         )
         self.kernel.save_finding(finding, expected_version, event)
         return finding
 
-    def validate_finding(self, finding_id: str) -> Finding:
+    def validate_finding(
+        self,
+        finding_id: str,
+        *,
+        proof: FindingProof | None = None,
+        verifier: str = "operator",
+    ) -> Finding:
+        from samurai_ai.services.evidence import EvidenceResolver
+
         finding = self._get_finding(finding_id)
+        if not verifier.strip() or verifier.strip().lower() in {"agent", "model", "assistant"}:
+            raise ArtifactError("finding validation requires an independent verifier or operator")
+        selected = proof or self._infer_finding_proof(finding)
+        resolved = EvidenceResolver(self.operations, self).validate_finding(finding, selected)
         expected_version = finding.version
         if finding.status == FindingStatus.CANDIDATE:
             finding.begin_validation()
-        existing = [
-            evidence_id
-            for evidence_id in finding.evidence_ids
-            if (artifact := self.kernel.get_artifact(evidence_id)) is not None
-            and artifact.operation_id == finding.operation_id
-        ]
-        if not existing:
-            raise ArtifactError(f"finding {finding_id} has no existing evidence artifacts")
         finding.mark_validated()
         event = OperationEvent(
             operation_id=finding.operation_id,
             event_type="finding.validated",
-            payload={"finding_id": finding_id},
+            payload={
+                "finding_id": finding_id,
+                "verifier": verifier.strip()[:200],
+                "proof_status": "verified",
+                "evidence_refs": [item.ref.model_dump(mode="json") for item in resolved],
+                "expected_failure": (
+                    selected.oracle.model_dump(mode="json") if selected.oracle is not None else None
+                ),
+            },
         )
         self.kernel.save_finding(finding, expected_version, event)
         return finding
+
+    def _infer_finding_proof(self, finding: Finding) -> FindingProof:
+        for artifact_id in finding.evidence_ids:
+            artifact = self.kernel.get_artifact(artifact_id)
+            if artifact is None or artifact.operation_id != finding.operation_id:
+                continue
+            if artifact.source_run_id:
+                return FindingProof(
+                    source=EvidenceRef(
+                        kind=EvidenceKind.RUN,
+                        id=artifact.source_run_id,
+                        role=EvidenceRole.SOURCE,
+                    ),
+                    reproduction=EvidenceRef(
+                        kind=EvidenceKind.ARTIFACT,
+                        id=artifact.id,
+                        role=EvidenceRole.REPRODUCTION,
+                    ),
+                )
+        raise ArtifactError(f"finding {finding.id} needs a source run and bound reproduction proof")
 
     def mark_false_positive(self, finding_id: str) -> Finding:
         finding = self._get_finding(finding_id)
@@ -718,14 +810,10 @@ class KernelService:
             raise FindingNotFoundError(f"finding not found: {finding_id}")
         return finding
 
-    def _decide(
-        self, approval_id: str, decided_by: str, decision: ApprovalStatus
-    ) -> Approval:
+    def _decide(self, approval_id: str, decided_by: str, decision: ApprovalStatus) -> Approval:
         approval = self._get_approval(approval_id)
         if approval.status != ApprovalStatus.PENDING:
-            raise ApprovalStateError(
-                f"approval {approval_id} was already {approval.status.value}"
-            )
+            raise ApprovalStateError(f"approval {approval_id} was already {approval.status.value}")
         expected_version = approval.version
         approval.status = decision
         approval.decided_by = decided_by

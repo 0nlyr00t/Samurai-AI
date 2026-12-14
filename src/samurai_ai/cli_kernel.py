@@ -5,7 +5,8 @@ import json
 import sys
 from pathlib import Path
 
-from samurai_ai.domain.impact import ImpactError, ImpactLevel
+from samurai_ai.domain.evidence import EvidenceRef, FindingProof
+from samurai_ai.domain.impact import ImpactLevel
 from samurai_ai.domain.kernel import (
     Approval,
     ApprovalStatus,
@@ -109,6 +110,13 @@ def register_kernel_commands(
     finding_attach.add_argument("artifact_id")
     finding_validate = finding_commands.add_parser("validate", help="Validate a finding")
     finding_validate.add_argument("finding_id")
+    finding_validate.add_argument(
+        "--ref",
+        action="append",
+        default=[],
+        help="proof ref kind:id:role (source, reproduction, optional control)",
+    )
+    finding_validate.add_argument("--verifier", default="operator")
     finding_report = finding_commands.add_parser("report", help="Mark a finding as reported")
     finding_report.add_argument("finding_id")
     finding_false_positive = finding_commands.add_parser(
@@ -134,11 +142,19 @@ def register_kernel_commands(
         "level", choices=[level.value for level in ImpactLevel]
     )
     impact_attempt.add_argument(
-        "--evidence", action="append", required=True, help="traffic pair or artifact id"
+        "--evidence", action="append", default=[], help="bounded display evidence"
+    )
+    impact_attempt.add_argument(
+        "--ref",
+        action="append",
+        required=True,
+        help="typed proof ref kind:id:role (repeatable)",
     )
     impact_attempt.add_argument("--rollback", default="")
     impact_attempt.add_argument("--refuted", action="store_true")
     impact_attempt.add_argument("--requests", type=int, default=1)
+    impact_attempt.add_argument("--seconds", type=float, default=0.0)
+    impact_attempt.add_argument("--verifier", default="operator")
     impact_grade = impact_commands.add_parser("grade", help="Show the graded impact")
     impact_grade.add_argument("finding_id")
     finding_propose = finding_commands.add_parser(
@@ -306,7 +322,21 @@ def _handle_finding(args: argparse.Namespace, kernel: KernelService) -> int:
     elif args.finding_command == "attach":
         finding = kernel.attach_evidence(args.finding_id, args.artifact_id)
     elif args.finding_command == "validate":
-        finding = kernel.validate_finding(args.finding_id)
+        refs = tuple(EvidenceRef.parse(value) for value in args.ref)
+        if refs and len(refs) not in (2, 3):
+            raise ValueError("finding proof needs source and reproduction refs")
+        proof = (
+            FindingProof(
+                source=refs[0],
+                reproduction=refs[1],
+                control=refs[2] if len(refs) > 2 else None,
+            )
+            if refs
+            else None
+        )
+        finding = kernel.validate_finding(
+            args.finding_id, proof=proof, verifier=args.verifier
+        )
     elif args.finding_command == "report":
         finding = kernel.mark_reported(args.finding_id)
     elif args.finding_command == "false-positive":
@@ -334,16 +364,20 @@ def _handle_impact(args: argparse.Namespace, impact: ImpactService) -> int:
             args.finding_id,
             args.level,
             tuple(args.evidence),
+            refs=tuple(EvidenceRef.parse(value) for value in args.ref),
+            verifier=args.verifier,
             rollback=args.rollback,
             outcome="refuted" if args.refuted else "confirmed",
             requests=args.requests,
+            seconds=args.seconds,
         )
-    except ImpactError as exc:
+    except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     print(
         f"{state.finding_id}\tlevel={state.level.value if state.level else '-'}\t"
-        f"points={state.points}\tattempts={state.budget.attempts}"
+        f"points={state.points}\tattempts={state.budget.attempts}\t"
+        f"requests={state.budget.requests}\tseconds={state.budget.seconds:.1f}"
     )
     return 0
 

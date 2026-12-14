@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 from samurai_ai.domain.ctf import ChallengeCategory, HypothesisStatus
+from samurai_ai.domain.evidence import EvidenceRef
 from samurai_ai.domain.reports import ReportFormat
 from samurai_ai.services.ctf import CtfService
 
@@ -53,6 +54,8 @@ def register_ctf_commands(
         choices=["testing", "confirmed", "refuted", "abandoned"],
     )
     hyp_update.add_argument("--notes", default="")
+    hyp_update.add_argument("--ref", action="append", default=[])
+    hyp_update.add_argument("--verifier", default="operator")
     hyp_list = hypothesis_commands.add_parser("list", help="List hypotheses")
     hyp_list.add_argument("operation_id")
     hyp_list.add_argument(
@@ -91,6 +94,7 @@ def register_ctf_commands(
     writeup_export.add_argument("operation_id")
     writeup_export.add_argument("writeup_id")
     writeup_export.add_argument("dest", type=Path)
+    writeup_export.add_argument("--actor", default="operator")
 
     replay = subcommands.add_parser("replay", help="Replay the solution journal")
     replay_commands = replay.add_subparsers(dest="replay_command", required=True)
@@ -180,6 +184,8 @@ def _handle_hypothesis(args: argparse.Namespace, ctf: CtfService) -> int:
             args.hypothesis_id,
             action,  # type: ignore[arg-type]
             notes=args.notes,
+            evidence_refs=tuple(EvidenceRef.parse(value) for value in args.ref),
+            actor=args.verifier,
         )
         _emit(hypothesis, args.json_output)
         return 0
@@ -227,7 +233,9 @@ def _handle_writeup(args: argparse.Namespace, ctf: CtfService) -> int:
     if args.writeup_command == "show":
         print(ctf.read_writeup(args.operation_id, args.writeup_id), end="")
         return 0
-    manifest = ctf.export_writeup(args.operation_id, args.writeup_id, args.dest)
+    manifest = ctf.export_writeup(
+        args.operation_id, args.writeup_id, args.dest, actor=args.actor
+    )
     if args.json_output:
         _print_json(manifest.model_dump(mode="json"))
     else:

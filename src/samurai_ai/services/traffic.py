@@ -50,6 +50,7 @@ class TrafficService:
         response_body: str = "",
         *,
         created_by: str = "agent",
+        source_run_id: str | None = None,
     ) -> TrafficPair:
         self.operations.get(operation_id)
         method = method.strip().upper()[:16]
@@ -72,6 +73,7 @@ class TrafficService:
             truncated=cut_in or cut_out,
             sha256=digest(method, url, status, body_in, body_out),
             created_by=created_by,
+            source_run_id=source_run_id,
         )
         self.traffic.add(pair)
         return pair

@@ -21,12 +21,14 @@ import asyncio
 import json
 import re
 import xml.etree.ElementTree as ElementTree
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 from uuid import uuid4
 
 from samurai_ai.domain.execution import (
+    FailureClass,
     NetworkAccess,
     ToolDefinition,
     ToolExecutionError,
@@ -34,11 +36,14 @@ from samurai_ai.domain.execution import (
     ToolScopeError,
     ToolValidationError,
 )
-from samurai_ai.domain.kernel import RiskClass
+from samurai_ai.domain.kernel import ArtifactKind, RiskClass
+from samurai_ai.domain.observations import ObservationDraft, ObservationKind
+from samurai_ai.domain.parsing import ParserId
 from samurai_ai.domain.scope import ScopeContract
 from samurai_ai.domain.url_scheme import require_http_scheme
+from samurai_ai.execution.parsers import ParserError, default_parser_registry
 from samurai_ai.execution.process import ProcessManager
-from samurai_ai.execution.registry import ToolOutput
+from samurai_ai.execution.registry import ProducedArtifact, ToolOutput
 from samurai_ai.execution.sandbox import DockerSandboxRunner, get_profile
 
 _NO_COMMA_OR_SPACE = re.compile(r"^[^\s,]+$")
@@ -52,6 +57,8 @@ def _wordlist_dir() -> Path:
     from samurai_ai.assets import assets_root
 
     return assets_root("wordlists")
+
+
 _FUZZ_MATCH_CODES = "200-299,301,302,307,401,403,405,500"
 
 
@@ -63,6 +70,7 @@ class _ScopedSandboxTool:
     profile_id: str = ""
     executable: str = ""
     max_targets: int = 1
+    parser_id: ParserId | None = None
 
     def __init__(self, runner: DockerSandboxRunner | None = None) -> None:
         self._runner = runner
@@ -88,9 +96,7 @@ class _ScopedSandboxTool:
     def build_args(self, params: dict[str, Any]) -> list[str]:
         raise NotImplementedError
 
-    def build_env(
-        self, params: dict[str, Any]
-    ) -> tuple[dict[str, str], dict[str, str]]:
+    def build_env(self, params: dict[str, Any]) -> tuple[dict[str, str], dict[str, str]]:
         """Plain env (value in argv) and secret env (name in argv only)."""
         return {}, {}
 
@@ -105,21 +111,22 @@ class _ScopedSandboxTool:
     def summarize(self, stdout: str) -> list[str]:
         raise NotImplementedError
 
-    def _validated_targets(
-        self, params: dict[str, Any], scope: ScopeContract
-    ) -> list[str]:
+    def observation_drafts(
+        self, stdout: str, params: dict[str, Any]
+    ) -> tuple[ObservationDraft, ...]:
+        return ()
+
+    def _validated_targets(self, params: dict[str, Any], scope: ScopeContract) -> list[str]:
         raw_targets = params["targets"]
         targets = [str(target) for target in raw_targets]
         if not 1 <= len(targets) <= self.max_targets:
             raise ToolValidationError(
-                f"{self.definition.id}: expected 1..{self.max_targets} targets, "
-                f"got {len(targets)}"
+                f"{self.definition.id}: expected 1..{self.max_targets} targets, got {len(targets)}"
             )
         for target in targets:
             if not _NO_COMMA_OR_SPACE.fullmatch(target):
                 raise ToolValidationError(
-                    f"{self.definition.id}: target must not contain spaces or "
-                    f"commas: {target!r}"
+                    f"{self.definition.id}: target must not contain spaces or commas: {target!r}"
                 )
             # a non-http(s) scheme is a misrouted call, not an out-of-scope
             # target: reject it as input validation with a pointer to the right
@@ -128,8 +135,7 @@ class _ScopedSandboxTool:
             decision = scope.evaluate(target)
             if not decision.allowed:
                 raise ToolScopeError(
-                    f"{self.definition.id}: target {target!r} is out of scope: "
-                    f"{decision.detail}"
+                    f"{self.definition.id}: target {target!r} is out of scope: {decision.detail}"
                 )
         return targets
 
@@ -165,10 +171,31 @@ class _ScopedSandboxTool:
         result = outcome.result
         raw_stdout = self.annotate_stdout(result.stdout)
         summary_lines = self.summarize(raw_stdout)
+        parsed = None
+        parser_failure = ""
+        if self.parser_id is not None:
+            try:
+                parsed = default_parser_registry().parse(
+                    self.parser_id,
+                    raw_stdout,
+                    truncated=result.truncated or result.timed_out,
+                )
+                summary_lines.extend(parsed.digest().splitlines())
+            except ParserError as exc:
+                parser_failure = str(exc)[:300]
+                summary_lines.append(
+                    f"parser={self.parser_id.value}@1 unsupported-schema: {parser_failure}"
+                )
         stdout = ""
         if summary_lines:
-            stdout = "# summary\n" + "\n".join(summary_lines) + "\n\n# raw\n"
-        stdout += raw_stdout
+            stdout = "# summary\n" + "\n".join(summary_lines) + "\n\n"
+        raw_in_prompt = parsed is None or (
+            len(raw_stdout) <= 65536 and len(raw_stdout.splitlines()) <= 100
+        )
+        if raw_in_prompt:
+            stdout += "# raw\n" + raw_stdout
+        else:
+            stdout += "# raw artifact\nFull parser input retained as a source-run artifact.\n"
         stderr = result.stderr
         if self._notice is not None:
             stderr = f"[allowlist] {self._notice}\n{stderr}"
@@ -177,23 +204,46 @@ class _ScopedSandboxTool:
         if result.truncated:
             stderr += "\n[output truncated]"
         if outcome.egress_events:
-            allowed = sum(
-                1 for event in outcome.egress_events if event["verdict"] == "allowed"
-            )
+            allowed = sum(1 for event in outcome.egress_events if event["verdict"] == "allowed")
             stderr += (
-                f"\n[egress: {len(outcome.egress_events)} proxied request(s), "
-                f"{allowed} allowed]"
+                f"\n[egress: {len(outcome.egress_events)} proxied request(s), {allowed} allowed]"
             )
+        artifacts: tuple[ProducedArtifact, ...] = ()
+        if self.parser_id is not None:
+            artifacts = (
+                ProducedArtifact(
+                    id=f"raw_{uuid4().hex[:16]}",
+                    kind=ArtifactKind.COMMAND_OUTPUT,
+                    data=raw_stdout.encode(),
+                    summary=f"Raw {self.parser_id.value} parser input",
+                    extension="txt",
+                    metadata={
+                        "parser": self.parser_id.value,
+                        "parser_version": 1,
+                        "truncated": result.truncated or result.timed_out,
+                    },
+                ),
+            )
+        if self.parser_id is not None:
+            observations = parsed.observations if parsed is not None else ()
+        else:
+            observations = self.observation_drafts(raw_stdout, params)
         return ToolOutput(
             stdout=stdout,
             stderr=stderr,
-            exit_code=result.exit_code if result.exit_code is not None else -1,
+            exit_code=(
+                1 if parser_failure else result.exit_code if result.exit_code is not None else -1
+            ),
             timed_out=result.timed_out,
+            failure_class=(FailureClass.PARSER if parser_failure else None),
+            failure_detail=parser_failure,
             secrets=(
                 *((outcome.proxy_token,) if outcome.proxy_token else ()),
                 *secret_env.values(),
             ),
             egress_events=outcome.egress_events,
+            observations=observations,
+            artifacts=artifacts,
         )
 
 
@@ -215,6 +265,7 @@ def _explicit_port(target: str) -> bool:
 
 
 class HttpxProbeTool(_ScopedSandboxTool):
+    parser_id = ParserId.HTTPX
     profile_id = "sandbox.httpx@v1"
     executable = "httpx"
     max_targets = 50
@@ -272,9 +323,7 @@ class HttpxProbeTool(_ScopedSandboxTool):
         profile = str(params.get("profile", "headers"))
         flags = self._PROFILE_FLAGS.get(profile)
         if flags is None:
-            raise ToolValidationError(
-                f"{self.definition.id}: unknown profile {profile!r}"
-            )
+            raise ToolValidationError(f"{self.definition.id}: unknown profile {profile!r}")
         argv = [
             "-json",
             "-silent",
@@ -312,8 +361,74 @@ class HttpxProbeTool(_ScopedSandboxTool):
                 break
         return lines
 
+    def observation_drafts(
+        self, stdout: str, params: dict[str, Any]
+    ) -> tuple[ObservationDraft, ...]:
+        drafts: list[ObservationDraft] = []
+        for raw_line in stdout.splitlines():
+            try:
+                record = json.loads(raw_line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(record, dict):
+                continue
+            url = str(record.get("url") or record.get("input") or "").strip()
+            if not url:
+                continue
+            assets = (url,)
+            status = record.get("status_code", record.get("status-code", "?"))
+            title = str(record.get("title", ""))[:120]
+            drafts.append(
+                ObservationDraft(
+                    kind=ObservationKind.ENDPOINT,
+                    value=f"url={url} status={status} title={title}",
+                    asset_refs=assets,
+                )
+            )
+            host = str(record.get("host") or urlsplit(url).hostname or "")
+            if host:
+                drafts.append(
+                    ObservationDraft(
+                        kind=ObservationKind.HOST,
+                        value=f"host={host}",
+                        asset_refs=(host,),
+                    )
+                )
+            try:
+                port = record.get("port") or urlsplit(url).port
+            except ValueError:
+                port = None
+            scheme = str(record.get("scheme") or urlsplit(url).scheme or "")
+            if scheme or port:
+                drafts.append(
+                    ObservationDraft(
+                        kind=ObservationKind.SERVICE,
+                        value=(
+                            f"service={scheme or 'unknown'} "
+                            f"port={port or 'default'} status={status}"
+                        ),
+                        asset_refs=assets,
+                    )
+                )
+            technologies = record.get("tech") or record.get("technologies") or []
+            if isinstance(technologies, str):
+                technologies = [technologies]
+            server = record.get("webserver") or record.get("web-server")
+            if server:
+                technologies = [*technologies, server]
+            for technology in technologies[:10]:
+                drafts.append(
+                    ObservationDraft(
+                        kind=ObservationKind.VERSION,
+                        value=f"technology={technology}",
+                        asset_refs=assets,
+                    )
+                )
+        return tuple(drafts)
+
 
 class NucleiScanTool(_ScopedSandboxTool):
+    parser_id = ParserId.NUCLEI
     profile_id = "sandbox.nuclei@v1"
     executable = "nuclei"
     max_targets = 10
@@ -414,6 +529,7 @@ class NucleiScanTool(_ScopedSandboxTool):
 
 
 class SubfinderPassiveTool(_ScopedSandboxTool):
+    parser_id = ParserId.SUBFINDER
     """Passive subdomain enumeration; provider keys travel as env names only.
 
     The API-key channel is decided in md/threat-review-security-tools.md 2.7:
@@ -500,9 +616,7 @@ class SubfinderPassiveTool(_ScopedSandboxTool):
     def definition(self) -> ToolDefinition:
         return self._definition
 
-    def _validated_targets(
-        self, params: dict[str, Any], scope: ScopeContract
-    ) -> list[str]:
+    def _validated_targets(self, params: dict[str, Any], scope: ScopeContract) -> list[str]:
         domain = str(params["domain"])
         if not _NO_COMMA_OR_SPACE.fullmatch(domain) or domain.startswith("-"):
             raise ToolValidationError(
@@ -512,8 +626,7 @@ class SubfinderPassiveTool(_ScopedSandboxTool):
         decision = scope.evaluate(domain)
         if not decision.allowed:
             raise ToolScopeError(
-                f"{self.definition.id}: domain {domain!r} is out of scope: "
-                f"{decision.detail}"
+                f"{self.definition.id}: domain {domain!r} is out of scope: {decision.detail}"
             )
         return [domain]
 
@@ -525,18 +638,12 @@ class SubfinderPassiveTool(_ScopedSandboxTool):
         for source, reference in raw_keys.items():
             source = str(source)
             if source in self._KEYLESS:
-                raise ToolValidationError(
-                    f"{self.definition.id}: source {source!r} needs no key"
-                )
+                raise ToolValidationError(f"{self.definition.id}: source {source!r} needs no key")
             if source not in self._KEYED:
-                raise ToolValidationError(
-                    f"{self.definition.id}: unknown keyed source {source!r}"
-                )
+                raise ToolValidationError(f"{self.definition.id}: unknown keyed source {source!r}")
             value = str(reference)
             if not value:
-                raise ToolValidationError(
-                    f"{self.definition.id}: key for {source!r} is empty"
-                )
+                raise ToolValidationError(f"{self.definition.id}: key for {source!r} is empty")
             if "\n" in value or "\r" in value:
                 raise ToolValidationError(
                     f"{self.definition.id}: key for {source!r} must be a single line"
@@ -549,17 +656,12 @@ class SubfinderPassiveTool(_ScopedSandboxTool):
         requested = [str(source) for source in params.get("sources") or ()]
         unknown = [source for source in requested if source not in self._ALL_SOURCES]
         if unknown:
-            raise ToolValidationError(
-                f"{self.definition.id}: unknown sources {', '.join(unknown)}"
-            )
+            raise ToolValidationError(f"{self.definition.id}: unknown sources {', '.join(unknown)}")
         sources = list(dict.fromkeys([*(requested or self._KEYLESS), *keys]))
-        missing = [
-            source for source in sources if source in self._KEYED and source not in keys
-        ]
+        missing = [source for source in sources if source in self._KEYED and source not in keys]
         if missing:
             raise ToolValidationError(
-                f"{self.definition.id}: sources need a key in 'keys': "
-                f"{', '.join(missing)}"
+                f"{self.definition.id}: sources need a key in 'keys': {', '.join(missing)}"
             )
         return sources
 
@@ -586,16 +688,12 @@ class SubfinderPassiveTool(_ScopedSandboxTool):
             ",".join(sources),
         ]
 
-    def build_env(
-        self, params: dict[str, Any]
-    ) -> tuple[dict[str, str], dict[str, str]]:
+    def build_env(self, params: dict[str, Any]) -> tuple[dict[str, str], dict[str, str]]:
         keys = self._validated_keys(params)
         # HOME on the tmpfs: subfinder creates its provider config file and the
         # rootfs is read-only. Values here carry no secrets.
         env = {"HOME": "/tmp", "TMPDIR": "/tmp"}
-        secret_env = {
-            f"{source.upper()}_API_KEY": value for source, value in keys.items()
-        }
+        secret_env = {f"{source.upper()}_API_KEY": value for source, value in keys.items()}
         return env, secret_env
 
     def summarize(self, stdout: str) -> list[str]:
@@ -621,6 +719,7 @@ class SubfinderPassiveTool(_ScopedSandboxTool):
 
 
 class DnsxResolveTool(_ScopedSandboxTool):
+    parser_id = ParserId.DNSX
     """Resolve in-scope names through the pinned DoH resolver over SOCKS5.
 
     The resolver lives in the signed profile, so the model cannot redirect
@@ -674,14 +773,11 @@ class DnsxResolveTool(_ScopedSandboxTool):
     def definition(self) -> ToolDefinition:
         return self._definition
 
-    def _validated_targets(
-        self, params: dict[str, Any], scope: ScopeContract
-    ) -> list[str]:
+    def _validated_targets(self, params: dict[str, Any], scope: ScopeContract) -> list[str]:
         hosts = [str(host) for host in params["hosts"]]
         if not 1 <= len(hosts) <= self.max_targets:
             raise ToolValidationError(
-                f"{self.definition.id}: expected 1..{self.max_targets} hosts, "
-                f"got {len(hosts)}"
+                f"{self.definition.id}: expected 1..{self.max_targets} hosts, got {len(hosts)}"
             )
         for host in hosts:
             if not _NO_COMMA_OR_SPACE.fullmatch(host) or host.startswith("-"):
@@ -692,8 +788,7 @@ class DnsxResolveTool(_ScopedSandboxTool):
             decision = scope.evaluate(host)
             if not decision.allowed:
                 raise ToolScopeError(
-                    f"{self.definition.id}: host {host!r} is out of scope: "
-                    f"{decision.detail}"
+                    f"{self.definition.id}: host {host!r} is out of scope: {decision.detail}"
                 )
         return hosts
 
@@ -703,17 +798,14 @@ class DnsxResolveTool(_ScopedSandboxTool):
             raise ToolValidationError(f"{self.definition.id}: types must not be empty")
         for item in types:
             if item not in self._TYPE_FLAGS:
-                raise ToolValidationError(
-                    f"{self.definition.id}: unknown record type {item!r}"
-                )
+                raise ToolValidationError(f"{self.definition.id}: unknown record type {item!r}")
         return list(dict.fromkeys(types))
 
     def _resolver(self) -> str:
         resolver = get_profile(self.profile_id).resolver_url
         if resolver is None:
             raise ToolValidationError(
-                f"{self.definition.id}: sandbox profile {self.profile_id} pins no "
-                "resolver"
+                f"{self.definition.id}: sandbox profile {self.profile_id} pins no resolver"
             )
         return resolver
 
@@ -776,7 +868,8 @@ class DnsxResolveTool(_ScopedSandboxTool):
         output = super().invoke(params, scope)
         # Zero parsed lines on a successful exit means the resolver never
         # answered — not that the names are dead.
-        if output.exit_code == 0 and not output.stdout.startswith("# summary\n"):
+        raw = output.artifacts[0].data.decode() if output.artifacts else output.stdout
+        if output.exit_code == 0 and not self.summarize(raw):
             raise ToolExecutionError(
                 f"{self.definition.id}: resolver {self._resolver()} answered nothing "
                 f"(exit 0, no records, no NXDOMAIN)"
@@ -785,6 +878,7 @@ class DnsxResolveTool(_ScopedSandboxTool):
 
 
 class NmapScanTool(_ScopedSandboxTool):
+    parser_id = ParserId.NMAP
     """Port scan on a direct-class profile: the adapter is the only gate.
 
     `-sT` keeps the sandbox at `--cap-drop ALL` (no raw sockets) and `-Pn`
@@ -846,21 +940,16 @@ class NmapScanTool(_ScopedSandboxTool):
             value = str(ports)
             if not _PORTS.fullmatch(value):
                 raise ToolValidationError(
-                    f"{self.definition.id}: ports must look like 80,443,8000-8100: "
-                    f"{value!r}"
+                    f"{self.definition.id}: ports must look like 80,443,8000-8100: {value!r}"
                 )
             for part in value.split(","):
                 high = int(part.split("-")[-1])
                 if high > 65535:
-                    raise ToolValidationError(
-                        f"{self.definition.id}: port {high} is above 65535"
-                    )
+                    raise ToolValidationError(f"{self.definition.id}: port {high} is above 65535")
             return ["-p", value]
         flags = self._PROFILE_FLAGS.get(str(profile))
         if flags is None:
-            raise ToolValidationError(
-                f"{self.definition.id}: unknown profile {profile!r}"
-            )
+            raise ToolValidationError(f"{self.definition.id}: unknown profile {profile!r}")
         return list(flags)
 
     def build_args(self, params: dict[str, Any]) -> list[str]:
@@ -924,6 +1013,7 @@ class NmapScanTool(_ScopedSandboxTool):
 
 
 class FfufFuzzTool(_ScopedSandboxTool):
+    parser_id = ParserId.FFUF
     """Content discovery by fuzzing a URL path with a bundled wordlist.
 
     The wordlist rides on stdin (`-w /dev/stdin:FUZZ`) because the sandbox does
@@ -978,9 +1068,7 @@ class FfufFuzzTool(_ScopedSandboxTool):
     def definition(self) -> ToolDefinition:
         return self._definition
 
-    def _validated_targets(
-        self, params: dict[str, Any], scope: ScopeContract
-    ) -> list[str]:
+    def _validated_targets(self, params: dict[str, Any], scope: ScopeContract) -> list[str]:
         url = str(params["url"])
         if "FUZZ" not in url:
             raise ToolValidationError(
@@ -995,8 +1083,7 @@ class FfufFuzzTool(_ScopedSandboxTool):
         decision = scope.evaluate(parts.hostname)
         if not decision.allowed:
             raise ToolScopeError(
-                f"{self.definition.id}: host {parts.hostname!r} is out of scope: "
-                f"{decision.detail}"
+                f"{self.definition.id}: host {parts.hostname!r} is out of scope: {decision.detail}"
             )
         return [url]
 
@@ -1041,9 +1128,7 @@ class FfufFuzzTool(_ScopedSandboxTool):
             args += ["-e", ",".join(extensions)]
         return args
 
-    def build_env(
-        self, params: dict[str, Any]
-    ) -> tuple[dict[str, str], dict[str, str]]:
+    def build_env(self, params: dict[str, Any]) -> tuple[dict[str, str], dict[str, str]]:
         # ffuf writes a scraper config under $HOME and the rootfs is read-only.
         return {"HOME": "/tmp", "TMPDIR": "/tmp", "XDG_CACHE_HOME": "/root/.cache"}, {}
 
@@ -1052,7 +1137,7 @@ class FfufFuzzTool(_ScopedSandboxTool):
 
     def summarize(self, stdout: str) -> list[str]:
         try:
-            document = json.loads(stdout[stdout.index("{"):])
+            document = json.loads(stdout[stdout.index("{") :])
         except (ValueError, json.JSONDecodeError):
             return []
         if not isinstance(document, dict):
@@ -1095,16 +1180,9 @@ def _research_payload(stdout: str) -> dict[str, Any] | None:
 
 _RESEARCH_USER_AGENTS = {
     "browser": "",
-    "googlebot": (
-        "Mozilla/5.0 (compatible; Googlebot/2.1; "
-        "+http://www.google.com/bot.html)"
-    ),
-    "yandexbot": (
-        "Mozilla/5.0 (compatible; YandexBot/3.0; +http://yandex.com/bots)"
-    ),
-    "bingbot": (
-        "Mozilla/5.0 (compatible; bingbot/2.0; +http://www.bing.com/bingbot.htm)"
-    ),
+    "googlebot": ("Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"),
+    "yandexbot": ("Mozilla/5.0 (compatible; YandexBot/3.0; +http://yandex.com/bots)"),
+    "bingbot": ("Mozilla/5.0 (compatible; bingbot/2.0; +http://www.bing.com/bingbot.htm)"),
     "duckduckbot": "DuckDuckBot/1.1; (+http://duckduckgo.com/duckduckbot.html)",
 }
 _RESEARCH_IP_MARKERS = (
@@ -1143,9 +1221,7 @@ def _research_access_block(payload: dict[str, Any]) -> dict[str, Any] | None:
         status = int(payload.get("status") or 0)
     except (TypeError, ValueError):
         status = 0
-    evidence = "\n".join(
-        str(payload.get(key) or "") for key in ("title", "text", "html")
-    ).lower()
+    evidence = "\n".join(str(payload.get(key) or "") for key in ("title", "text", "html")).lower()
     if status == 429:
         reason = "http_429"
     elif any(marker in evidence for marker in _RESEARCH_IP_MARKERS):
@@ -1161,13 +1237,10 @@ def _research_access_block(payload: dict[str, Any]) -> dict[str, Any] | None:
         }
     if status == 403:
         reason = "http_403"
-    elif status in (406, 503) and any(
-        marker in evidence for marker in _RESEARCH_WAF_MARKERS
-    ):
+    elif status in (406, 503) and any(marker in evidence for marker in _RESEARCH_WAF_MARKERS):
         reason = "waf_challenge_marker"
     elif status == 200 and any(
-        marker in evidence
-        for marker in ("cf-chl", "checking your browser", "just a moment...")
+        marker in evidence for marker in ("cf-chl", "checking your browser", "just a moment...")
     ):
         reason = "interstitial_challenge"
     else:
@@ -1206,9 +1279,7 @@ def _research_block_summary(payload: dict[str, Any]) -> list[str]:
     status = block.get("status", payload.get("status", "?"))
     lines = [f"access_block: {kind} (status={status}, reason={reason})"]
     if block.get("operator_action_required"):
-        lines.append(
-            "operator_action_required: continue | change-vpn | activate-proxy | stop"
-        )
+        lines.append("operator_action_required: continue | change-vpn | activate-proxy | stop")
     return lines
 
 
@@ -1228,7 +1299,9 @@ if raw:
     }
 """
 
-_READ_SCRIPT = _PROXY_BOOTSTRAP + """
+_READ_SCRIPT = (
+    _PROXY_BOOTSTRAP
+    + """
 url, max_chars, want_shot = sys.argv[1], int(sys.argv[2]), sys.argv[3] == "1"
 profile, user_agent = sys.argv[4], sys.argv[5]
 with Camoufox(**opts) as browser:
@@ -1257,8 +1330,11 @@ with Camoufox(**opts) as browser:
         "screenshot": shot,
     }))
 """
+)
 
-_SEARCH_SCRIPT = _PROXY_BOOTSTRAP + """
+_SEARCH_SCRIPT = (
+    _PROXY_BOOTSTRAP
+    + """
 query, count = sys.argv[1], int(sys.argv[2])
 profile, user_agent = sys.argv[3], sys.argv[4]
 search_url = "https://html.duckduckgo.com/html/?q=" + query.replace(" ", "+")
@@ -1279,6 +1355,7 @@ print(json.dumps({"query": query, "search_url": search_url, "status": status,
                   "user_agent_profile": profile, "user_agent": user_agent,
                   "results": results}))
 """
+)
 
 
 class ResearchReadTool(_ScopedSandboxTool):
@@ -1329,9 +1406,7 @@ class ResearchReadTool(_ScopedSandboxTool):
     def definition(self) -> ToolDefinition:
         return self._definition
 
-    def _validated_targets(
-        self, params: dict[str, Any], scope: ScopeContract
-    ) -> list[str]:
+    def _validated_targets(self, params: dict[str, Any], scope: ScopeContract) -> list[str]:
         url = str(params["url"])
         require_http_scheme(self.definition.id, "url", url)
         parts = urlsplit(url)
@@ -1342,8 +1417,7 @@ class ResearchReadTool(_ScopedSandboxTool):
         decision = scope.evaluate(parts.hostname)
         if not decision.allowed:
             raise ToolScopeError(
-                f"{self.definition.id}: host {parts.hostname!r} is out of scope: "
-                f"{decision.detail}"
+                f"{self.definition.id}: host {parts.hostname!r} is out of scope: {decision.detail}"
             )
         return [url]
 
@@ -1369,9 +1443,7 @@ class ResearchReadTool(_ScopedSandboxTool):
     def annotate_stdout(self, stdout: str) -> str:
         return _annotate_research_stdout(stdout)
 
-    def build_env(
-        self, params: dict[str, Any]
-    ) -> tuple[dict[str, str], dict[str, str]]:
+    def build_env(self, params: dict[str, Any]) -> tuple[dict[str, str], dict[str, str]]:
         # The container runs as nobody (HOME=/nonexistent, read-only), so HOME
         # moves to the tmpfs; the browser build stays in the image cache via
         # XDG_CACHE_HOME, otherwise camoufox downloads 100+ MB per run.
@@ -1398,6 +1470,12 @@ class ResearchReadTool(_ScopedSandboxTool):
                 break
         return lines
 
+    def observation_drafts(
+        self, stdout: str, params: dict[str, Any]
+    ) -> tuple[ObservationDraft, ...]:
+        parsed = default_parser_registry().parse(ParserId.RESEARCH, stdout)
+        return parsed.observations
+
     def invoke(self, params: dict[str, Any], scope: ScopeContract) -> ToolOutput:
         output = super().invoke(params, scope)
         payload = _research_payload(output.stdout)
@@ -1405,13 +1483,9 @@ class ResearchReadTool(_ScopedSandboxTool):
             return output
         screenshot = str(payload.get("screenshot") or "")
         if screenshot:
-            output = ToolOutput(
+            return replace(
+                output,
                 stdout=f"{output.stdout}\n\n# screenshot (base64 png)\n{screenshot}\n",
-                stderr=output.stderr,
-                exit_code=output.exit_code,
-                timed_out=output.timed_out,
-                secrets=output.secrets,
-                egress_events=output.egress_events,
                 traffic=(
                     {
                         "method": "GET",
@@ -1421,14 +1495,8 @@ class ResearchReadTool(_ScopedSandboxTool):
                     },
                 ),
             )
-            return output
-        return ToolOutput(
-            stdout=output.stdout,
-            stderr=output.stderr,
-            exit_code=output.exit_code,
-            timed_out=output.timed_out,
-            secrets=output.secrets,
-            egress_events=output.egress_events,
+        return replace(
+            output,
             traffic=(
                 {
                     "method": "GET",
@@ -1486,9 +1554,7 @@ class ResearchSearchTool(_ScopedSandboxTool):
     def definition(self) -> ToolDefinition:
         return self._definition
 
-    def _validated_targets(
-        self, params: dict[str, Any], scope: ScopeContract
-    ) -> list[str]:
+    def _validated_targets(self, params: dict[str, Any], scope: ScopeContract) -> list[str]:
         query = str(params["query"]).strip()
         if not query:
             raise ToolValidationError(f"{self.definition.id}: query is empty")
@@ -1500,18 +1566,14 @@ class ResearchSearchTool(_ScopedSandboxTool):
         query = (params.get("targets") or [params["query"]])[0]
         count = int(params.get("count", 10))
         if not 1 <= count <= 20:
-            raise ToolValidationError(
-                f"{self.definition.id}: count must be 1..20, got {count}"
-            )
+            raise ToolValidationError(f"{self.definition.id}: count must be 1..20, got {count}")
         profile, user_agent = _research_user_agent(params, self.definition.id)
         return ["-c", _SEARCH_SCRIPT, str(query), str(count), profile, user_agent]
 
     def annotate_stdout(self, stdout: str) -> str:
         return _annotate_research_stdout(stdout)
 
-    def build_env(
-        self, params: dict[str, Any]
-    ) -> tuple[dict[str, str], dict[str, str]]:
+    def build_env(self, params: dict[str, Any]) -> tuple[dict[str, str], dict[str, str]]:
         return {"HOME": "/tmp", "TMPDIR": "/tmp", "XDG_CACHE_HOME": "/root/.cache"}, {}
 
     def summarize(self, stdout: str) -> list[str]:
@@ -1533,6 +1595,12 @@ class ResearchSearchTool(_ScopedSandboxTool):
                 break
         return lines or ["no results"]
 
+    def observation_drafts(
+        self, stdout: str, params: dict[str, Any]
+    ) -> tuple[ObservationDraft, ...]:
+        parsed = default_parser_registry().parse(ParserId.RESEARCH, stdout)
+        return parsed.observations
+
     def invoke(self, params: dict[str, Any], scope: ScopeContract) -> ToolOutput:
         output = super().invoke(params, scope)
         payload = _research_payload(output.stdout)
@@ -1544,13 +1612,8 @@ class ResearchSearchTool(_ScopedSandboxTool):
             if isinstance(result, dict)
         )
         search_url = str(payload.get("search_url", ""))
-        return ToolOutput(
-            stdout=output.stdout,
-            stderr=output.stderr,
-            exit_code=output.exit_code,
-            timed_out=output.timed_out,
-            secrets=output.secrets,
-            egress_events=output.egress_events,
+        return replace(
+            output,
             traffic=(
                 {
                     "method": "GET",

@@ -1,11 +1,17 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from typing import Any, cast
 
+from samurai_ai.domain.capability_graph import SessionHealthState
+from samurai_ai.domain.evidence import EvidenceKind, EvidenceRef, EvidenceRole
 from samurai_ai.domain.execution import (
     ApprovalRequiredError,
+    ExternalOutcome,
+    FailureClass,
     OutputTrust,
     PromptInjectionScanner,
     SecretRedactor,
@@ -16,6 +22,9 @@ from samurai_ai.domain.execution import (
     ToolRun,
     ToolRunStatus,
     ToolStateError,
+    failure_class_for_exception,
+    recovery_for,
+    redact_failure_detail,
 )
 from samurai_ai.domain.kernel import Approval, ApprovalStatus, ArtifactKind, RiskClass
 from samurai_ai.domain.offline import check_tool
@@ -31,18 +40,50 @@ from samurai_ai.domain.permission import (
 )
 from samurai_ai.domain.scope_guard import ScopeGuardError, guard, infra_hosts
 from samurai_ai.domain.vault import SecretNotFoundError, SecretScopeError, secret_references
+from samurai_ai.domain.web import RequestTemplate, RequestTemplateRecord
 from samurai_ai.execution.registry import ToolOutput, ToolRegistry, default_registry
+from samurai_ai.services.action_scheduler import ActionAttributionError, ActionScheduler
+from samurai_ai.services.binary_fuzzing import BinaryFuzzService
+from samurai_ai.services.context import ContextService
+from samurai_ai.services.execution_scheduler import ExecutionScheduler
+from samurai_ai.services.exploits import ExploitArtifactStore
+from samurai_ai.services.fuzzing import FuzzingService
 from samurai_ai.services.kernel import ApprovalNotFoundError, KernelService
+from samurai_ai.services.killchain import KillchainService
+from samurai_ai.services.observations import ObservationService
 from samurai_ai.services.operations import OperationService
 from samurai_ai.services.recovery import RecoveryService
+from samurai_ai.services.redaction import redact_json_value
+from samurai_ai.services.researcher import ResearcherService
+from samurai_ai.services.source_analysis import SourceAnalysisService
 from samurai_ai.services.tool_keys import inject
+from samurai_ai.services.tool_retrieval import ToolRetrievalService
 from samurai_ai.services.traffic import TrafficService
 from samurai_ai.services.vault import VaultService
+from samurai_ai.services.web_sessions import WebSessionService
+from samurai_ai.storage.constraints import ConstraintRepository
 from samurai_ai.storage.execution import ToolRunRepository
+from samurai_ai.storage.fuzzing import FuzzRepository
+from samurai_ai.storage.graph import GraphRepository
+from samurai_ai.storage.observations import ObservationRepository
+from samurai_ai.storage.replay import ReplayRepository
+from samurai_ai.storage.research import ResearchRepository
+from samurai_ai.storage.surface import SurfaceRepository
+from samurai_ai.storage.web_sessions import WebSessionRepository
 
 
 class ToolRunNotFoundError(LookupError):
     pass
+
+
+def _failure_metadata(run: ToolRun) -> dict[str, Any]:
+    recovery = recovery_for(run.failure_class)
+    return {
+        "failure_class": run.failure_class.value if run.failure_class is not None else None,
+        "failure_detail_redacted": run.failure_detail_redacted,
+        "external_outcome": run.external_outcome.value,
+        "recovery_action": recovery.value if recovery is not None else None,
+    }
 
 
 class ToolExecutionService:
@@ -59,12 +100,28 @@ class ToolExecutionService:
         traffic: TrafficService | None = None,
         permission_rules: Callable[[], tuple[PermissionRule, ...]] | None = None,
         permission_mode: Callable[[], str | None] | None = None,
+        observations: ObservationService | None = None,
     ) -> None:
         self.operations = operations
         self.kernel = kernel
         self.recovery = recovery
         self.runs = runs
         self.registry = registry or default_registry()
+        self.action_scheduler = ActionScheduler(
+            operations,
+            kernel,
+            SurfaceRepository(operations.repository.database),
+            GraphRepository(operations.repository.database),
+            runs,
+            tools=self.registry,
+        )
+        self.execution_scheduler = ExecutionScheduler(operations, max_concurrent=2)
+        self.tool_retrieval = ToolRetrievalService(
+            operations,
+            self.registry,
+            SurfaceRepository(operations.repository.database),
+            settings=self.recovery.recovery,
+        )
         self.redactor = redactor or SecretRedactor()
         self.scanner = scanner or PromptInjectionScanner()
         self.vault = vault
@@ -73,6 +130,34 @@ class ToolExecutionService:
         #: executor, daemon) obeys it, not just the ones that remembered to ask
         self.permission_rules = permission_rules
         self.permission_mode = permission_mode
+        self.observations = observations or ObservationService(
+            operations,
+            kernel,
+            ObservationRepository(operations.repository.database),
+            runs=runs,
+            redactor=self.redactor,
+        )
+        self.context = ContextService(
+            operations,
+            self.observations,
+            ConstraintRepository(operations.repository.database),
+            redactor=self.redactor,
+            permission_mode=self.permission_mode,
+        )
+        self.researcher = ResearcherService(
+            operations, ResearchRepository(operations.repository.database)
+        )
+        self.replay = ReplayRepository(operations.repository.database)
+        self.observations.subscribe(self.researcher.on_observation)
+        self.web_sessions = WebSessionService(
+            operations, WebSessionRepository(operations.repository.database)
+        )
+        self.fuzzing = FuzzingService(
+            operations, self, kernel, FuzzRepository(operations.repository.database)
+        )
+        self.binary_fuzzing = BinaryFuzzService(kernel, runs)
+        self.source_analysis = SourceAnalysisService(kernel)
+        self.capabilities = KillchainService(operations, kernel)
         #: set by the host: () -> (mode, writable_roots) for host shell confinement.
         #: "off" | "write" | "strict"; roots are the trusted filesystem boundary.
         self.sandbox_policy: Callable[[], tuple[str, tuple[str, ...]]] | None = None
@@ -121,6 +206,22 @@ class ToolExecutionService:
                 return run
         return None
 
+    def unobserved_parameter_repeat(
+        self, operation_id: str, tool_id: str, params: dict[str, Any]
+    ) -> ToolRun | None:
+        """Fail closed before an identical exploit retries an unobserved action."""
+        candidate = json.dumps(self._redact_params(params)[0], ensure_ascii=False, sort_keys=True)
+        for run in reversed(self.runs.list_runs(operation_id)):
+            if run.tool_id != tool_id or run.status not in (
+                ToolRunStatus.TIMEOUT,
+                ToolRunStatus.UNKNOWN,
+            ):
+                continue
+            previous = json.dumps(run.parameters, ensure_ascii=False, sort_keys=True)
+            if previous == candidate:
+                return run
+        return None
+
     def run_tool(
         self,
         operation_id: str,
@@ -128,6 +229,7 @@ class ToolExecutionService:
         params: dict[str, Any] | None = None,
         *,
         task_id: str | None = None,
+        intent_id: str | None = None,
         approval_id: str | None = None,
         tool_version: int | None = None,
         approval_resolver: Callable[[str], bool] | None = None,
@@ -143,6 +245,7 @@ class ToolExecutionService:
                     tool_id,
                     params,
                     task_id=task_id,
+                    intent_id=intent_id,
                     approval_id=approval_id,
                     tool_version=tool_version,
                     approval_resolver=approval_resolver,
@@ -150,6 +253,12 @@ class ToolExecutionService:
                 ),
             )
         operation = self.operations.get(operation_id)
+        if intent_id is not None:
+            if task_id is None:
+                raise ActionAttributionError("intent attribution requires a task")
+            self.action_scheduler.check_tool_call(
+                operation_id, task_id, intent_id, tool_id, params or {}
+            )
         # resolvers and the platform API are plumbing, not targets: the mode's
         # infra rides on the contract so adapters and the central guard agree
         operation = operation.model_copy(
@@ -173,14 +282,28 @@ class ToolExecutionService:
                 **validated,
                 "command": bound_network_command(str(validated["command"])),
             }
+        if getattr(adapter, "reject_unobserved_repeat", False):
+            previous = self.unobserved_parameter_repeat(operation_id, tool_id, validated)
+            if previous is not None:
+                raise ToolStateError(
+                    f"{tool_id} previous run {previous.id} is {previous.status.value}; "
+                    "reconcile the target before repeating the same exploit parameters"
+                )
         # the rule book answers before anything is prepared: a denied call must
         # not fail on a missing image first
         decision = self.rule_decision(definition, validated)
         if decision is not None and decision.is_denied:
             rule = decision.rule.format() if decision.rule is not None else "deny"
             raise ToolDeniedError(f"{definition.id} denied by rule {rule}")
+        secret_validator = getattr(adapter, "validate_secrets", None)
+        if callable(secret_validator):
+            secret_validator(validated)
+        resolved_secrets: list[str] = []
         resolved = self._resolve_params(
-            validated, operation_id, optional=_optional_params(definition)
+            validated,
+            operation_id,
+            optional=_optional_params(definition),
+            secret_sink=resolved_secrets,
         )
         preflight = getattr(adapter, "preflight", None)
         if callable(preflight):
@@ -214,6 +337,7 @@ class ToolExecutionService:
         run = ToolRun(
             operation_id=operation_id,
             task_id=task_id,
+            intent_id=intent_id,
             tool_id=definition.id,
             tool_version=definition.version,
             parameters=redacted_params,
@@ -251,15 +375,25 @@ class ToolExecutionService:
                 exempt=tuple(getattr(adapter, "scope_exempt", ())),
             )
         except ScopeGuardError as exc:
+            detail = redact_failure_detail(str(exc), self.redactor)
             run.start()
-            run.fail()
+            run.fail(
+                failure_class=FailureClass.SCOPE,
+                failure_detail_redacted=detail,
+                external_outcome=ExternalOutcome.NOT_ATTEMPTED,
+            )
             self.runs.save_run(
                 run,
                 expected_version,
                 OperationEvent(
                     operation_id=operation_id,
                     event_type="tool.run.failed",
-                    payload={"run_id": run.id, "reason": str(exc)},
+                    payload={
+                        "run_id": run.id,
+                        "tool_id": run.tool_id,
+                        "reason": detail,
+                        **_failure_metadata(run),
+                    },
                 ),
             )
             raise
@@ -281,14 +415,37 @@ class ToolExecutionService:
         try:
             resolved["_run_id"] = run.id
             resolved["_operation_id"] = operation_id
+            resolved["_task_id"] = task_id
+            if getattr(adapter, "artifact_native", False):
+                resolved["_exploit_store"] = ExploitArtifactStore(self.kernel, self.runs)
+            if getattr(adapter, "web_session_native", False):
+                resolved["_web_service"] = self.web_sessions
+                resolved["_web_secret_values"] = tuple(resolved_secrets)
+                resolved["_intent_id"] = run.intent_id
+            if getattr(adapter, "fuzz_native", False):
+                resolved["_fuzz_service"] = self.fuzzing
+                resolved["_intent_id"] = run.intent_id
+            if getattr(adapter, "binary_fuzz_native", False):
+                resolved["_binary_fuzz_service"] = self.binary_fuzzing
+            if getattr(adapter, "source_analysis_native", False):
+                resolved["_source_analysis_service"] = self.source_analysis
+            if getattr(adapter, "research_native", False):
+                resolved["_research_service"] = self.researcher
+            if getattr(adapter, "catalog_native", False):
+                resolved["_tool_registry"] = self.registry
             output = adapter.invoke(resolved, operation.scope)
-        except ToolExecutionError:
-            self._fail_run(run, action.id)
+        except ToolExecutionError as exc:
+            self._fail_run(run, action.id, exc)
             raise
         except Exception as exc:  # adapter contract violation; fail closed
-            self._fail_run(run, action.id)
+            self._fail_run(run, action.id, exc)
             raise ToolExecutionError(f"tool {definition.id} failed: {exc}") from exc
-        return self._finish_run(run, action.id, output)
+        try:
+            return self._finish_run(run, action.id, output)
+        except Exception:
+            if run.tool_id == "source.analyze":
+                self.source_analysis.commit_cleanup(run.id)
+            raise
 
     def _apply_sandbox(self, adapter: Any) -> None:
         """Hand a host adapter its invocation cwd and confinement policy."""
@@ -382,6 +539,19 @@ class ToolExecutionService:
         expected_version = run.version
         for secret in output.secrets:
             self.redactor.register(secret)
+        template_record: RequestTemplateRecord | None = None
+        try:
+            template_record = self._replay_template_record(run, output)
+        except (ValueError, ToolExecutionError) as exc:
+            if not output.unknown and not output.timed_out:
+                output = replace(
+                    output,
+                    exit_code=1,
+                    failure_class=FailureClass.INTERNAL,
+                    failure_detail=f"replay provenance failed: {exc}",
+                    external_outcome=ExternalOutcome.OBSERVED,
+                    request_template=None,
+                )
         stdout_result = self.redactor.redact(output.stdout)
         stderr_result = self.redactor.redact(output.stderr)
         redaction_count = stdout_result.count + stderr_result.count
@@ -395,6 +565,22 @@ class ToolExecutionService:
         if output.traffic:
             self._record_traffic(run, output)
         artifact_ids: list[str] = []
+        for produced in output.artifacts:
+            artifact = self.kernel.register_artifact(
+                run.operation_id,
+                produced.kind,
+                "",
+                data=produced.data,
+                summary=produced.summary,
+                task_id=run.task_id,
+                finding_id=produced.finding_id,
+                created_by=f"tool:{run.tool_id}",
+                extension=produced.extension,
+                source_run_id=run.id,
+                artifact_id=produced.id,
+                metadata=produced.metadata,
+            )
+            artifact_ids.append(artifact.id)
         stdout_artifact_id = self._register_output_artifact(run, stdout_result.text, is_stdout=True)
         if stdout_artifact_id is not None:
             artifact_ids.append(stdout_artifact_id)
@@ -404,15 +590,26 @@ class ToolExecutionService:
         if stderr_artifact_id is not None:
             artifact_ids.append(stderr_artifact_id)
 
+        failure_detail = redact_failure_detail(
+            output.failure_detail or stderr_result.text, self.redactor
+        )
         if output.unknown:
-            run.mark_unknown(exit_code=output.exit_code)
+            run.mark_unknown(
+                exit_code=output.exit_code,
+                failure_detail_redacted=failure_detail,
+                failure_class=output.failure_class or FailureClass.TRANSPORT_UNKNOWN,
+            )
             run.redaction_count = redaction_count
             run.injection_warnings = warnings
             run.stdout_artifact_id = stdout_artifact_id
             run.stderr_artifact_id = stderr_artifact_id
             event_type = "tool.run.unknown"
         elif output.timed_out:
-            run.mark_timeout(exit_code=output.exit_code)
+            run.mark_timeout(
+                exit_code=output.exit_code,
+                failure_detail_redacted=failure_detail,
+                failure_class=output.failure_class or FailureClass.TIMEOUT,
+            )
             run.redaction_count = redaction_count
             run.injection_warnings = warnings
             run.stdout_artifact_id = stdout_artifact_id
@@ -434,6 +631,9 @@ class ToolExecutionService:
                 stderr_artifact_id=stderr_artifact_id,
                 redaction_count=redaction_count,
                 injection_warnings=warnings,
+                failure_class=output.failure_class,
+                failure_detail_redacted=failure_detail,
+                external_outcome=output.external_outcome or ExternalOutcome.OBSERVED,
             )
             event_type = "tool.run.failed"
         payload: dict[str, Any] = {
@@ -442,23 +642,27 @@ class ToolExecutionService:
             "exit_code": run.exit_code,
             "redaction_count": redaction_count,
             "injection_warnings": list(warnings),
+            **_failure_metadata(run),
         }
         if output.egress_events:
             payload["egress"] = list(output.egress_events)
-        self.runs.save_run(
-            run,
-            expected_version,
-            OperationEvent(
-                operation_id=run.operation_id,
-                event_type=event_type,
-                payload=payload,
-            ),
-        )
+        with self.operations.repository.database.transaction():
+            if template_record is not None:
+                self.replay.add_template(template_record)
+            self.runs.save_run(
+                run,
+                expected_version,
+                OperationEvent(
+                    operation_id=run.operation_id,
+                    event_type=event_type,
+                    payload=payload,
+                ),
+            )
         if run.status is ToolRunStatus.COMPLETED:
             self.recovery.complete_action(action_id)
         else:
             self.recovery.fail_action(action_id, reason=run.status.value)
-        return ToolResult(
+        result = ToolResult(
             run=run,
             stdout=stdout_result.text,
             stderr=stderr_result.text,
@@ -467,6 +671,92 @@ class ToolExecutionService:
             redaction_count=redaction_count,
             injection_warnings=warnings,
         )
+        observations = self.observations.record(
+            result, output.observations, intent_id=run.intent_id
+        )
+        cleanup_warning = ""
+        if run.tool_id == "binary.fuzz":
+            cleanup_warning = self.binary_fuzzing.commit_cleanup(run.id)
+        elif run.tool_id == "source.analyze":
+            cleanup_warning = self.source_analysis.commit_cleanup(run.id)
+        health_warning = self._record_web_close_health(run)
+        return result.model_copy(
+            update={
+                "observation_ids": tuple(item.id for item in observations),
+                "stderr": result.stderr + cleanup_warning + health_warning,
+            }
+        )
+
+    def _replay_template_record(
+        self, run: ToolRun, output: ToolOutput
+    ) -> RequestTemplateRecord | None:
+        if run.tool_id != "web.session" or output.request_template is None:
+            return None
+        session_id = str(run.parameters.get("session_id") or "")
+        if not session_id:
+            raise ToolStateError("request template provenance requires a session id")
+        for secret in output.secrets:
+            self.redactor.register(secret)
+            self.redactor.register_json(secret)
+            self.redactor.register_url(secret)
+            self.redactor.register_sha256(secret)
+        redacted = RequestTemplate.model_validate(
+            redact_json_value(
+                output.request_template.model_dump(mode="json"),
+                self.redactor,
+                exact_keys=True,
+                schema_keys=True,
+            )
+        )
+        canonical = json.dumps(
+            redacted.model_dump(mode="json"), sort_keys=True, separators=(",", ":"),
+            ensure_ascii=False,
+        )
+        return RequestTemplateRecord(
+            operation_id=run.operation_id,
+            session_id=session_id,
+            source_run_id=run.id,
+            template=redacted,
+            sha256=hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
+        )
+
+    def _record_replay_template(self, run: ToolRun, output: ToolOutput) -> None:
+        record = self._replay_template_record(run, output)
+        if record is not None:
+            self.replay.add_template(record)
+
+    def _record_web_close_health(self, run: ToolRun) -> str:
+        if (
+            run.tool_id != "web.session"
+            or run.status is not ToolRunStatus.COMPLETED
+            or run.parameters.get("action") != "close"
+        ):
+            return ""
+        session_id = str(run.parameters.get("session_id") or "")
+        reproduction_id = run.stdout_artifact_id
+        if not session_id or not reproduction_id:
+            return "\n[capability] close health evidence was unavailable"
+        try:
+            self.capabilities.record_session_health(
+                run.operation_id,
+                session_id,
+                SessionHealthState.CLOSED,
+                (
+                    EvidenceRef(
+                        kind=EvidenceKind.RUN, id=run.id, role=EvidenceRole.SOURCE
+                    ),
+                    EvidenceRef(
+                        kind=EvidenceKind.ARTIFACT,
+                        id=reproduction_id,
+                        role=EvidenceRole.REPRODUCTION,
+                    ),
+                ),
+                actor="web-session-adapter",
+                reason="web_session_closed",
+            )
+        except Exception:  # persisted WebSession CLOSED remains authoritative
+            return "\n[capability] close health journal was unavailable"
+        return ""
 
     def _record_traffic(self, run: ToolRun, output: ToolOutput) -> None:
         """Evidence the adapter brought back; redacted, never fatal.
@@ -483,26 +773,42 @@ class ToolExecutionService:
                     str(candidate.get("method", "GET")),
                     str(candidate.get("url", "")),
                     int(candidate.get("status", 0)),
-                    str(candidate.get("request_body", "")),
+                    self.redactor.redact(str(candidate.get("request_body", ""))).text,
                     self.redactor.redact(str(candidate.get("response_body", ""))).text,
                     created_by=f"tool:{run.tool_id}",
+                    source_run_id=run.id,
                 )
             except Exception:
                 continue
 
-    def _fail_run(self, run: ToolRun, action_id: str) -> None:
+    def _fail_run(self, run: ToolRun, action_id: str, error: BaseException) -> None:
         expected_version = run.version
-        run.fail()
+        failure_class = failure_class_for_exception(error)
+        detail = redact_failure_detail(str(error), self.redactor)
+        external_outcome = getattr(error, "external_outcome", ExternalOutcome.UNOBSERVED)
+        run.fail(
+            failure_class=failure_class,
+            failure_detail_redacted=detail,
+            external_outcome=ExternalOutcome(str(external_outcome)),
+        )
         self.runs.save_run(
             run,
             expected_version,
             OperationEvent(
                 operation_id=run.operation_id,
                 event_type="tool.run.failed",
-                payload={"run_id": run.id, "tool_id": run.tool_id, "exit_code": None},
+                payload={
+                    "run_id": run.id,
+                    "tool_id": run.tool_id,
+                    "exit_code": None,
+                    "reason": detail,
+                    **_failure_metadata(run),
+                },
             ),
         )
-        self.recovery.fail_action(action_id, reason="error")
+        self.recovery.fail_action(action_id, reason=failure_class.value)
+        if run.tool_id == "source.analyze":
+            self.source_analysis.commit_cleanup(run.id)
 
     def _register_output_artifact(
         self, run: ToolRun, content: str, *, is_stdout: bool
@@ -525,6 +831,7 @@ class ToolExecutionService:
         params: dict[str, Any],
         operation_id: str,
         optional: frozenset[str] = frozenset(),
+        secret_sink: list[str] | None = None,
     ) -> dict[str, Any]:
         def walk(value: Any) -> Any:
             if isinstance(value, str):
@@ -537,6 +844,8 @@ class ToolExecutionService:
                 resolved, plaintexts = self.vault.resolve_placeholders(value, operation_id)
                 for plaintext in plaintexts:
                     self.redactor.register(plaintext)
+                    if secret_sink is not None:
+                        secret_sink.append(plaintext)
                 return resolved
             if isinstance(value, list):
                 return [walk(item) for item in value]

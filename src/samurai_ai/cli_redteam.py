@@ -125,6 +125,7 @@ def register_redteam_commands(
     debrief_export.add_argument("operation_id")
     debrief_export.add_argument("debrief_id")
     debrief_export.add_argument("dest", type=Path)
+    debrief_export.add_argument("--actor", default="operator")
 
 
 def handle_redteam_command(
@@ -291,7 +292,9 @@ def _handle_debrief(args: argparse.Namespace, redteam: RedTeamService) -> int:
     if args.debrief_command == "show":
         print(redteam.read_debrief(args.operation_id, args.debrief_id), end="")
         return 0
-    manifest = redteam.export_debrief(args.operation_id, args.debrief_id, args.dest)
+    manifest = redteam.export_debrief(
+        args.operation_id, args.debrief_id, args.dest, actor=args.actor
+    )
     if args.json_output:
         _print_json(manifest.model_dump(mode="json"))
     else:

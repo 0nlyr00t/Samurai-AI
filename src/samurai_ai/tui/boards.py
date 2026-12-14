@@ -228,11 +228,29 @@ class BoardController:
     # -- coverage board ---------------------------------------------------
     def _coverage_rows(self, show_all: bool) -> list[Row]:
         """Mirror of the HUD line, with one reason per untested row."""
-        from samurai_ai.tui.coverage import MARKERS, check_rows, surface_rows
+        from samurai_ai.tui.coverage import (
+            MARKERS,
+            check_rows,
+            domain_rows,
+            domain_snapshot,
+            surface_rows,
+        )
         from samurai_ai.tui.killchain import hosts_in, scope_rows
 
         if self.operation is None:
             return []
+        snapshot = domain_snapshot(self)
+        if snapshot is not None:
+            rows = [
+                ("group", self.translator.t("board.group.checks"), "")
+            ]
+            for row in domain_rows(snapshot):
+                label = f"{MARKERS[row.state]} [{self.translator.t('cov.' + row.state.value)}] "
+                label += row.target
+                if row.reason:
+                    label += f" — {row.reason}"
+                rows.append(("item", f"coverage:{row.target}", label))
+            return rows
         touched = hosts_in(
             str(run.parameters.get("command", ""))
             for run in self.execution.list_runs(self.operation.id)[-40:]
@@ -245,7 +263,7 @@ class BoardController:
         ]
         # coverage keeps its own reason list even though TARGETS hides exclusions
         excluded = list(self.operation.scope.excludes)
-        rows: list[Row] = []
+        rows = []
         for group_key, group in (
             ("board.group.surface", surface_rows(targets, touched, excluded)),
             ("board.group.checks", check_rows(self._hunt_tasks())),
@@ -262,7 +280,9 @@ class BoardController:
     def _coverage_open(self, item_id: str) -> None:
         """Enter on a coverage row goes to the thing still to be checked."""
         kind, _, target = item_id.partition(":")
-        if kind == "host":
+        if kind == "coverage":
+            self._show_task_board()
+        elif kind == "host":
             self._show_scope(target)
         else:
             self._show_task_board()

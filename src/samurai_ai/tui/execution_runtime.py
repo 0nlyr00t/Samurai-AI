@@ -15,7 +15,13 @@ from samurai_ai.domain.execution import SecretRedactor
 from samurai_ai.execution.process import ProcessManager
 from samurai_ai.execution.registry import ToolRegistry
 from samurai_ai.execution.sandbox import DockerSandboxRunner
+from samurai_ai.services.binary_fuzzing import BinaryFuzzService
+from samurai_ai.services.fuzzing import FuzzingService
+from samurai_ai.services.killchain import KillchainService
 from samurai_ai.services.sessions import SessionService
+from samurai_ai.services.source_analysis import SourceAnalysisService
+from samurai_ai.services.web_sessions import WebSessionService
+from samurai_ai.storage.web_sessions import WebSessionRepository
 
 if TYPE_CHECKING:
     from samurai_ai.agents.orchestrator import AgentOrchestrator
@@ -33,6 +39,25 @@ def clone_execution(
     cloned = copy(execution)
     cloned.registry = _clone_registry(execution.registry)
     cloned.redactor = SecretRedactor()
+    if hasattr(execution, "web_sessions") and hasattr(execution, "fuzzing"):
+        cloned.web_sessions = WebSessionService(
+            cloned.operations,
+            WebSessionRepository(cloned.operations.repository.database),
+            broker_factory=execution.web_sessions.broker_factory,
+            request_timeout_seconds=execution.web_sessions.request_timeout_seconds,
+        )
+        cloned.fuzzing = FuzzingService(
+            cloned.operations,
+            cloned,
+            cloned.kernel,
+            wall_clock=execution.fuzzing.wall_clock,
+        )
+    if hasattr(execution, "binary_fuzzing"):
+        cloned.binary_fuzzing = BinaryFuzzService(cloned.kernel, cloned.runs)
+    if hasattr(execution, "source_analysis"):
+        cloned.source_analysis = SourceAnalysisService(cloned.kernel)
+    if hasattr(execution, "capabilities"):
+        cloned.capabilities = KillchainService(cloned.operations, cloned.kernel)
     cloned.sandbox_policy = sandbox_policy
     cloned.working_directory = working_directory
     cloned.autonomy_policy = autonomy_policy

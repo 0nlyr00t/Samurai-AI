@@ -40,6 +40,7 @@ from samurai_ai.config import genes_path, serve_socket_path
 from samurai_ai.domain.access import AccessError, Role
 from samurai_ai.domain.agents import AgentRun, AgentRunStatus
 from samurai_ai.domain.constraints import ConstraintKind
+from samurai_ai.domain.evidence import EvidenceRef, EvidenceRole
 from samurai_ai.domain.execution import SecretRedactor, ToolDefinition, ToolRun
 from samurai_ai.domain.experiments import (
     ExperimentError,
@@ -425,9 +426,7 @@ class SamuraiApp(
         "view-swarm": "tab-more",
     }
     _SPECIALIZED_VIEWS = ("attack", "bounty", "hypotheses", "coverage", "swarm")
-    _SPECIALIZED_TAB = {
-        view: f"tab-specialized-{view}" for view in _SPECIALIZED_VIEWS
-    }
+    _SPECIALIZED_TAB = {view: f"tab-specialized-{view}" for view in _SPECIALIZED_VIEWS}
     _SPECIALIZED_PANE = {"hypotheses": "view-hunt", "swarm": "view-swarm"}
     _TAB_CHROME_CELLS = 4
 
@@ -689,9 +688,7 @@ class SamuraiApp(
         self.chat_history = ChatHistoryService(
             ChatHistoryRepository(service.repository.database), SecretRedactor()
         )
-        self.graph = GraphService(
-            service, kernel, GraphRepository(service.repository.database)
-        )
+        self.graph = GraphService(service, kernel, GraphRepository(service.repository.database))
         self.lessons = LessonService(
             service, kernel, LessonRepository(service.repository.database), settings
         )
@@ -710,12 +707,11 @@ class SamuraiApp(
             service, kernel, RetestRepository(service.repository.database), self.traffic
         )
         self.team = TeamworkService(
-            service, AccessRepository(service.repository.database),
+            service,
+            AccessRepository(service.repository.database),
             TeamworkRepository(service.repository.database),
         )
-        self.access = AccessService(
-            settings, vault, AccessRepository(service.repository.database)
-        )
+        self.access = AccessService(settings, vault, AccessRepository(service.repository.database))
         self.constraints = ConstraintService(
             service, ConstraintRepository(service.repository.database)
         )
@@ -794,9 +790,7 @@ class SamuraiApp(
     def query_one(self, selector: type[_QueryType]) -> _QueryType: ...
 
     @overload
-    def query_one(
-        self, selector: str, expect_type: type[_QueryType]
-    ) -> _QueryType: ...
+    def query_one(self, selector: str, expect_type: type[_QueryType]) -> _QueryType: ...
 
     def query_one(
         self,
@@ -811,17 +805,13 @@ class SamuraiApp(
             return cast(Widget, super().query_one(selector, expect_type))
         return cast(Widget, super().query_one(selector))
 
-    def _discard_runtime(
-        self, runtime: OperationRuntime, *, remove_journal: bool = True
-    ) -> None:
+    def _discard_runtime(self, runtime: OperationRuntime, *, remove_journal: bool = True) -> None:
         if self.provisioner is not None:
             self.provisioner.unwatch(runtime.execution.registry)
         if remove_journal and runtime.journal is not None:
             runtime.journal.remove()
 
-    def _bind_runtime_journal(
-        self, runtime: OperationRuntime, journal: BlockJournal
-    ) -> None:
+    def _bind_runtime_journal(self, runtime: OperationRuntime, journal: BlockJournal) -> None:
         runtime.journal = journal
         runtime.view_id = str(journal.id)
 
@@ -875,9 +865,7 @@ class SamuraiApp(
     def _register_runtime(self, runtime: OperationRuntime) -> None:
         if runtime.operation is not None:
             self._runtimes[runtime.operation.id] = runtime
-            self.settings.set_value(
-                f"tui.operation.cwd.{runtime.operation.id}", str(runtime._cwd)
-            )
+            self.settings.set_value(f"tui.operation.cwd.{runtime.operation.id}", str(runtime._cwd))
 
     def _activate_runtime(self, runtime: OperationRuntime) -> None:
         previous = self._active_runtime
@@ -946,9 +934,7 @@ class SamuraiApp(
             if self.screen is pending.screen:
                 pending.screen.dismiss(None)
 
-    def _cancel_pending_prompts(
-        self, runtime: OperationRuntime, owner: str | None = None
-    ) -> None:
+    def _cancel_pending_prompts(self, runtime: OperationRuntime, owner: str | None = None) -> None:
         self._suspend_presented_prompt(runtime, owner=owner)
         pending = [
             request
@@ -1363,9 +1349,7 @@ class SamuraiApp(
         event.stop()
         index = len(self._pastes) + 1
         self._pastes[index] = text
-        marker = self.translator.t(
-            "input.paste-marker", index=index, lines=len(text.splitlines())
-        )
+        marker = self.translator.t("input.paste-marker", index=index, lines=len(text.splitlines()))
         position = field.cursor_position
         field.value = field.value[:position] + marker + field.value[position:]
         field.cursor_position = position + len(marker)
@@ -1424,13 +1408,13 @@ class SamuraiApp(
         size = stat.st_size
         if resolved.suffix.lower() in _ATTACH_IMAGES:
             return self._attach_image(resolved, literal)
-        head = resolved.read_bytes()[: _ATTACH_PROBE]
+        head = resolved.read_bytes()[:_ATTACH_PROBE]
         if b"\x00" in head:
             note = self.translator.t("input.attach-binary", path=raw, size=size)
             self._write_dim(note, process=False)
             return f"`{raw}`: {note}"
         try:
-            body = resolved.read_text(errors="replace")[: _ATTACH_EXCERPT]
+            body = resolved.read_text(errors="replace")[:_ATTACH_EXCERPT]
         except OSError as exc:
             self._write_dim(f"[attach] {exc}")
             return literal
@@ -1446,9 +1430,7 @@ class SamuraiApp(
             note += " · " + self.translator.t("input.attach-redacted", count=redacted.count)
         reference = self._attach_artifact(raw, redacted.text, size)
         self._write_dim(note, process=False)
-        return (
-            f"\n\n`{raw}`{reference} ({note}):\n```\n{redacted.text}\n```\n"
-        )
+        return f"\n\n`{raw}`{reference} ({note}):\n```\n{redacted.text}\n```\n"
 
     def _attach_artifact(self, raw: str, body: str, size: int) -> str:
         """Register the mention as evidence; the prompt carries only its id."""
@@ -1589,9 +1571,7 @@ class SamuraiApp(
         enabled = not self._copy_on_select()
         self.settings.set_value("tui.copy_on_select", "1" if enabled else "0")
         self._auto_copied = None
-        self._write_dim(
-            self.translator.t("mouse.autocopy-on" if enabled else "mouse.autocopy-off")
-        )
+        self._write_dim(self.translator.t("mouse.autocopy-on" if enabled else "mouse.autocopy-off"))
 
     def _on_screen_selections(self) -> None:
         """A selection appeared: once per session, say which key copies it.
@@ -1831,9 +1811,7 @@ class SamuraiApp(
         return str(self.translator.t("clipboard.failed", error=result.error or result.backend))
 
     def on_tabs_tab_activated(self, event: Tabs.TabActivated) -> None:
-        if self._suppress_tab_activations or not (
-            event.tabs.is_mounted and event.tabs.is_attached
-        ):
+        if self._suppress_tab_activations or not (event.tabs.is_mounted and event.tabs.is_attached):
             return
         # The Tabs widget fires one TabActivated for the first tab while
         # mounting; that one must not switch away from the chat journal.
@@ -1854,11 +1832,7 @@ class SamuraiApp(
                 self._open_specialized_view(self._selected_specialized_view)
             return
         specialized = next(
-            (
-                view
-                for view, tab_id in self._SPECIALIZED_TAB.items()
-                if str(event.tab.id) == tab_id
-            ),
+            (view for view, tab_id in self._SPECIALIZED_TAB.items() if str(event.tab.id) == tab_id),
             None,
         )
         if specialized is not None:
@@ -1932,9 +1906,7 @@ class SamuraiApp(
             *(self.translator.t(key) for key in ("tabs.ops", "tabs.bounty")),
         ]
         if self.operation is not None:
-            primary_labels.extend(
-                self.translator.t(key) for key in ("tabs.scope", "tabs.loot")
-            )
+            primary_labels.extend(self.translator.t(key) for key in ("tabs.scope", "tabs.loot"))
         fixed = sum(self._tab_cell_width(label) for label in primary_labels)
         fixed += self._tab_cell_width(self.translator.t("tabs.more"))
         fixed += self._tab_cell_width("▾")
@@ -1993,9 +1965,7 @@ class SamuraiApp(
         if self._selected_specialized_view and not selected_is_visible:
             label = self.translator.t(
                 "tabs.more-current",
-                view=self.translator.t(
-                    f"tabs.specialized-{self._selected_specialized_view}"
-                ),
+                view=self.translator.t(f"tabs.specialized-{self._selected_specialized_view}"),
             )
         tab.label = label
 
@@ -2050,9 +2020,7 @@ class SamuraiApp(
     def _switch_view(self, pane: str) -> None:
         self._current_view = pane
         if pane in ("view-hunt", "view-swarm"):
-            self._selected_specialized_view = (
-                "hypotheses" if pane == "view-hunt" else "swarm"
-            )
+            self._selected_specialized_view = "hypotheses" if pane == "view-hunt" else "swarm"
         tab = self._tab_for_pane(pane)
         if self.query_one("#view-tabs", Tabs).active != tab:
             self._restore_view_tab(pane)
@@ -2105,9 +2073,7 @@ class SamuraiApp(
                     id=f"t{index}",
                     title=str(entry["title"]),
                     risk_class=risk,
-                    depends_on=tuple(
-                        str(dep) for dep in entry.get("depends_on", []) if str(dep)
-                    ),
+                    depends_on=tuple(str(dep) for dep in entry.get("depends_on", []) if str(dep)),
                     outcome=outcome,
                 )
             )
@@ -2129,7 +2095,6 @@ class SamuraiApp(
         self._proposed_plan = None
         self._write_dim(self.translator.t("plan.discarded"))
         self._refresh_chrome()
-
 
     def _goal_command(self, argument: str) -> None:
         """`/goal <condition>` sets it; bare `/goal` shows it; `clear` drops it."""
@@ -2160,7 +2125,6 @@ class SamuraiApp(
         follow = journal.toggle_follow()
         self._write_dim(self.translator.t("journal.follow-on" if follow else "journal.follow-off"))
         self._refresh_queue_bar()
-
 
     def action_journal_search(self) -> None:
         """`/` opens the journal search; n/N walk the matches."""
@@ -2280,8 +2244,7 @@ class SamuraiApp(
         labels = [
             (
                 path,
-                path
-                + (self.translator.t("project.current-marker") if path == current else ""),
+                path + (self.translator.t("project.current-marker") if path == current else ""),
             )
             for path in paths
         ]
@@ -2308,9 +2271,7 @@ class SamuraiApp(
             target = self._cwd / target
         target = target.resolve()
         if not target.is_dir():
-            self._write_line(
-                "[error] " + self.translator.t("project.missing", path=str(target))
-            )
+            self._write_line("[error] " + self.translator.t("project.missing", path=str(target)))
             self.restore_focus()
             return
         self._new_operation_cwd = target
@@ -2487,9 +2448,7 @@ class SamuraiApp(
     async def _edit_scope_rule(self, rule: str) -> None:
         """Rename a scope rule in place, keeping whichever set it was in."""
         answer = await self.push_screen_wait(
-            ArgumentScreen(
-                self.translator, self.translator.t("scope.edit-prompt"), initial=rule
-            )
+            ArgumentScreen(self.translator, self.translator.t("scope.edit-prompt"), initial=rule)
         )
         if self.operation is None or not answer or not answer.strip():
             return
@@ -2497,21 +2456,15 @@ class SamuraiApp(
         if new == rule:
             return
         scope = self.operation.scope
-        includes = tuple(
-            dict.fromkeys(new if item == rule else item for item in scope.includes)
-        )
-        excludes = tuple(
-            dict.fromkeys(new if item == rule else item for item in scope.excludes)
-        )
+        includes = tuple(dict.fromkeys(new if item == rule else item for item in scope.includes))
+        excludes = tuple(dict.fromkeys(new if item == rule else item for item in scope.excludes))
         try:
             updated = ScopeContract(includes=includes, excludes=excludes, hosts=scope.hosts)
         except Exception as exc:  # noqa: BLE001 - shown, not raised
             self._write_line(f"[scope] {exc}")
             return
         self.operation = self.service.replace_scope(self.operation.id, updated)
-        self._write_dim(
-            self.translator.t("scope.rule-edited", old=rule, new=new), process=False
-        )
+        self._write_dim(self.translator.t("scope.rule-edited", old=rule, new=new), process=False)
         self._refresh_chrome()
 
     def _scope_rationale_events(self) -> dict[str, OperationEvent]:
@@ -2599,9 +2552,7 @@ class SamuraiApp(
             return
         listed.add_options(options)
         rule_ids = [str(option.id or "") for option in options]
-        listed.highlighted = (
-            rule_ids.index(previous_rule) if previous_rule in rule_ids else 0
-        )
+        listed.highlighted = rule_ids.index(previous_rule) if previous_rule in rule_ids else 0
 
     _TASK_COLORS = {
         "done": "success",
@@ -2634,15 +2585,11 @@ class SamuraiApp(
             lines.append(Text(self.translator.t("ops.no-tasks"), style=self.paint(self._DIM_STYLE)))
         else:
             for task in plan.tasks:
-                color = self.paint(
-                    "$" + self._TASK_COLORS.get(task.status.value, "text-faint")
-                )
+                color = self.paint("$" + self._TASK_COLORS.get(task.status.value, "text-faint"))
                 lines.append(
                     Text.assemble(
                         ("■ ", color),
-                        entity_span(
-                            task.id, "task", task.id, base_style=self.paint("bold $text")
-                        ),
+                        entity_span(task.id, "task", task.id, base_style=self.paint("bold $text")),
                         (f" [{task.status.value}] ", color),
                         (task.title, self.paint("$text-dim")),
                     )
@@ -2650,9 +2597,7 @@ class SamuraiApp(
         if plan is not None and plan.gates:
             lines.append(Text(self.translator.t("ops.gates"), style=self.paint("bold $accent")))
             for gate in plan.gates:
-                color = self.paint(
-                    "$success" if gate.status.value == "passed" else "$text-faint"
-                )
+                color = self.paint("$success" if gate.status.value == "passed" else "$text-faint")
                 lines.append(
                     Text.assemble(
                         ("■ ", color),
@@ -2757,9 +2702,7 @@ class SamuraiApp(
             lines.append(
                 Text.assemble(
                     ("[flag] ", self.paint("success")),
-                    entity_span(
-                        flag.value, "flag", flag.id, base_style=self.paint("bold $text")
-                    ),
+                    entity_span(flag.value, "flag", flag.id, base_style=self.paint("bold $text")),
                     (f" | {flag.created_at.strftime('%H:%M')}", self.paint("$text-dim")),
                 )
             )
@@ -2912,9 +2855,7 @@ class SamuraiApp(
         nxt = order[(order.index(self._sandbox_mode()) + 1) % len(order)]
         self.settings.set_value("tui.sandbox", nxt)
         if nxt != "off" and not bwrap_available():
-            self._write_line(
-                "[sandbox] " + self.translator.t("sandbox.unavailable", mode=nxt)
-            )
+            self._write_line("[sandbox] " + self.translator.t("sandbox.unavailable", mode=nxt))
         else:
             self._write_line("[sandbox] " + self.translator.t("sandbox.mode", mode=nxt))
         self._refresh_chrome()
@@ -3168,9 +3109,7 @@ class SamuraiApp(
                 self.operation.id, sum(self._is_persisted(m) for m in abandoned)
             )
         self._remember(build_branch_note(abandoned, turns))
-        self._write_dim(
-            self.translator.t("chat.rewound", turns=turns, count=len(abandoned))
-        )
+        self._write_dim(self.translator.t("chat.rewound", turns=turns, count=len(abandoned)))
         if self.operation is not None:
             self.service.repository.append_event(
                 OperationEvent(
@@ -3221,9 +3160,7 @@ class SamuraiApp(
         digest = await self._summarize(older)
         if digest is None:
             return
-        self._apply_fold(
-            self.operation.id if self.operation else "", cut, digest, reason="manual"
-        )
+        self._apply_fold(self.operation.id if self.operation else "", cut, digest, reason="manual")
 
     async def _summarize(self, messages: list[Message]) -> str | None:
         model_id = self.models.default_model()
@@ -3280,7 +3217,7 @@ class SamuraiApp(
 
     def _tool_is_read_only(self, tool_id: str) -> bool:
         try:
-            return self.execution.registry.get(tool_id).definition.read_only
+            return bool(self.execution.registry.get(tool_id).definition.read_only)
         except Exception:  # noqa: BLE001 - unknown tool is not read-only
             return False
 
@@ -3327,9 +3264,7 @@ class SamuraiApp(
             return
         warned = self._trust_warning_files()
         warning = (
-            self.translator.t("trust.manifest-warning", files=", ".join(warned))
-            if warned
-            else None
+            self.translator.t("trust.manifest-warning", files=", ".join(warned)) if warned else None
         )
         self.push_screen(
             TrustDirectoryScreen(self.translator, cwd, warning=warning),
@@ -3419,12 +3354,18 @@ class SamuraiApp(
                 issuer = parts[1] if len(parts) > 1 else ""
                 client = parts[2] if len(parts) > 2 else ""
                 if not issuer or not client:
-                    issuer = await self.push_screen_wait(
-                        ArgumentScreen(self.translator, self.translator.t("auth.issuer"))
-                    ) or ""
-                    client = await self.push_screen_wait(
-                        ArgumentScreen(self.translator, self.translator.t("auth.client"))
-                    ) or ""
+                    issuer = (
+                        await self.push_screen_wait(
+                            ArgumentScreen(self.translator, self.translator.t("auth.issuer"))
+                        )
+                        or ""
+                    )
+                    client = (
+                        await self.push_screen_wait(
+                            ArgumentScreen(self.translator, self.translator.t("auth.client"))
+                        )
+                        or ""
+                    )
                 try:
                     self.access.configure(issuer, client)
                 except AccessError as exc:
@@ -3479,16 +3420,14 @@ class SamuraiApp(
         try:
             actor = self.access.current()
             if action == "add" and len(parts) >= 2:
-                level = OperationLevel.VIEWER if len(parts) > 2 and parts[2] == "viewer" else (
-                    OperationLevel.MEMBER
+                level = (
+                    OperationLevel.VIEWER
+                    if len(parts) > 2 and parts[2] == "viewer"
+                    else (OperationLevel.MEMBER)
                 )
-                member = self.team.add_member(
-                    self.operation.id, parts[1], level=level, actor=actor
-                )
+                member = self.team.add_member(self.operation.id, parts[1], level=level, actor=actor)
                 self._write_dim(
-                    self.translator.t(
-                        "team.added", who=member.label, level=member.level.value
-                    )
+                    self.translator.t("team.added", who=member.label, level=member.level.value)
                 )
                 return
             if action == "rm" and len(parts) >= 2:
@@ -3578,15 +3517,11 @@ class SamuraiApp(
 
     def _record_command_usage(self, name: str) -> None:
         """Shared slash/palette usage, separate from deduplicated shell history."""
-        self._command_recent = [name, *(item for item in self._command_recent if item != name)][
-            :20
-        ]
+        self._command_recent = [name, *(item for item in self._command_recent if item != name)][:20]
         self._command_frequency[name] = self._command_frequency.get(name, 0) + 1
         self.settings.set_value(
             "tui.command_usage",
-            json.dumps(
-                {"recent": self._command_recent, "counts": self._command_frequency}
-            ),
+            json.dumps({"recent": self._command_recent, "counts": self._command_frequency}),
         )
 
     def _run_command(self, spec: CommandSpec, argument: str) -> None:
@@ -3673,9 +3608,7 @@ class SamuraiApp(
         )
         # the "more" link jumps straight to the full screen
 
-        self.query_one("#journal", BlockJournal).add_block(
-            InspectSummaryBlock(text, kind, ref)
-        )
+        self.query_one("#journal", BlockJournal).add_block(InspectSummaryBlock(text, kind, ref))
 
     def action_inspect_full(self, kind: str, ref: str) -> None:
         self._inspect_full(kind, ref)
@@ -3779,9 +3712,7 @@ class SamuraiApp(
         plan = self.kernel.get_current_plan(self.operation.id)
         initial: str | None = None
         if plan is not None:
-            matches = [
-                task for task in plan.tasks if task_phase(task, chain.phases) == phase
-            ]
+            matches = [task for task in plan.tasks if task_phase(task, chain.phases) == phase]
             for status in (
                 TaskStatus.BLOCKED,
                 TaskStatus.IN_PROGRESS,
@@ -3836,9 +3767,7 @@ class SamuraiApp(
                 return
             title, body, copy_text = detail
             actions: dict[str, object] = {
-                "c": lambda: self._copy_text(
-                    copy_text, self.translator.t("loot.copy")
-                )
+                "c": lambda: self._copy_text(copy_text, self.translator.t("loot.copy"))
             }
             self.push_screen(
                 InspectorScreen(self.translator, title, body, actions)  # type: ignore[arg-type]
@@ -3851,9 +3780,7 @@ class SamuraiApp(
         title, body = sections
         self.push_screen(InspectorScreen(self.translator, title, body, {}))
 
-    def _loot_detail(
-        self, kind: str, ref: str
-    ) -> tuple[str, list[Section], str] | None:
+    def _loot_detail(self, kind: str, ref: str) -> tuple[str, list[Section], str] | None:
         """Full LOOT value for an explicit detail view, never for the list."""
         if self.operation is None:
             return None
@@ -3968,6 +3895,7 @@ class SamuraiApp(
 
     def _artifact_excerpt(self, path: str) -> list[str]:
         """Bounded text of an artifact; unreadable or binary says so."""
+        self._record_artifact_path_read(path)
         try:
             raw = pathlib.Path(path).read_bytes()
         except OSError as exc:
@@ -4143,8 +4071,10 @@ class SamuraiApp(
         if result is None:  # compatibility with embedders' simple clipboard mocks
             self._write_dim(note)
             return
-        message = note if result.confirmed or result.backend == "headless" else (
-            self.clipboard_status_text(result, len(text))
+        message = (
+            note
+            if result.confirmed or result.backend == "headless"
+            else (self.clipboard_status_text(result, len(text)))
         )
         self._write_dim(message)
 
@@ -4323,22 +4253,34 @@ class SamuraiApp(
         return lines
 
     def _read_artifact(self, artifact: Artifact) -> list[str]:
+        if self.operation is not None:
+            self.execution.context.record_artifact_read(self.operation.id, artifact.id)
         try:
             text = Path(artifact.path).read_text(errors="replace")
         except OSError:
             return []
         return text.rstrip().splitlines()[-40:]
 
+    def _record_artifact_path_read(self, path: str) -> None:
+        if self.operation is None:
+            return
+        artifact = next(
+            (
+                item
+                for item in self.kernel.kernel.list_artifacts(self.operation.id)
+                if item.path == path
+            ),
+            None,
+        )
+        if artifact is not None:
+            self.execution.context.record_artifact_read(self.operation.id, artifact.id)
+
     def action_show_help(self) -> None:
         self._show_help()
 
     def _show_help(self) -> None:
         current = self.query_one("#views", ContentSwitcher).current
-        context = (
-            "scope"
-            if current == "view-scope"
-            else ("running" if self._chat_busy else "idle")
-        )
+        context = "scope" if current == "view-scope" else ("running" if self._chat_busy else "idle")
         self.push_screen(HelpScreen(self.translator, self.keymap, context=context))
 
     def _cmd_exit(self) -> None:
@@ -4403,9 +4345,7 @@ class SamuraiApp(
             f"[{level}] {decision.target}: {decision.reason.value} — {decision.detail}"
         )
 
-    def _scope_edit(
-        self, *, add: list[str] | None = None, remove: list[str] | None = None
-    ) -> None:
+    def _scope_edit(self, *, add: list[str] | None = None, remove: list[str] | None = None) -> None:
         """`/scope add …` and `/scope rm …`: the operator edits the contract inline."""
         assert self.operation is not None
         scope = self.operation.scope
@@ -4420,9 +4360,7 @@ class SamuraiApp(
             if rule in includes:
                 includes.remove(rule)
         try:
-            updated = ScopeContract(
-                includes=tuple(includes), excludes=excludes, hosts=scope.hosts
-            )
+            updated = ScopeContract(includes=tuple(includes), excludes=excludes, hosts=scope.hosts)
         except Exception as exc:  # noqa: BLE001 - a bad rule is reported, not crashed
             self._write_line(f"[scope] {exc}")
             return
@@ -4772,8 +4710,7 @@ class SamuraiApp(
             self._write_line(f"[constraint] {row.id} | {row.kind.value} | {row.text}")
 
     def _handle_retest_command(self, argument: str) -> None:
-        """`/retest <finding>` starts; `/retest verdict <id> <verdict> <summary> | <evidence>
-        [| control]` closes; `/retest <finding>` with history lists it."""
+        """Start or close a retest with typed refs or an explicit override."""
         parts = argument.split(maxsplit=1)
         action = parts[0].strip().lower() if parts else ""
         rest = parts[1].strip() if len(parts) > 1 else ""
@@ -4787,8 +4724,38 @@ class SamuraiApp(
                 retest_id, verdict, summary = head[0], head[1], head[2]
                 evidence = fields[1] if len(fields) > 1 else ""
                 control = fields[2] if len(fields) > 2 else ""
+                verification_refs: tuple[EvidenceRef, ...] = ()
+                control_refs: tuple[EvidenceRef, ...] = ()
+                cleanup_refs: tuple[EvidenceRef, ...] = ()
+                override = ""
+                if len(fields) > 3:
+                    option = fields[3]
+                    if option.startswith("override "):
+                        override = option.removeprefix("override ").strip()
+                    elif option.startswith("refs "):
+                        parsed = tuple(EvidenceRef.parse(value) for value in option.split()[1:])
+                        verification_refs = tuple(
+                            ref for ref in parsed if ref.role is EvidenceRole.REPRODUCTION
+                        )
+                        control_refs = tuple(
+                            ref for ref in parsed if ref.role is EvidenceRole.CONTROL
+                        )
+                        cleanup_refs = tuple(
+                            ref for ref in parsed if ref.role is EvidenceRole.CLEANUP
+                        )
+                    else:
+                        raise ValueError("last field must be 'override reason' or 'refs ...'")
                 finished = self.retests.finish(
-                    retest_id, RetestVerdict(verdict), summary, evidence, control
+                    retest_id,
+                    RetestVerdict(verdict),
+                    summary,
+                    evidence,
+                    control,
+                    verification_refs=verification_refs,
+                    control_refs=control_refs,
+                    cleanup_refs=cleanup_refs,
+                    operator_override=override,
+                    verifier="operator",
                 )
                 self._write_dim(
                     self.translator.t(
@@ -4951,7 +4918,7 @@ class SamuraiApp(
             self._handle_skills_gaps()
             return
         if stripped.lower().split()[:1] == ["learned"]:
-            self._handle_learned_skills(stripped[len("learned"):].strip())
+            self._handle_learned_skills(stripped[len("learned") :].strip())
             return
         installed = self.skills.list_skills()
         if not installed:
@@ -4972,9 +4939,7 @@ class SamuraiApp(
                     self._write_line("[error] " + self.translator.t("palette.no-operation"))
                     return
                 admitted = self.learned_skills.extract(self.operation.id, workspace)
-                self._write_dim(
-                    self.translator.t("learned-skills.extracted", count=len(admitted))
-                )
+                self._write_dim(self.translator.t("learned-skills.extracted", count=len(admitted)))
                 return
             if action in ("promote", "reject") and target:
                 skill = (
@@ -5353,9 +5318,7 @@ class SamuraiApp(
         lines = Text()
         lines.append(self.translator.t("side.access") + "\n", style=self.paint("dim accent"))
         if not targets:
-            lines.append(
-                self.translator.t("side.access-empty"), style=self.paint("dim text-faint")
-            )
+            lines.append(self.translator.t("side.access-empty"), style=self.paint("dim text-faint"))
         for target in targets[: SideBlock.LIMIT]:
             lines.append("● ", style=self.paint("success"))
             lines.append(target, style=self.paint("text"))
@@ -5414,8 +5377,8 @@ class SamuraiApp(
         self._loot_exported_signature = signature
 
     def _access_rows(self) -> list[Any]:
-        """Confirmed facts as host/level rows, keeping each fact's node id."""
-        from samurai_ai.tui.killchain import access_rows
+        """Typed current access takes precedence over legacy fact keywords."""
+        from samurai_ai.tui.killchain import access_rows_with_capabilities
 
         if self.operation is None:
             return []
@@ -5424,7 +5387,11 @@ class SamuraiApp(
             for node in self.graph.for_operation(self.operation.id)
             if node.kind is NodeKind.FACT and node.state is NodeState.CONFIRMED
         ]
-        return access_rows(facts, self.operation.scope)
+        return access_rows_with_capabilities(
+            facts,
+            self.operation.scope,
+            self.phases.access_snapshot(self.operation.id),
+        )
 
     def _loot_entries(self) -> list[LootEntry]:
         """LOOT as domain rows: flags and non-service secrets — nothing else.
@@ -5521,8 +5488,7 @@ class SamuraiApp(
         intent_texts = [
             node.text()
             for node in self.graph.for_operation(self.operation.id)
-            if node.kind is NodeKind.INTENT
-            and node.state in (NodeState.OPEN, NodeState.RUNNING)
+            if node.kind is NodeKind.INTENT and node.state in (NodeState.OPEN, NodeState.RUNNING)
         ]
         chain = phase_for(
             self.operation.mode,
@@ -5536,6 +5502,11 @@ class SamuraiApp(
             gate_passed=gate_passed,
             gate_total=gate_total,
             chain=tuple(gate.id for gate in plan.gates) if plan and plan.gates else None,
+        )
+        chain = replace(
+            chain,
+            achieved_phase=self.phases.achieved_phase(self.operation.id, chain.phases),
+            reported_phase=self.phases.reported_phase(self.operation.id, chain.phases),
         )
         self._phase_override = self.phases.active(self.operation.id)
         if self._phase_override and self._phase_override[0] in chain.phases:
@@ -5571,8 +5542,7 @@ class SamuraiApp(
         rows: list[dict[str, Any]] = []
         for operation in self.service.list_all():
             busy = any(
-                run.status is AgentRunStatus.RUNNING
-                for run in self.agents.list_runs(operation.id)
+                run.status is AgentRunStatus.RUNNING for run in self.agents.list_runs(operation.id)
             )
             rows.append(
                 {
@@ -5628,10 +5598,7 @@ class SamuraiApp(
             return
         if choice == CLOSE_OTHERS:
             targets = [other for other in self._open_tabs if other != operation_id]
-            if any(
-                other in self._runtimes and self._runtimes[other].is_busy
-                for other in targets
-            ):
+            if any(other in self._runtimes and self._runtimes[other].is_busy for other in targets):
                 self._write_dim(self.translator.t("chat.close-busy"))
                 return
             for other in targets:
@@ -5833,9 +5800,7 @@ class SamuraiApp(
             stale_finding_ids=stale,
         )
 
-    def _compact_evidence_line(
-        self, current: Any, summary: EvidenceSummary, counter: Text
-    ) -> Text:
+    def _compact_evidence_line(self, current: Any, summary: EvidenceSummary, counter: Text) -> Text:
         """Linked essential rail with bounded secondary reason/missing prose."""
         separator = self._glyph("separator")
 
@@ -5848,28 +5813,19 @@ class SamuraiApp(
         details = Text()
         if current is not None and current.state is PhaseState.BLOCKED:
             details.append(
-                f" {separator} "
-                + self.translator.t("rail.blocked", reason=clipped(current.reason))
+                f" {separator} " + self.translator.t("rail.blocked", reason=clipped(current.reason))
             )
         if current is not None and current.missing:
             details.append(
                 f" {separator} "
-                + clipped(
-                    self.translator.t(
-                        "killchain.missing", items=", ".join(current.missing)
-                    )
-                )
+                + clipped(self.translator.t("killchain.missing", items=", ".join(current.missing)))
             )
 
         short_details = Text()
         if current is not None and current.state is PhaseState.BLOCKED:
-            short_details.append(
-                f" {separator} " + self.translator.t("rail.blocked-short")
-            )
+            short_details.append(f" {separator} " + self.translator.t("rail.blocked-short"))
         if current is not None and current.missing:
-            short_details.append(
-                f" {separator} " + self.translator.t("rail.missing-short")
-            )
+            short_details.append(f" {separator} " + self.translator.t("rail.missing-short"))
 
         evidence = Text()
         findings = self.kernel.kernel.list_findings(self.operation.id) if self.operation else []
@@ -5907,8 +5863,7 @@ class SamuraiApp(
             artifact = self.kernel.kernel.list_artifacts(self.operation.id)[0]
             evidence.append_text(
                 entity_span(
-                    f" {separator} "
-                    + self.translator.t("rail.artifacts", count=summary.artifacts),
+                    f" {separator} " + self.translator.t("rail.artifacts", count=summary.artifacts),
                     "artifact",
                     artifact.id,
                     base_style=self.paint("accent-alt"),
@@ -5923,9 +5878,7 @@ class SamuraiApp(
                 style=self.paint("warning"),
             )
 
-        def compose(
-            include_current: bool, details_mode: str, include_counter: bool
-        ) -> Text:
+        def compose(include_current: bool, details_mode: str, include_counter: bool) -> Text:
             line = Text()
             if include_current and current is not None:
                 marker_name = {
@@ -6004,9 +5957,7 @@ class SamuraiApp(
                 PhaseState.NOT_STARTED: "pending",
             }[view.state]
             label = f"{self._glyph(marker_name)} {self._phase_label(view.phase)} "
-            line.append_text(
-                entity_span(label, "phase", view.phase, base_style=self.paint(style))
-            )
+            line.append_text(entity_span(label, "phase", view.phase, base_style=self.paint(style)))
             rail_entries.append(("phase", view.phase))
             if view.state in (PhaseState.ACTIVE, PhaseState.READY) and not compact:
                 hint = self.translator.t(f"killchain.exit.{view.phase}")
@@ -6045,8 +5996,7 @@ class SamuraiApp(
                 )
                 line.append_text(
                     entity_span(
-                        "? "
-                        + self.translator.t("rail.candidate", count=summary.candidates),
+                        "? " + self.translator.t("rail.candidate", count=summary.candidates),
                         "finding",
                         candidate.id,
                         base_style=self.paint("warning"),
@@ -6086,8 +6036,7 @@ class SamuraiApp(
                 stale_marker = self._glyph("stale")
                 spacer = " " if stale_marker else ""
                 line.append(
-                    f" {separator} {stale_marker}{spacer}"
-                    + self.translator.t("rail.stale"),
+                    f" {separator} {stale_marker}{spacer}" + self.translator.t("rail.stale"),
                     style=self.paint("warning"),
                 )
         counter = Text()
@@ -6100,6 +6049,11 @@ class SamuraiApp(
                 style=self.paint("accent"),
             )
             line.append_text(counter)
+        if not compact:
+            if chain.achieved_phase:
+                line.append(f" · achieved={chain.achieved_phase}", style=self.paint("success"))
+            if chain.reported_phase:
+                line.append(f" · reported={chain.reported_phase}", style=self.paint("accent-alt"))
         if compact or line.cell_len > self.size.width - 2:
             line = self._compact_evidence_line(current, summary, counter)
         widget.update(line)
@@ -6118,11 +6072,19 @@ class SamuraiApp(
 
     def _coverage_counts(self) -> tuple[int, int] | None:
         """(covered, total) over surface and check classes, for the rail."""
-        from samurai_ai.tui.coverage import check_rows, summarise, surface_rows
+        from samurai_ai.tui.coverage import (
+            check_rows,
+            domain_snapshot,
+            summarise,
+            surface_rows,
+        )
         from samurai_ai.tui.killchain import scope_rows
 
         if self.operation is None:
             return None
+        snapshot = domain_snapshot(self)
+        if snapshot is not None:
+            return snapshot.covered, snapshot.total
         touched = self._successful_run_hosts()
         rules = scope_rows(self.operation.scope, touched)
         targets = [
@@ -6212,9 +6174,7 @@ class SamuraiApp(
         if model:
             provider = model.split("/", 1)[0] if "/" in model else ""
         health = self._provider_health.get(provider, "unchecked") if provider else "unchecked"
-        health_label = (
-            self.translator.t(f"connect.health-{health}") if provider and health else ""
-        )
+        health_label = self.translator.t(f"connect.health-{health}") if provider and health else ""
         self.query_one("#composer-meta", Static).update(
             composer_metadata(
                 width=max(0, (self.size.width if width is None else width) - 4),
@@ -6238,10 +6198,7 @@ class SamuraiApp(
         """The keys that matter in this screen and run state, from the live map."""
         bar = self.query_one("#hint-bar", Static)
         context = context_for(self.screen, chat_busy=self._chat_busy)
-        if (
-            context != "modal"
-            and self.query_one("#views", ContentSwitcher).current == "view-scope"
-        ):
+        if context != "modal" and self.query_one("#views", ContentSwitcher).current == "view-scope":
             context = "scope"
         modal_hints = getattr(self.screen, "HINT_KEYS", None)
         bar.update(
@@ -6324,14 +6281,10 @@ class SamuraiApp(
         if plan is not None:
             for task in plan.tasks:
                 if task.status is TaskStatus.BLOCKED:
-                    candidates.append(
-                        NextAction("blocker", f"task:{task.id}", task.title)
-                    )
+                    candidates.append(NextAction("blocker", f"task:{task.id}", task.title))
             for gate in plan.gates:
                 if gate.status is GateStatus.PENDING and all(
-                    self.kernel.kernel.artifact_exists(
-                        operation_id, requirement, gate_id=gate.id
-                    )
+                    self.kernel.kernel.artifact_exists(operation_id, requirement, gate_id=gate.id)
                     for requirement in gate.required_artifacts
                 ):
                     candidates.append(NextAction("gate", gate.id, gate.name))
@@ -6408,9 +6361,7 @@ class SamuraiApp(
             ("\n" + self._short_cwd(), self.paint("accent")),
         )
         if not self._directory_trusted():
-            workspace.append(
-                self.translator.t("trust.untrusted-marker"), self.paint("warning")
-            )
+            workspace.append(self.translator.t("trust.untrusted-marker"), self.paint("warning"))
         self.query_one("#side-workspace", Static).update(workspace)
         self._refresh_swarm_panel()
         self._refresh_side_blocks()
@@ -6446,7 +6397,7 @@ class SamuraiApp(
                 filled = min(10, round(ratio * 10))
                 context_text = (
                     self._glyph("bar-full") * filled
-                + self._glyph("bar-empty") * (10 - filled)
+                    + self._glyph("bar-empty") * (10 - filled)
                     + f" {self._ctx_tokens // 1000}k/{limit // 1000}k"
                 )
             segments.append(StatusSegment(Text(context_text, style=self.paint(token)), 10))
@@ -6469,8 +6420,7 @@ class SamuraiApp(
                 segments.append(
                     StatusSegment(
                         Text(
-                            f"{self._glyph('tool')} {self._running_tools}"
-                            f"{self._glyph('parallel')}",
+                            f"{self._glyph('tool')} {self._running_tools}{self._glyph('parallel')}",
                             style=self.paint("dim $text-dim"),
                         ),
                         0,
@@ -6530,7 +6480,9 @@ class SamuraiApp(
         minutes = int((time.monotonic() - self._stage_since) / 60)
         self._write_dim(
             self.translator.t(
-                "killchain.stalled", stage=self._stage_label, minutes=minutes,
+                "killchain.stalled",
+                stage=self._stage_label,
+                minutes=minutes,
                 steps=goal.spent_steps - self._stage_steps,
             )
         )
@@ -6659,9 +6611,7 @@ class SamuraiApp(
             )
             todo_item.update(
                 Text(
-                    self.translator.t(
-                        "strip.checklist", done=done_steps, total=len(checklist)
-                    )
+                    self.translator.t("strip.checklist", done=done_steps, total=len(checklist))
                     + (f" · {current_step}" if current_step else ""),
                     style=self.paint("$accent"),
                 )
@@ -6700,16 +6650,12 @@ class SamuraiApp(
         """Provider keys for tools: stored once here, injected by env name."""
         from samurai_ai.services.tool_keys import CATALOGUE, key_state, set_key
 
-        states = {
-            entry.env_name: key_state(self.vault, entry.env_name) for entry in CATALOGUE
-        }
+        states = {entry.env_name: key_state(self.vault, entry.env_name) for entry in CATALOGUE}
         self.push_screen(
             SettingsScreen(
                 self.translator,
                 states,
-                lambda env_name, value: set_key(
-                    self.vault, env_name, value, by=self._actor()
-                ),
+                lambda env_name, value: set_key(self.vault, env_name, value, by=self._actor()),
                 lambda env_name: set_key(self.vault, env_name, ""),
                 max_tool_rounds=self._max_tool_rounds(),
                 on_save_limit=self._save_max_tool_rounds,
@@ -6725,9 +6671,7 @@ class SamuraiApp(
             self._write_dim(self.translator.t("settings.rounds-bad", value=raw))
             return
         self.settings.set_value("tui.max_tool_rounds", str(value))
-        self._write_dim(
-            self.translator.t("settings.rounds-set", value=self._max_tool_rounds())
-        )
+        self._write_dim(self.translator.t("settings.rounds-set", value=self._max_tool_rounds()))
 
     def _provider_oauth(self, provider_id: str) -> None:
         """`/oauth <provider>`: device-code login, token lands in the vault."""
@@ -6738,9 +6682,7 @@ class SamuraiApp(
         issuer = self.settings.get_value(f"model.oauth.{provider_id}.issuer") or ""
         client_id = self.settings.get_value(f"model.oauth.{provider_id}.client_id") or ""
         if not issuer or not client_id:
-            self._write_dim(
-                self.translator.t("oauth.not-configured", provider=provider_id)
-            )
+            self._write_dim(self.translator.t("oauth.not-configured", provider=provider_id))
             return
         self.run_worker(self._run_oauth(provider_id, issuer, client_id), exclusive=False)
 
@@ -6753,9 +6695,7 @@ class SamuraiApp(
             import urllib.request
 
             body = urllib.parse.urlencode(form).encode()
-            request = urllib.request.Request(
-                url, data=body, headers={"Accept": "application/json"}
-            )
+            request = urllib.request.Request(url, data=body, headers={"Accept": "application/json"})
             try:
                 with urllib.request.urlopen(request, timeout=30) as response:
                     return response.status, _json.loads(response.read() or b"{}")
@@ -6839,9 +6779,7 @@ class SamuraiApp(
         self.call_after_refresh(self._refresh_composer_metadata)
         return generation
 
-    def _settle_provider_health(
-        self, provider_id: str, generation: int, state: str
-    ) -> bool:
+    def _settle_provider_health(self, provider_id: str, generation: int, state: str) -> bool:
         if self._provider_health_generation.get(provider_id) != generation:
             return False
         self._provider_health[provider_id] = state
@@ -6908,11 +6846,7 @@ class SamuraiApp(
         if isinstance(self.screen, ConnectScreen):
             self.screen.dismiss(None)
         screen = self._custom_endpoint_screen
-        if (
-            screen is None
-            or not screen.editing
-            or screen.initial_provider_id != provider_id
-        ):
+        if screen is None or not screen.editing or screen.initial_provider_id != provider_id:
             screen = CustomEndpointScreen(
                 self.translator,
                 self.models,
@@ -6944,9 +6878,7 @@ class SamuraiApp(
         actions: dict[str, str | None] = {}
         if repair_default:
             replacements = [
-                model.id
-                for model in self.models.list_models()
-                if model.provider_id != provider_id
+                model.id for model in self.models.list_models() if model.provider_id != provider_id
             ]
             for index, model_id in enumerate(replacements):
                 pick_id = f"replacement-{index}"
@@ -7006,9 +6938,7 @@ class SamuraiApp(
             )
         except Exception as exc:  # noqa: BLE001 - the transaction leaves the snapshot intact
             if isinstance(self.screen, ConnectScreen):
-                self.screen.set_status(
-                    self.translator.t("connect.remove-failed", error=str(exc))
-                )
+                self.screen.set_status(self.translator.t("connect.remove-failed", error=str(exc)))
             return
         if reset_route:
             self._reset_model_route("provider_removed")
@@ -7026,9 +6956,7 @@ class SamuraiApp(
         self._write_dim(self.translator.t("connect.removed", id=provider_id))
         self._refresh_chrome()
 
-    async def _open_model_picker(
-        self, provider_id: str, *, return_to_connect: bool = True
-    ) -> None:
+    async def _open_model_picker(self, provider_id: str, *, return_to_connect: bool = True) -> None:
         """Open one provider's models immediately, then finish cancellable discovery."""
         known_models = list(self.models.list_models(provider_id))
         curated_ids = {model.id for model in self.models.registry.static_models}
@@ -7037,8 +6965,7 @@ class SamuraiApp(
         configured_current = self._active_chat_model()
         try:
             same_provider = bool(
-                configured_current
-                and parse_model_id(configured_current)[0] == provider_id
+                configured_current and parse_model_id(configured_current)[0] == provider_id
             )
         except ModelError:
             same_provider = False
@@ -7080,9 +7007,7 @@ class SamuraiApp(
         discovery_notice = ""
         try:
             discovered = await asyncio.to_thread(self.models.discover_models, provider_id)
-            self._discovered_models[provider_id] = frozenset(
-                model.id for model in discovered
-            )
+            self._discovered_models[provider_id] = frozenset(model.id for model in discovered)
             self._settle_provider_health(provider_id, health_generation, "healthy")
             for model in discovered:
                 if model.id not in model_ids:
@@ -7163,9 +7088,7 @@ class SamuraiApp(
         except ValueError as exc:
             self._write_line(f"[error] {exc}")
             return
-        self.run_worker(
-            self._start_experiment(metric, direction, limit, command), exclusive=False
-        )
+        self.run_worker(self._start_experiment(metric, direction, limit, command), exclusive=False)
 
     async def _start_experiment(
         self, metric: str, direction: MetricDirection, limit: int, command: str
@@ -7292,9 +7215,7 @@ class SamuraiApp(
         if runtime is not None and runtime.task is not None:
             runtime.task.cancel()
         self._write_dim(
-            self.translator.t(
-                "reviewer.on", model=config.model, fallback=config.fallback or "—"
-            ),
+            self.translator.t("reviewer.on", model=config.model, fallback=config.fallback or "—"),
             process=False,
         )
 
