@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
 import os
 import re
 from pathlib import Path
@@ -50,6 +53,21 @@ def load_master_key(key_path: Path) -> bytes:
     return key
 
 
+def keyed_projection_fingerprint(
+    key: bytes, operation_id: str, purpose: str, value: object
+) -> str:
+    digest = hmac.new(key, digestmod=hashlib.sha256)
+    for part in (operation_id, purpose):
+        digest.update(len(part.encode("utf-8")).to_bytes(4, "big"))
+        digest.update(part.encode("utf-8"))
+    digest.update(
+        json.dumps(
+            value, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
+    )
+    return digest.hexdigest()
+
+
 class VaultService:
     def __init__(
         self,
@@ -97,11 +115,18 @@ class VaultService:
         return self._decrypt(entry)
 
     def remove(self, name: str, operation_id: str | None = None) -> None:
-        if not self.repository.delete(name, operation_id):
+        entry = self.repository.find(name, operation_id)
+        if entry is None:
             scope = operation_id or "global"
             raise SecretNotFoundError(
                 f"secret not found in scope {scope}: {name!r}"
             )
+        with self.repository.database.transaction():
+            self.repository.retain_for_redaction(entry)
+            if not self.repository.delete(name, operation_id):
+                raise SecretNotFoundError(
+                    f"secret not found in scope {operation_id or 'global'}: {name!r}"
+                )
 
     def get_own(self, name: str, operation_id: str) -> str | None:
         """The secret stored for exactly this operation; no global fallback.
@@ -112,6 +137,17 @@ class VaultService:
         """
         entry = self.repository.find(name, operation_id)
         return self._decrypt(entry) if entry is not None else None
+
+    def redaction_values(self, operation_id: str) -> tuple[str, ...]:
+        values = [
+            self.get(metadata.name, metadata.operation_id)
+            for metadata in self.list_metadata(operation_id)
+        ]
+        values.extend(
+            self._decrypt(entry)
+            for entry in self.repository.redaction_history(operation_id)
+        )
+        return tuple(dict.fromkeys(values))
 
     def exists(self, name: str, operation_id: str | None = None) -> bool:
         return self.repository.find_visible(name, operation_id) is not None
@@ -128,6 +164,42 @@ class VaultService:
         if operation_id is not None and self.operations.get(operation_id) is None:
             raise OperationNotFoundError(f"operation not found: {operation_id}")
         return self.repository.list_metadata(operation_id)
+
+    def redaction_fingerprint(self, operation_id: str) -> str:
+        """Stable keyed digest of visible redaction inputs, without raw secrets."""
+        key = self._key if self._key is not None else load_master_key(self.key_path)
+        digest = hmac.new(key, digestmod=hashlib.sha256)
+        for metadata in sorted(
+            self.list_metadata(operation_id),
+            key=lambda item: (item.id, item.name, item.operation_id or ""),
+        ):
+            value = self.get(metadata.name, metadata.operation_id)
+            for part in (
+                metadata.id,
+                metadata.name,
+                metadata.operation_id or "",
+                value,
+            ):
+                digest.update(len(part.encode("utf-8")).to_bytes(4, "big"))
+                digest.update(part.encode("utf-8"))
+        for entry in self.repository.redaction_history(operation_id):
+            metadata = entry.metadata
+            for part in (
+                metadata.id,
+                metadata.name,
+                metadata.operation_id or "",
+                self._decrypt(entry),
+            ):
+                digest.update(len(part.encode("utf-8")).to_bytes(4, "big"))
+                digest.update(part.encode("utf-8"))
+        return digest.hexdigest()
+
+    def projection_fingerprint(
+        self, operation_id: str, purpose: str, value: object
+    ) -> str:
+        """Keyed canonical projection digest; public report hashes are not guessing oracles."""
+        key = self._key if self._key is not None else load_master_key(self.key_path)
+        return keyed_projection_fingerprint(key, operation_id, purpose, value)
 
     def resolve_placeholders(
         self, text: str, operation_id: str | None

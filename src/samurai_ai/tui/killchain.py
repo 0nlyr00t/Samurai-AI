@@ -14,26 +14,22 @@ from dataclasses import dataclass
 from enum import StrEnum
 from ipaddress import ip_address
 
+from samurai_ai.domain.capability_graph import AccessGraphSnapshot, AccessNodeKind
 from samurai_ai.domain.graph import NodeKind, NodeState
 from samurai_ai.domain.kernel import Finding, FindingStatus, PlanTask, TaskStatus
+from samurai_ai.domain.killchain import DEFAULT_CHAINS
+from samurai_ai.domain.killchain import chains_for as _chains_for
 from samurai_ai.domain.operations import OperationMode
 from samurai_ai.domain.scope import ScopeContract
 from samurai_ai.domain.scope_guard import text_host_spans, text_hosts
 
-#: Fallback chains, cheap stage first. `None` in CTF means "flags, if any".
-_CHAINS: dict[OperationMode, tuple[str, ...]] = {
-    OperationMode.CTF_HTB: ("recon", "foothold", "privesc", "loot"),
-    OperationMode.RED_TEAM: (
-        "recon",
-        "initial-access",
-        "execution",
-        "persistence",
-        "lateral",
-        "impact",
-    ),
-    OperationMode.BUG_BOUNTY: ("recon", "surface", "exploit", "validate", "report"),
-    OperationMode.OPERATION_PLAN: ("recon", "surface", "exploit", "report"),
-}
+_CHAINS = DEFAULT_CHAINS
+
+
+def chains_for(mode: OperationMode) -> tuple[str, ...]:
+    """Compatibility projection of the domain-owned chain."""
+    return _chains_for(mode)
+
 
 #: Words that move the stage forward, with the phases each may stand for (the
 #: first one the mode's chain actually has wins). Ordered: advanced stages first.
@@ -143,14 +139,12 @@ class KillChain:
     counter_label: str
     counter_done: int
     counter_total: int
+    working_phase: str = ""
+    achieved_phase: str | None = None
+    reported_phase: str | None = None
 
     def __bool__(self) -> bool:
         return bool(self.phases)
-
-
-def chains_for(mode: OperationMode) -> tuple[str, ...]:
-    """The mode's own phase chain, for messages and validation."""
-    return _CHAINS.get(mode, ())
 
 
 def _index_of(phase: str, phases: Sequence[str]) -> int:
@@ -192,9 +186,11 @@ def phase_for(
     gate_total: int = 0,
     intent_texts: Iterable[str] = (),
     chain: Sequence[str] | None = None,
+    achieved_phase: str | None = None,
+    reported_phase: str | None = None,
 ) -> KillChain:
     """Work out the rail for an operation; falsy when the mode has no chain."""
-    phases = tuple(chain or _CHAINS.get(mode, ()))
+    phases = tuple(chain or DEFAULT_CHAINS.get(mode, ()))
     if not phases:
         return KillChain((), "", "", 0, 0)
 
@@ -214,10 +210,37 @@ def phase_for(
 
     # the rail is a countdown to the goal: flags, gates or verified findings
     if mode is OperationMode.CTF_HTB:
-        return KillChain(phases, current, "flags", flag_count, flag_total or flag_count)
+        return KillChain(
+            phases,
+            current,
+            "flags",
+            flag_count,
+            flag_total or flag_count,
+            working_phase=current,
+            achieved_phase=achieved_phase,
+            reported_phase=reported_phase,
+        )
     if mode is OperationMode.RED_TEAM:
-        return KillChain(phases, current, "gates", gate_passed, gate_total)
-    return KillChain(phases, current, "verified", verified_findings, 0)
+        return KillChain(
+            phases,
+            current,
+            "gates",
+            gate_passed,
+            gate_total,
+            working_phase=current,
+            achieved_phase=achieved_phase,
+            reported_phase=reported_phase,
+        )
+    return KillChain(
+        phases,
+        current,
+        "verified",
+        verified_findings,
+        0,
+        working_phase=current,
+        achieved_phase=achieved_phase,
+        reported_phase=reported_phase,
+    )
 
 
 def phase_views(
@@ -363,6 +386,29 @@ def access_rows(
             if previous is None or order[level] > order[previous.level]:
                 found[host] = AccessRow(host, level, note, node_id)
     return list(found.values())
+
+
+def access_rows_with_capabilities(
+    facts: Iterable[tuple[str, str]] | Iterable[str],
+    scope: ScopeContract | None,
+    snapshot: AccessGraphSnapshot,
+) -> list[AccessRow]:
+    """Typed current access wins; typed stale hosts never fall back to keywords."""
+    legacy = access_rows(facts, scope)
+    typed_hosts = {
+        node.key for node in snapshot.nodes if node.kind is AccessNodeKind.ASSET
+    }
+    rows = [
+        AccessRow(
+            host=current.asset,
+            level=current.level,
+            note=f"session={current.session_id}",
+            node_id=current.capability_id,
+        )
+        for current in snapshot.current
+    ]
+    rows.extend(row for row in legacy if row.host not in typed_hosts)
+    return sorted(rows, key=lambda row: row.host)
 
 
 def hosts_in(texts: Iterable[str]) -> set[str]:

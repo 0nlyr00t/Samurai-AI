@@ -77,16 +77,22 @@ class ClosureService:
         operation_id: str,
         *,
         since: datetime | None = None,
+        unfinished_ids: tuple[str, ...] = (),
         missing_proof: tuple[str, ...] = (),
         pending_approvals: tuple[str, ...] = (),
         pending_execution: tuple[str, ...] = (),
+        projection_issues: tuple[str, ...] = (),
     ) -> TurnOutcome:
         """The turn's own result, the work still open, and what blocks it."""
         return TurnOutcome(
             did=self._did(operation_id, since),
             remaining=self._remaining(operation_id),
             blockers=self._blockers(
-                missing_proof, pending_approvals, pending_execution
+                unfinished_ids,
+                missing_proof,
+                pending_approvals,
+                pending_execution,
+                projection_issues,
             ),
         )
 
@@ -134,13 +140,17 @@ class ClosureService:
 
     @staticmethod
     def _blockers(
+        unfinished_ids: tuple[str, ...],
         missing_proof: tuple[str, ...],
         pending_approvals: tuple[str, ...],
         pending_execution: tuple[str, ...],
+        projection_issues: tuple[str, ...] = (),
     ) -> tuple[str, ...]:
-        blockers = [f"missing proof: {_clip(item)}" for item in missing_proof]
+        blockers = [f"unfinished work: {item}" for item in unfinished_ids[:_MAX_LINES]]
+        blockers += [f"missing proof: {_clip(item)}" for item in missing_proof]
         blockers += [f"waiting for approval: {item}" for item in pending_approvals[:_MAX_LINES]]
         blockers += [f"still executing: {item}" for item in pending_execution[:_MAX_LINES]]
+        blockers += [f"projection mismatch: {item}" for item in projection_issues]
         return tuple(blockers[:_MAX_LINES])
 
     def _runs(self, operation_id: str) -> list[ToolRun]:

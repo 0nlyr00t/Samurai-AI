@@ -14,6 +14,11 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 from samurai_ai.domain.evidence import (
+    EvidenceKind,
+    EvidenceRef,
+    EvidenceResolutionError,
+    EvidenceRole,
+    ExpectedFailureRule,
     artifact_is_bound,
     fact_is_proven,
     fact_state,
@@ -37,6 +42,7 @@ from samurai_ai.domain.graph import (
     NodeState,
 )
 from samurai_ai.domain.operations import OperationEvent
+from samurai_ai.services.evidence import EvidenceResolver
 from samurai_ai.services.kernel import KernelService
 from samurai_ai.services.operations import OperationService
 from samurai_ai.storage.execution import ToolRunRepository
@@ -58,6 +64,7 @@ class GraphService:
         self.kernel = kernel
         self.graph = graph
         self.runs = ToolRunRepository(operations.repository.database)
+        self.evidence = EvidenceResolver(operations, kernel, runs=self.runs)
 
     # --- reading ----------------------------------------------------------
 
@@ -67,15 +74,23 @@ class GraphService:
             raise GraphNotFoundError(f"graph node not found: {node_id}")
         return node
 
-    def for_task(self, task_id: str) -> list[GraphNode]:
-        return self.graph.for_task(task_id)
+    def for_task(
+        self, task_id: str, operation_id: str | None = None
+    ) -> list[GraphNode]:
+        return self.graph.for_task(task_id, operation_id)
 
     def for_operation(self, operation_id: str) -> list[GraphNode]:
         return self.graph.for_operation(operation_id)
 
-    def blocking_intents(self, task_id: str) -> list[GraphNode]:
+    def blocking_intents(
+        self, task_id: str, operation_id: str | None = None
+    ) -> list[GraphNode]:
         """Intents that keep a task open — named in the refusal, not counted."""
-        return [node for node in self.graph.for_task(task_id) if node.open]
+        return [
+            node
+            for node in self.graph.for_task(task_id, operation_id)
+            if node.open
+        ]
 
     def facts_of(self, intent_id: str) -> list[GraphNode]:
         """The facts an intent yielded — its evidence, confirmed or not."""
@@ -102,9 +117,9 @@ class GraphService:
                 frontier.append(parent.id)
         return path
 
-    def frontier(self, task_id: str) -> str:
+    def frontier(self, task_id: str, operation_id: str | None = None) -> str:
         """The bounded prompt block: hints, open directions, newest results."""
-        nodes = self.graph.for_task(task_id)
+        nodes = self.graph.for_task(task_id, operation_id)
         # Active hints steer; consumed ones stay a little longer, otherwise the
         # model loses the instruction one turn after it acted on it.
         active = [n for n in nodes if n.kind is NodeKind.HINT and n.state is NodeState.ACTIVE]
@@ -146,7 +161,7 @@ class GraphService:
 
     def origin(self, operation_id: str, task_id: str, title: str) -> GraphNode:
         """The root fact of a task; idempotent."""
-        for node in self.graph.for_task(task_id):
+        for node in self.graph.for_task(task_id, operation_id):
             if node.kind is NodeKind.ORIGIN:
                 return node
         node = GraphNode(
@@ -170,6 +185,7 @@ class GraphService:
         *,
         priority: int = 0,
         created_by: str = "agent",
+        metadata: dict[str, object] | None = None,
     ) -> GraphNode:
         title = _clip(title.strip(), INTENT_TITLE_MAX)
         if not title:
@@ -185,9 +201,9 @@ class GraphService:
                 f"intent must hang on a recorded fact or the task origin, {parent.id} is "
                 f"{parent.kind.value}/{parent.state.value}"
             )
-        if self.graph.count_intents(task_id) >= MAX_INTENTS_PER_TASK:
+        if self.graph.count_intents(task_id, operation_id) >= MAX_INTENTS_PER_TASK:
             raise GraphLimitError(f"task {task_id} already holds {MAX_INTENTS_PER_TASK} intents")
-        if self.graph.count_open_intents(task_id) >= MAX_OPEN_INTENTS:
+        if self.graph.count_open_intents(task_id, operation_id) >= MAX_OPEN_INTENTS:
             raise GraphLimitError(
                 f"{MAX_OPEN_INTENTS} intents are already open — close one before opening another"
             )
@@ -196,13 +212,13 @@ class GraphService:
             task_id=task_id,
             kind=NodeKind.INTENT,
             state=NodeState.OPEN,
-            payload={"title": title},
+            payload={**(metadata or {}), "title": title},
             priority=priority,
             created_by=created_by,
         )
         self.graph.add(node)
         self.graph.add_edge(operation_id, parent.id, node.id, EdgeRel.SPAWNS.value, _now())
-        self.graph.consume_hints(task_id, _now())
+        self.graph.consume_hints(task_id, _now(), operation_id)
         self._event(operation_id, "graph.intent.opened", node)
         return node
 
@@ -242,6 +258,33 @@ class GraphService:
     def stop_intent(self, node_id: str, reason: str = "stopped by the operator") -> GraphNode:
         return self.close_intent(node_id, NodeState.BLOCKED.value, reason)
 
+    def allow_blocker(
+        self, node_id: str, reason: str, *, actor: str = "operator"
+    ) -> GraphNode:
+        node = self.get(node_id)
+        if actor != "operator":
+            raise GraphInvariantError("blocker allowance belongs to the operator")
+        if node.state not in (NodeState.BLOCKED, NodeState.EXHAUSTED, NodeState.DELETED):
+            raise GraphInvariantError("only a terminal intent can be allowed as a blocker")
+        if not reason.strip():
+            raise GraphInvariantError("operator blocker allowance needs a reason")
+        payload = dict(node.payload)
+        payload["operator_decision"] = "allowed"
+        payload["operator_reason"] = reason.strip()[:500]
+        self.graph.set_payload(node.id, payload, now=_now())
+        self.operations.repository.append_event(
+            OperationEvent(
+                operation_id=node.operation_id,
+                event_type="graph.intent.blocker-allowed",
+                payload={
+                    "intent_id": node.id,
+                    "reason": payload["operator_reason"],
+                    "actor": actor,
+                },
+            )
+        )
+        return self.get(node.id)
+
     def reset_intent(self, node_id: str) -> GraphNode:
         node = self.get(node_id)
         if node.state is NodeState.OPEN:
@@ -260,6 +303,7 @@ class GraphService:
         *,
         negative: bool = False,
         run_ids: tuple[str, ...] = (),
+        oracle: ExpectedFailureRule | None = None,
     ) -> GraphNode:
         """Attach a result to a running intent.
 
@@ -311,8 +355,44 @@ class GraphService:
                     }
                 )
                 continue
+            if not negative:
+                try:
+                    self.evidence.resolve(
+                        EvidenceRef(
+                            kind=EvidenceKind.RUN,
+                            id=run_id,
+                            role=EvidenceRole.SOURCE,
+                        ),
+                        operation_id=intent.operation_id,
+                        positive=True,
+                        oracle=oracle,
+                    )
+                except EvidenceResolutionError as exc:
+                    rejected_runs.append({"run_id": run_id, "reason": str(exc)})
+                    continue
             proof_runs.append(run_id)
-        bound = sum(1 for artifact_id in artifact_ids if artifact_is_bound(known[artifact_id]))
+        bound = 0
+        rejected_artifacts: list[dict[str, str]] = []
+        for artifact_id in artifact_ids:
+            artifact = known[artifact_id]
+            if not artifact_is_bound(artifact):
+                continue
+            if not negative and artifact.source_run_id:
+                try:
+                    self.evidence.resolve(
+                        EvidenceRef(
+                            kind=EvidenceKind.ARTIFACT,
+                            id=artifact_id,
+                            role=EvidenceRole.REPRODUCTION,
+                        ),
+                        operation_id=intent.operation_id,
+                        positive=True,
+                        oracle=oracle,
+                    )
+                except EvidenceResolutionError as exc:
+                    rejected_artifacts.append({"artifact_id": artifact_id, "reason": str(exc)})
+                    continue
+            bound += 1
         node = GraphNode(
             operation_id=intent.operation_id,
             task_id=intent.task_id,
@@ -327,6 +407,10 @@ class GraphService:
                 # a fact with no proof keeps the claim state that cannot close an
                 # intent anyway
                 "rejected_runs": rejected_runs,
+                "rejected_artifacts": rejected_artifacts,
+                "expected_failure": (
+                    oracle.model_dump(mode="json") if oracle is not None else None
+                ),
                 "result": "negative" if negative else "success",
             },
         )

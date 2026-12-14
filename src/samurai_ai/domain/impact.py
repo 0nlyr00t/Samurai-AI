@@ -7,8 +7,11 @@ grades the result — so "validated" stops being the finish line.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from enum import StrEnum
+
+from samurai_ai.domain.evidence import EvidenceRef, ExpectedFailureRule
 
 MAX_ATTEMPTS = 8
 MAX_REQUESTS = 120
@@ -65,6 +68,10 @@ class ImpactBudget:
     seconds: float = 0.0
 
     def spend(self, requests: int = 1, seconds: float = 0.0) -> None:
+        if requests < 1:
+            raise ImpactBudgetError("an impact attempt must spend at least one request")
+        if seconds < 0 or not math.isfinite(seconds):
+            raise ImpactBudgetError("impact seconds must be a finite non-negative value")
         if self.attempts >= self.max_attempts:
             raise ImpactBudgetError(
                 f"escalation budget is spent: {self.attempts} attempts"
@@ -94,6 +101,13 @@ class ImpactAttempt:
     outcome: str = "confirmed"
     #: how to undo what the attempt changed (required for state changes)
     rollback: str = ""
+    evidence_refs: tuple[EvidenceRef, ...] = ()
+    verifier: str = ""
+    proof_status: str = "legacy_unverified"
+    requests: int = 0
+    seconds: float = 0.0
+    attempts: int = 1
+    oracle: ExpectedFailureRule | None = None
 
 
 @dataclass
@@ -104,7 +118,11 @@ class ImpactState:
 
     @property
     def confirmed(self) -> list[ImpactAttempt]:
-        return [item for item in self.attempts if item.outcome == "confirmed"]
+        return [
+            item
+            for item in self.attempts
+            if item.outcome == "confirmed" and item.proof_status == "verified"
+        ]
 
     @property
     def level(self) -> ImpactLevel | None:
@@ -129,7 +147,7 @@ class ImpactState:
 
 
 def validate_attempt(attempt: ImpactAttempt) -> ImpactAttempt:
-    if not attempt.evidence:
+    if not attempt.evidence and not attempt.evidence_refs:
         raise ImpactError(
             f"impact level {attempt.level.value} needs evidence (a traffic pair or artifact)"
         )
@@ -137,6 +155,12 @@ def validate_attempt(attempt: ImpactAttempt) -> ImpactAttempt:
         raise ImpactError(
             f"impact level {attempt.level.value} changes state and needs a rollback note"
         )
-    if attempt.outcome not in ("confirmed", "refuted"):
+    if attempt.outcome not in ("confirmed", "refuted", "proposed"):
         raise ImpactError(f"unknown impact outcome: {attempt.outcome!r}")
+    if attempt.outcome == "confirmed" and not attempt.evidence_refs:
+        raise ImpactError("confirmed impact needs typed evidence refs")
+    if attempt.outcome == "confirmed" and not attempt.verifier.strip():
+        raise ImpactError("confirmed impact needs a verifier or operator")
+    if attempt.requests < 1 or attempt.seconds < 0 or not math.isfinite(attempt.seconds):
+        raise ImpactError("impact attempt has invalid request/time spend")
     return attempt

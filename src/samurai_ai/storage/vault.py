@@ -95,6 +95,42 @@ class VaultRepository:
                 )
             return cursor.rowcount == 1
 
+    def retain_for_redaction(self, entry: SecretEntry) -> None:
+        metadata = entry.metadata
+        with self.database.transaction() as connection:
+            connection.execute(
+                "INSERT OR IGNORE INTO vault_redaction_history("
+                "id, operation_id, name, ciphertext, nonce, data, created_at, created_by) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    metadata.id,
+                    metadata.operation_id,
+                    metadata.name,
+                    entry.ciphertext,
+                    entry.nonce,
+                    metadata.model_dump_json(),
+                    metadata.created_at.isoformat(),
+                    metadata.created_by,
+                ),
+            )
+
+    def redaction_history(self, operation_id: str) -> list[SecretEntry]:
+        with self.database.connect() as connection:
+            rows = connection.execute(
+                "SELECT id, operation_id, name, ciphertext, nonce, created_at, created_by "
+                "FROM vault_redaction_history "
+                "WHERE operation_id IS NULL OR operation_id = ? ORDER BY created_at, id",
+                (operation_id,),
+            ).fetchall()
+        return [
+            SecretEntry(
+                metadata=self._to_metadata(row),
+                ciphertext=bytes(row["ciphertext"]),
+                nonce=bytes(row["nonce"]),
+            )
+            for row in rows
+        ]
+
     def list_metadata(self, operation_id: str | None) -> list[SecretMetadata]:
         if operation_id is None:
             query = (
@@ -114,6 +150,19 @@ class VaultRepository:
         with self.database.connect() as connection:
             rows = connection.execute(query, parameters).fetchall()
         return [self._to_metadata(row) for row in rows]
+
+    def visible_metadata_by_id(
+        self, operation_id: str, metadata_id: str
+    ) -> SecretMetadata | None:
+        """Resolve an opaque credential generation without decrypting its value."""
+        with self.database.connect() as connection:
+            row = connection.execute(
+                "SELECT id, operation_id, name, created_at, created_by "
+                "FROM secret_entries WHERE id = ? "
+                "AND (operation_id IS NULL OR operation_id = ?)",
+                (metadata_id, operation_id),
+            ).fetchone()
+        return self._to_metadata(row) if row is not None else None
 
     @staticmethod
     def _find(

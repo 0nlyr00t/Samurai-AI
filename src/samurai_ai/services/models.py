@@ -10,6 +10,7 @@ from typing import Any, Protocol
 from samurai_ai.agents.anthropic import AnthropicProvider
 from samurai_ai.agents.budgets import (
     BUDGET_KEY_PREFIX,
+    BudgetExceededError,
     ModelBudget,
     UsageSummary,
     check_budget,
@@ -28,27 +29,46 @@ from samurai_ai.agents.provider import (
 )
 from samurai_ai.agents.registry import ModelRegistry
 from samurai_ai.agents.router import ModelRouter
-from samurai_ai.domain.execution import ApprovalRequiredError, ToolStateError
+from samurai_ai.domain.execution import (
+    ApprovalRequiredError,
+    ExternalOutcome,
+    ToolStateError,
+    failure_class_for_exception,
+    recovery_for,
+    redact_failure_detail,
+)
 from samurai_ai.domain.kernel import Approval, ApprovalStatus, RiskClass
 from samurai_ai.domain.models import (
     DEFAULT_CLOUD_CONTEXT_LIMIT,
     ApiFamily,
+    ModelCallStopped,
     ModelCapability,
     ModelDefinition,
     ModelError,
     ModelNotFoundError,
+    ModelRoutingError,
+    ModelTaskKind,
     ProviderDefinition,
     ProviderUnavailableError,
+    RouteDecision,
+    RouteFeatures,
+    RoutingMode,
     parse_model_id,
 )
 from samurai_ai.domain.offline import check_model
 from samurai_ai.domain.operations import OperationEvent
 from samurai_ai.domain.vault import SecretNotFoundError
 from samurai_ai.services.kernel import ApprovalNotFoundError, KernelService
+from samurai_ai.services.model_routing import ModelTaskRouter
 from samurai_ai.services.operations import OperationService
 from samurai_ai.services.vault import VaultService
+from samurai_ai.storage.model_reservations import ModelReservationRepository
 from samurai_ai.storage.models import CustomModelRepository, ModelEndpointRepository
 from samurai_ai.storage.recovery import RecoveryRepository
+
+
+def _route_payload(decision: RouteDecision) -> dict[str, Any]:
+    return decision.model_dump(mode="json")
 
 
 class ProviderImpl(Protocol):
@@ -101,14 +121,20 @@ class ModelService:
         #: Ollama models resolved live, with the window actually requested
         self._ollama_models: dict[str, ModelDefinition] = {}
         self._operation_gates_guard = threading.Lock()
+        self.task_router = ModelTaskRouter(settings, operations, self.registry)
+        self.reservations = ModelReservationRepository(operations.repository.database)
 
     def list_providers(self) -> list[dict[str, Any]]:
         rows = []
         for provider in self.registry.list_providers():
-            auth = "local" if provider.local else (
-                "configured"
-                if provider.secret_name and self._secret_exists(provider.secret_name)
-                else ("missing" if provider.secret_name else "none")
+            auth = (
+                "local"
+                if provider.local
+                else (
+                    "configured"
+                    if provider.secret_name and self._secret_exists(provider.secret_name)
+                    else ("missing" if provider.secret_name else "none")
+                )
             )
             rows.append(
                 {
@@ -213,9 +239,7 @@ class ModelService:
         provider_id, _ = parse_model_id(model_id)
         provider = self.registry.get_provider(provider_id)
         if provider.api_family is ApiFamily.OLLAMA:
-            raise ModelError(
-                "ollama models are discovered at runtime; no registration needed"
-            )
+            raise ModelError("ollama models are discovered at runtime; no registration needed")
         if any(model.id == model_id for model in self.registry.static_models):
             raise ModelError(f"model already registered: {model_id}")
         model = ModelDefinition(
@@ -331,6 +355,8 @@ class ModelService:
         extra_payload: dict[str, Any] | None = None,
         on_token: Callable[[str], None] | None = None,
         should_stop: Callable[[], bool] | None = None,
+        task_kind: ModelTaskKind | None = None,
+        route_features: RouteFeatures | None = None,
     ) -> ChatResponse:
         return self.chat(
             operation_id,
@@ -342,6 +368,8 @@ class ModelService:
             fallbacks=fallbacks,
             router=router,
             extra_payload=extra_payload,
+            task_kind=task_kind,
+            route_features=route_features,
         )
 
     def chat(
@@ -362,10 +390,57 @@ class ModelService:
         should_stop: Callable[[], bool] | None = None,
         should_cancel: Callable[[], bool] | None = None,
         on_tool_delta: Callable[[ToolCallDelta], None] | None = None,
+        task_kind: ModelTaskKind | None = None,
+        route_features: RouteFeatures | None = None,
     ) -> ChatResponse:
         operation = self.operations.get(operation_id)
+        required_capabilities = frozenset(
+            ({ModelCapability.TOOLS} if tools else set())
+            | ({ModelCapability.VISION} if images else set())
+        )
+        try:
+            decision = self.task_router.route(
+                operation_id,
+                model_id,
+                fallbacks,
+                task_kind,
+                route_features,
+                required_capabilities,
+            )
+            if (
+                decision.mode is RoutingMode.RULES_V1
+                and decision.independent_required
+                and set(decision.candidates) & set(decision.requested_candidates)
+            ):
+                raise ModelRoutingError(
+                    "independent-route-overlap",
+                    "verification cannot fall back to the primary route",
+                )
+        except ModelRoutingError as exc:
+            self.operations.repository.append_event(
+                OperationEvent(
+                    operation_id=operation_id,
+                    event_type="model.route.rejected",
+                    payload={
+                        "task_kind": task_kind.value if task_kind is not None else None,
+                        "reason": exc.reason,
+                        "requested_candidates": [model_id, *fallbacks],
+                        "external_outcome": ExternalOutcome.NOT_ATTEMPTED.value,
+                    },
+                )
+            )
+            raise
+        model_id = decision.candidates[0]
+        fallbacks = tuple(decision.candidates[1:])
         model, provider = self._resolve_model(model_id)
         candidates = [model.id, *fallbacks]
+        self.operations.repository.append_event(
+            OperationEvent(
+                operation_id=operation_id,
+                event_type="model.route.selected",
+                payload=_route_payload(decision),
+            )
+        )
         if operation.offline:
             # ProviderDefinition carries the base URL for every family
             check_model(model.id, provider.base_url, True)
@@ -383,35 +458,42 @@ class ModelService:
 
         #: which credential each candidate ran on, for the bill (never the value)
         key_scopes: dict[str, str] = {}
+        reservation_ids: dict[str, str] = {}
 
         async def invoke(candidate_id: str) -> ChatResponse:
-            candidate_model, candidate_provider = await self._resolve_model_async(
-                candidate_id
-            )
-            self._check_budget(operation_id)
+            candidate_model, candidate_provider = await self._resolve_model_async(candidate_id)
             api_key, scope = self._resolve_key(candidate_provider, operation_id)
             key_scopes[candidate_model.id] = scope
-            return await self._complete(
-                candidate_provider,
-                ChatRequest(
-                    model_id=candidate_model.id,
-                    messages=request.messages,
-                    images=request.images,
-                    tools=request.tools,
-                    max_tokens=request.max_tokens,
-                    temperature=request.temperature,
-                    reasoning_effort=request.reasoning_effort,
-                ),
-                on_token=on_token,
-                should_stop=should_stop,
-                on_tool_delta=on_tool_delta,
-                api_key=api_key,
-                num_ctx=(
-                    candidate_model.context_limit
-                    if candidate_provider.api_family is ApiFamily.OLLAMA
-                    else None
-                ),
+            reservation_id = self._reserve_candidate(
+                operation_id, candidate_model, request, request.max_tokens
             )
+            reservation_ids[candidate_model.id] = reservation_id
+            try:
+                return await self._complete(
+                    candidate_provider,
+                    ChatRequest(
+                        model_id=candidate_model.id,
+                        messages=request.messages,
+                        images=request.images,
+                        tools=request.tools,
+                        max_tokens=request.max_tokens,
+                        temperature=request.temperature,
+                        reasoning_effort=request.reasoning_effort,
+                    ),
+                    on_token=on_token,
+                    should_stop=should_stop,
+                    on_tool_delta=on_tool_delta,
+                    api_key=api_key,
+                    num_ctx=(
+                        candidate_model.context_limit
+                        if candidate_provider.api_family is ApiFamily.OLLAMA
+                        else None
+                    ),
+                )
+            except Exception as exc:
+                outcome = getattr(exc, "external_outcome", ExternalOutcome.UNOBSERVED)
+                self.reservations.finish_failure(reservation_id, ExternalOutcome(str(outcome)))
+                raise
 
         def on_fallback(from_model: str, to_model: str, reason: str) -> None:
             self.operations.repository.append_event(
@@ -422,6 +504,9 @@ class ModelService:
                         "from_model": from_model,
                         "to_model": to_model,
                         "reason": reason,
+                        "task_kind": task_kind.value if task_kind is not None else None,
+                        "route_reason": decision.reason,
+                        "policy_version": decision.policy_version,
                     },
                 )
             )
@@ -430,12 +515,35 @@ class ModelService:
         # serialized per operation (see _operation_gate): the gate is a threading
         # primitive held on this worker thread, so a waiting caller blocks its
         # own thread, never the TUI event loop.
-        with self._operation_gate(operation_id):
-            response = asyncio.run(
-                active_router.complete(
-                    candidates, invoke, on_fallback, should_stop=should_cancel
+        try:
+            with self._operation_gate(operation_id):
+                response = asyncio.run(
+                    active_router.complete(
+                        candidates, invoke, on_fallback, should_stop=should_cancel
+                    )
+                )
+        except ModelCallStopped:
+            raise
+        except Exception as exc:
+            failure_class = failure_class_for_exception(exc)
+            recovery = recovery_for(failure_class)
+            external_outcome = getattr(exc, "external_outcome", ExternalOutcome.UNOBSERVED)
+            self.operations.repository.append_event(
+                OperationEvent(
+                    operation_id=operation_id,
+                    event_type="model.call.failed",
+                    payload={
+                        "model_id": model.id,
+                        "failure_class": failure_class.value,
+                        "failure_detail_redacted": redact_failure_detail(str(exc)),
+                        "external_outcome": ExternalOutcome(str(external_outcome)).value,
+                        "recovery_action": recovery.value if recovery is not None else None,
+                        "route": _route_payload(decision),
+                        "reservation_ids": list(reservation_ids.values()),
+                    },
                 )
             )
+            raise
         used_model, used_provider = self._resolve_model(response.model_id)
         payload: dict[str, Any] = {
             "model_id": response.model_id,
@@ -452,26 +560,69 @@ class ModelService:
                 max(0, response.usage.prompt_tokens - response.usage.cached_tokens),
                 response.usage.completion_tokens,
             ),
+            "route": _route_payload(decision),
+            "reservation_id": reservation_ids[response.model_id],
+            "request_bytes": self._request_bytes(request),
+            "tool_schema_chars": self._tool_schema_chars(request),
+            "estimated_prompt_tokens": max(1, self._request_bytes(request) // 4),
         }
         if response.usage.cached_tokens:
             # only when the gateway actually cached: a zero is noise in the log
             payload["cached_tokens"] = response.usage.cached_tokens
         if extra_payload:
             payload.update(extra_payload)
-        self.operations.repository.append_event(
-            OperationEvent(
+        self.reservations.settle_success(
+            reservation_ids[response.model_id],
+            actual_tokens=response.usage.total_tokens,
+            actual_cost_usd=payload["estimated_cost_usd"],
+            model_call_event=OperationEvent(
                 operation_id=operation_id,
                 event_type="model.call",
                 payload=payload,
-            )
+            ),
         )
         return response
 
+    def _reserve_candidate(
+        self,
+        operation_id: str,
+        model: ModelDefinition,
+        request: ChatRequest,
+        max_tokens: int | None,
+    ) -> str:
+        prompt_bytes = self._request_bytes(request)
+        output = max(1, max_tokens or model.max_output_tokens)
+        reserved_tokens = prompt_bytes + output
+        reserved_cost = max(
+            model.estimate_cost(reserved_tokens, 0),
+            model.estimate_cost(0, reserved_tokens),
+        )
+        budget = self.get_budget(operation_id)
+        if budget.max_cost_usd is not None and not model.price_known:
+            raise BudgetExceededError(f"model cost budget requires a known tariff for {model.id}")
+        return self.reservations.reserve(
+            operation_id,
+            model.id,
+            reserved_tokens=reserved_tokens,
+            reserved_cost_usd=reserved_cost,
+            budget=budget,
+        ).id
+
+    @staticmethod
+    def _request_bytes(request: ChatRequest) -> int:
+        return (
+            sum(len(message.model_dump_json().encode()) for message in request.messages)
+            + sum(len(tool.model_dump_json().encode()) for tool in request.tools)
+            + sum(len(image.model_dump_json().encode()) for image in request.images)
+        )
+
+    @staticmethod
+    def _tool_schema_chars(request: ChatRequest) -> int:
+        return sum(len(tool.model_dump_json()) for tool in request.tools)
+
     def _check_budget(self, operation_id: str) -> None:
-        # Serialized per operation so concurrent swarm members cannot interleave
-        # usage reads. The check is still not atomic with the subsequent model
-        # call: under parallelism the budget may be exceeded by at most the
-        # number of in-flight calls, and every call is recorded in usage.
+        # Cheap early rejection; the persistent reservation inside each provider
+        # attempt is the authoritative atomic check under concurrency.
         with self._budget_lock(operation_id):
             budget = self.get_budget(operation_id)
             if budget.is_unset():
@@ -529,17 +680,13 @@ class ModelService:
                 and "on_tool_delta" in inspect.signature(stream).parameters
             )
             if supports_deltas:
-                response: ChatResponse = await stream(
-                    request, on_token, should_stop, on_tool_delta
-                )
+                response: ChatResponse = await stream(request, on_token, should_stop, on_tool_delta)
             else:
                 response = await stream(request, on_token, should_stop)
             return response
         return await impl.complete(request)
 
-    def _resolve_model(
-        self, model_id: str
-    ) -> tuple[ModelDefinition, ProviderDefinition]:
+    def _resolve_model(self, model_id: str) -> tuple[ModelDefinition, ProviderDefinition]:
         provider_id, _ = parse_model_id(model_id)
         provider = self.registry.get_provider(provider_id)
         if provider.api_family is ApiFamily.OLLAMA:

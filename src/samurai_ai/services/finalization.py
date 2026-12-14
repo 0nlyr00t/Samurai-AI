@@ -21,7 +21,11 @@ from samurai_ai.domain.completion import (
     completion_criterion,
     missing_requirements,
 )
-from samurai_ai.domain.evidence import fact_has_artifacts, run_is_proof
+from samurai_ai.domain.evidence import (
+    ExpectedFailureRule,
+    fact_has_artifacts,
+    run_is_proof,
+)
 from samurai_ai.domain.execution import SecretRedactor, ToolRunStatus
 from samurai_ai.domain.graph import GraphNode, NodeState
 from samurai_ai.domain.hypotheses import hypothesis_coverage
@@ -203,6 +207,7 @@ class FinalizationService:
         outcome: str = "done",
         reason: str = "",
         negative: bool = False,
+        oracle: ExpectedFailureRule | None = None,
         finding_title: str | None = None,
         severity: FindingSeverity = FindingSeverity.INFO,
         finding_summary: str = "",
@@ -224,6 +229,7 @@ class FinalizationService:
                 tuple(artifact_ids),
                 negative=negative,
                 run_ids=tuple(run_ids),
+                oracle=oracle,
             )
             if finding_title is not None:
                 self.register_finding(

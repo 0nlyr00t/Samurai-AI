@@ -5,6 +5,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from samurai_ai.domain.execution import ExternalOutcome, FailureClass
 from samurai_ai.domain.models import ModelError
 from samurai_ai.domain.operations import OperationEvent
 
@@ -12,7 +13,8 @@ BUDGET_KEY_PREFIX = "budget."
 
 
 class BudgetExceededError(ModelError):
-    pass
+    failure_class = FailureClass.BUDGET
+    external_outcome = ExternalOutcome.NOT_ATTEMPTED
 
 
 class ModelBudget(BaseModel):

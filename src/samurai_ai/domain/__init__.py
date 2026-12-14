@@ -1,5 +1,15 @@
+from samurai_ai.domain.evidence import (
+    EvidenceKind,
+    EvidenceRef,
+    EvidenceRole,
+    ExpectedFailureRule,
+    FindingProof,
+)
 from samurai_ai.domain.execution import (
     ApprovalRequiredError,
+    ExternalOutcome,
+    FailureClass,
+    FailureRecovery,
     OutputTrust,
     PromptInjectionScanner,
     RedactionResult,
@@ -37,6 +47,11 @@ from samurai_ai.domain.kernel import (
     TaskStateError,
     TaskStatus,
 )
+from samurai_ai.domain.killchain import (
+    Capability,
+    CapabilityKind,
+    CapabilityPredicate,
+)
 from samurai_ai.domain.operations import (
     Operation,
     OperationEvent,
@@ -71,8 +86,19 @@ __all__ = [
     "Artifact",
     "ArtifactError",
     "ArtifactKind",
+    "Capability",
+    "CapabilityKind",
+    "CapabilityPredicate",
     "EntityDiff",
+    "EvidenceKind",
+    "EvidenceRef",
+    "EvidenceRole",
+    "ExpectedFailureRule",
+    "ExternalOutcome",
+    "FailureClass",
+    "FailureRecovery",
     "Finding",
+    "FindingProof",
     "FindingSeverity",
     "FindingStateError",
     "FindingStatus",

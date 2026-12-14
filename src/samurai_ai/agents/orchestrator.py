@@ -18,7 +18,6 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from typing import Any, TypeVar
 
 from samurai_ai.agents.blackboard import Blackboard, make_note_event
@@ -40,24 +39,33 @@ from samurai_ai.domain.agents import (
     AgentRunNotFoundError,
     AgentRunStatus,
     AskOperatorCommand,
+    CloseIntentCommand,
     CompleteTaskCommand,
     FailCommand,
     NoteCommand,
+    OpenIntentCommand,
     ProposeFindingCommand,
     ProposeHypothesisCommand,
+    RecordFactCommand,
     RecordImpactCommand,
     RequestToolProvisionCommand,
     RequestToolRunCommand,
+    TestIntentCommand,
+    ValidateFindingCommand,
     command_summary,
 )
 from samurai_ai.domain.ctf import ChallengeCategory
 from samurai_ai.domain.execution import (
     ApprovalRequiredError,
+    FailureClass,
     SecretRedactor,
     ToolExecutionError,
     ToolNotFoundError,
+    failure_feedback,
+    redact_failure_detail,
 )
 from samurai_ai.domain.genes import GeneStatus
+from samurai_ai.domain.graph import GraphError
 from samurai_ai.domain.impact import ImpactError
 from samurai_ai.domain.kernel import (
     ArtifactError,
@@ -65,15 +73,26 @@ from samurai_ai.domain.kernel import (
     KernelError,
     TaskStatus,
 )
-from samurai_ai.domain.models import CapabilityError, ModelCapability, ModelError
+from samurai_ai.domain.models import (
+    CapabilityError,
+    ModelCapability,
+    ModelError,
+    ModelTaskKind,
+)
+from samurai_ai.domain.observations import ObservationQuery
 from samurai_ai.domain.operations import OperationEvent
 from samurai_ai.domain.permission import command_signature
+from samurai_ai.domain.retrieval import RetrievalQuery
+from samurai_ai.domain.scheduling import ScheduledJob, resource_key, semantic_action
 from samurai_ai.domain.swarm import AgentSpecialization
 from samurai_ai.execution import CircuitBreakerOpenError
 from samurai_ai.execution.native import MissingBinaryError
+from samurai_ai.services.action_scheduler import ActionBudgetExceeded
+from samurai_ai.services.completion import CompletionPolicy
 from samurai_ai.services.ctf import CtfService
 from samurai_ai.services.execution import ToolExecutionService
 from samurai_ai.services.genes import GeneService
+from samurai_ai.services.goals import GoalService
 from samurai_ai.services.impact import ImpactService
 from samurai_ai.services.kernel import KernelService
 from samurai_ai.services.learned_skills import LearnedSkillService
@@ -86,7 +105,9 @@ from samurai_ai.services.questions import (
 )
 from samurai_ai.services.skillgraph import SkillGraphService
 from samurai_ai.services.skills import SkillService
+from samurai_ai.services.work import WorkApplicationService
 from samurai_ai.storage.agents import AgentRunRepository, RunCheckpointRepository
+from samurai_ai.storage.goals import GoalRepository
 
 _T = TypeVar("_T")
 
@@ -107,9 +128,7 @@ _SITE_KEYS = ("targets", "target", "host", "url", "path", "port", "asset")
 DEFAULT_MAX_WALL_SECONDS = 900.0
 
 
-def _ensure_complete_tool_calls(
-    commands: tuple[AgentCommand, ...], stop_reason: str
-) -> None:
+def _ensure_complete_tool_calls(commands: tuple[AgentCommand, ...], stop_reason: str) -> None:
     """A truncated model response must never execute a damaged tool call."""
     if stop_reason == "length" and any(
         isinstance(command, RequestToolRunCommand) for command in commands
@@ -207,19 +226,27 @@ _EXECUTOR_INSTRUCTION = (
     "bracket placeholder is copied as-is, never resolved. Emit exactly one "
     'JSON object: {"commands": [...]}. Allowed command types: '
     'request_tool_run {"type":"request_tool_run","tool_id":...,"params":{...}} '
-    '(a rejected call costs a step: read the refusal and fix the value), '
+    "(a rejected call costs a step: read the refusal and fix the value), "
     'request_tool_provision {"type":"request_tool_provision","tool_id":...} — only '
-    'when request_tool_run answered that the binary is missing: it installs from '
-    'the reviewed catalogue behind an approval, then run the tool once more. '
-    'A scope refusal, a bad parameter or a timeout do not need it and are '
-    'refused, as is a tool that is already installed — '
+    "when request_tool_run answered that the binary is missing: it installs from "
+    "the reviewed catalogue behind an approval, then run the tool once more. "
+    "A scope refusal, a bad parameter or a timeout do not need it and are "
+    "refused, as is a tool that is already installed — "
     'note {"type":"note","key":...,"value":...}, ask_operator '
     '{"type":"ask_operator","questions":[{"id":"q1","question":...,"header":...,'
     '"options":[{"label":...,"description":...,"recommended":true},...]}],'
     '"timeout":120} — ask the operator and keep working if nobody answers, '
-    'propose_finding '
+    "propose_finding "
     '{"type":"propose_finding","title":...,"summary":...,"severity":...,'
-    '"artifact_ids":[...]}, propose_hypothesis '
+    '"artifact_ids":[...]}, '
+    'open_intent {"type":"open_intent","title":...,"parent_fact_id":...}, '
+    'test_intent {"type":"test_intent","intent_id":...}, '
+    'record_fact {"type":"record_fact","intent_id":...,"summary":...,'
+    '"artifact_ids":[...],"run_ids":[...],"negative":false}, '
+    'close_intent {"type":"close_intent","intent_id":...,"outcome":"done"}, '
+    'record_impact {"type":"record_impact","finding_id":...,"level":...,'
+    '"evidence":[...],"refs":[...]} — proposal only, never self-confirmation, '
+    "propose_hypothesis "
     '{"type":"propose_hypothesis","title":...,"category":"web","notes":...} — put '
     "a concrete, falsifiable hypothesis on the hunt board, "
     'complete_task {"type":"complete_task"} — a task '
@@ -256,9 +283,7 @@ def _rejection_block(reasons: list[str], allowed: str = "") -> str:
     hint = ""
     if allowed and any("scope" in reason for reason in reasons):
         hint = f"Only these targets are allowed: {allowed}.\n"
-    return (
-        f"[rejected] Your previous commands were refused:\n{listed}\n{hint}Fix them.\n"
-    )
+    return f"[rejected] Your previous commands were refused:\n{listed}\n{hint}Fix them.\n"
 
 
 def _parameter_hint(parameters: dict[str, Any]) -> str:
@@ -312,6 +337,8 @@ class AgentOrchestrator:
         questions: OperatorQuestionService | None = None,
         ctf: CtfService | None = None,
         provisioner: Any = None,
+        goals: GoalService | None = None,
+        redteam: Any = None,
     ) -> None:
         self.models = models
         self.kernel = kernel
@@ -329,6 +356,10 @@ class AgentOrchestrator:
         self.questions = questions
         self.ctf = ctf
         self.provisioner = provisioner
+        self.goals = goals
+        self.redteam = redteam
+        self._work: WorkApplicationService | None = None
+        self._completion: CompletionPolicy | None = None
         #: one provision retry per tool per run: a loop is not a fix
         self._provisioned: set[tuple[str, str]] = set()
         #: (run, tool) pairs whose tool run proved the binary is missing: the
@@ -339,6 +370,57 @@ class AgentOrchestrator:
         self._stop_reasons: dict[str, str] = {}
         #: set by the host so a surfaced question can reach the operator
         self.question_notice: Callable[[str], None] | None = None
+
+    def _active_intent(self, operation_id: str, task_id: str) -> Any:
+        scheduler = getattr(self.execution, "action_scheduler", None)
+        return scheduler.active_intent(operation_id, task_id) if scheduler is not None else None
+
+    def _record_shadow(self, operation_id: str, task_id: str) -> None:
+        scheduler = getattr(self.execution, "action_scheduler", None)
+        if scheduler is None:
+            return
+        active = self._active_intent(operation_id, task_id)
+        scheduler.record_shadow_safe(
+            operation_id,
+            task_id,
+            actual_intent_id=active.id if active is not None else None,
+        )
+
+    @property
+    def work(self) -> WorkApplicationService:
+        service: WorkApplicationService | None = self.__dict__.get("_work")
+        if service is None:
+            service = WorkApplicationService(
+                self.operations,
+                self.kernel,
+                self.execution,
+                goals=getattr(self, "goals", None),
+                impact=getattr(self, "impact", None),
+            )
+            self._work = service
+        return service
+
+    @property
+    def completion(self) -> CompletionPolicy:
+        policy = self.__dict__.get("_completion")
+        if policy is None:
+            goals = getattr(self, "goals", None)
+            if goals is None:
+                goals = GoalService(
+                    self.operations, GoalRepository(self.operations.repository.database)
+                )
+                self.goals = goals
+            policy = CompletionPolicy(
+                self.operations,
+                self.kernel,
+                self.work.graph,
+                goals,
+                ctf=self.ctf,
+                execution=self.execution,
+                redteam=getattr(self, "redteam", None),
+            )
+            self._completion = policy
+        return policy
 
     def get_run(self, run_id: str) -> AgentRun:
         run = self.runs.get(run_id)
@@ -394,18 +476,11 @@ class AgentOrchestrator:
         if task.status is TaskStatus.PENDING:
             self.kernel.start_task(operation_id, task_id)
         elif task.status is not TaskStatus.IN_PROGRESS:
-            raise AgentPlanError(
-                f"task {task_id} cannot run from status {task.status.value}"
-            )
+            raise AgentPlanError(f"task {task_id} cannot run from status {task.status.value}")
 
         model, _ = self.models.resolve_model(candidates[0])
-        if not (
-            model.capabilities
-            & {ModelCapability.STRUCTURED_OUTPUT, ModelCapability.TOOLS}
-        ):
-            raise CapabilityError(
-                model.id, ("structured-output", ModelCapability.TOOLS.value)
-            )
+        if not (model.capabilities & {ModelCapability.STRUCTURED_OUTPUT, ModelCapability.TOOLS}):
+            raise CapabilityError(model.id, ("structured-output", ModelCapability.TOOLS.value))
 
         extra_context, memory_entry_ids, skill_ids, learned_skill_ids = self._resolve_context(
             workspace, skill_names, task.title
@@ -473,17 +548,13 @@ class AgentOrchestrator:
             self._finish_failed(run, AgentRunStatus.BUDGET_EXCEEDED, str(exc))
             return self.get_run(run.id)
         except ApprovalRequiredError as exc:
-            self._finish_failed(
-                run, AgentRunStatus.FAILED, f"approval-required:{exc.approval_id}"
-            )
+            self._finish_failed(run, AgentRunStatus.FAILED, f"approval-required:{exc.approval_id}")
             raise
         except (AgentOutputError, AgentError) as exc:
             self._finish_failed(run, AgentRunStatus.FAILED, str(exc))
             return self.get_run(run.id)
         except ModelError as exc:
-            self._finish_failed(
-                run, AgentRunStatus.FAILED, f"provider-error:{exc}"
-            )
+            self._finish_failed(run, AgentRunStatus.FAILED, f"provider-error:{exc}")
             return self.get_run(run.id)
 
         if succeeded:
@@ -687,25 +758,19 @@ class AgentOrchestrator:
                 raise AgentError("campaign memory is not configured")
             digest, memory_entry_ids = self.memory.digest(workspace)
             if digest:
-                sections.append(
-                    "Campaign memory (operator-curated, read-only):\n" + digest
-                )
+                sections.append("Campaign memory (operator-curated, read-only):\n" + digest)
         if skill_names:
             if self.skills is None:
                 raise AgentError("skills are not configured")
             fragment, skill_ids = self.skills.prompt_fragment(skill_names, workspace)
             if fragment:
-                sections.append(
-                    "Installed skills (trusted operator instructions):\n" + fragment
-                )
+                sections.append("Installed skills (trusted operator instructions):\n" + fragment)
         if workspace is not None and self.learned_skills is not None:
             try:
                 if self.skill_graph is not None:
                     learned, learned_ids = self.skill_graph.prompt_fragment(workspace, task_text)
                 else:
-                    learned, learned_ids = self.learned_skills.prompt_fragment(
-                        workspace, task_text
-                    )
+                    learned, learned_ids = self.learned_skills.prompt_fragment(workspace, task_text)
             except Exception:  # noqa: BLE001 - learned skills must never block a run
                 learned, learned_ids = "", ()
             if learned:
@@ -729,11 +794,19 @@ class AgentOrchestrator:
     ) -> tuple[str, ...]:
         blackboard = Blackboard.from_events(self.operations.events(operation_id))
         context = self._blackboard_excerpt(blackboard, run.id)
+        observations = self._observation_excerpt(
+            operation_id, run, task_title, _MAX_BLACKBOARD_ITEMS
+        )
+        core = self.execution.context.core(operation_id, run.task_id)
+        frontier = self.work.graph.frontier(run.task_id, operation_id)
         prompt = (
             f"{_PLANNER_INSTRUCTION}{profile_for(run.specialization).planner_focus}\n"
+            f"{core.content}\n"
+            f"Current work:\n{frontier or '(none)'}\n"
             f"{self._genes_excerpt()}"
             f"Task: {task_title}\n"
-            f"Blackboard:\n{context or '(empty)'}"
+            f"Blackboard:\n{context or '(empty)'}\n"
+            f"Observations:\n{observations or '(empty)'}"
         )
         if extra_context:
             prompt += f"\n\n{extra_context}"
@@ -754,9 +827,7 @@ class AgentOrchestrator:
         )
         return output.steps
 
-    def _stop_requested(
-        self, run: AgentRun, stop_event: threading.Event | None
-    ) -> bool:
+    def _stop_requested(self, run: AgentRun, stop_event: threading.Event | None) -> bool:
         """Cooperative cancellation: the operator's stop wins over the budget."""
         if stop_event is None or not stop_event.is_set():
             return False
@@ -784,24 +855,21 @@ class AgentOrchestrator:
         max_wall_seconds: float | None = DEFAULT_MAX_WALL_SECONDS,
     ) -> None:
         consecutive_rejects = 0
-        deadline_at = (
-            None if max_wall_seconds is None else time.monotonic() + max_wall_seconds
-        )
+        deadline_at = None if max_wall_seconds is None else time.monotonic() + max_wall_seconds
         repeat_counts: dict[str, int] = {}
         repeat_notes: list[str] = []
         sites = SiteWindow()
         for index, step in enumerate(steps):
             if run.status is not AgentRunStatus.RUNNING:
                 return
-            if self._stop_requested(run, stop_event) or self._deadline_hit(
-                run, deadline_at
-            ):
+            if self._stop_requested(run, stop_event) or self._deadline_hit(run, deadline_at):
                 return
             if self.checkpoints is not None:
                 # the point the run resumes from if it dies on this step
                 self.checkpoints.save(run.id, operation_id, run.task_id, steps, index)
             if repeat_notes:
                 extra_context = _repeat_block(repeat_notes) + extra_context
+            self._record_shadow(operation_id, run.task_id)
             commands = self._execute_step_prompt(
                 operation_id,
                 run,
@@ -926,8 +994,16 @@ class AgentOrchestrator:
         for command in commands:
             if self._stop_requested(run, stop_event):
                 return rejects, consecutive_rejects
+            active = None
             if repeat_counts is not None:
-                self._note_repeat(run, command, repeat_counts, repeat_notes)
+                active = self._active_intent(run.operation_id, run.task_id)
+                self._note_repeat(
+                    run,
+                    command,
+                    repeat_counts,
+                    repeat_notes,
+                    intent_id=active.id if active is not None else None,
+                )
             reason = self._apply_command(
                 operation_id,
                 run,
@@ -971,8 +1047,7 @@ class AgentOrchestrator:
         ]
         try:
             definitions = [
-                self.execution.registry.get(command.tool_id).definition
-                for command in tool_commands
+                self.execution.registry.get(command.tool_id).definition for command in tool_commands
             ]
         except Exception:  # noqa: BLE001 - unknown tools use the normal refusal path
             return False
@@ -998,20 +1073,53 @@ class AgentOrchestrator:
         """Run an independent read-only batch concurrently, preserving result order."""
         rejects: list[str] = []
         applied = 0
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            futures = [
-                pool.submit(
-                    self._apply_command,
-                    operation_id,
+        active = None
+        if repeat_counts is not None:
+            active = self._active_intent(run.operation_id, run.task_id)
+            for command in commands:
+                self._note_repeat(
                     run,
                     command,
-                    read_only_only=read_only_only,
-                    approval_resolver=approval_resolver,
-                    stop_event=stop_event,
+                    repeat_counts,
+                    repeat_notes,
+                    intent_id=active.id if active is not None else None,
                 )
-                for command in commands
-            ]
-            reasons = [future.result() for future in futures]
+        jobs = []
+        for index, command in enumerate(commands):
+            assert isinstance(command, RequestToolRunCommand)
+            definition = self.execution.registry.get(command.tool_id).definition
+            semantic = semantic_action(command.tool_id, command.params)
+            resources = [resource_key("tool", command.tool_id)]
+            if any(key in command.params for key in _SITE_KEYS) or "command" in command.params:
+                resources.append(resource_key("target", semantic.target_hash))
+            jobs.append(
+                ScheduledJob(
+                    id=f"{run.id}:{index}",
+                    operation_id=operation_id,
+                    read_only=definition.read_only,
+                    execution_mode=definition.execution_mode,
+                    risk=definition.risk_class,
+                    resource_keys=tuple(resources),
+                )
+            )
+        by_id = {job.id: command for job, command in zip(jobs, commands, strict=True)}
+
+        def invoke(job: ScheduledJob) -> str | None:
+            return self._apply_command(
+                operation_id,
+                run,
+                by_id[job.id],
+                read_only_only=read_only_only,
+                approval_resolver=approval_resolver,
+                stop_event=stop_event,
+            )
+
+        reasons = self.execution.execution_scheduler.run_sync(
+            tuple(jobs),
+            invoke,
+            on_skipped=lambda _job: "cancelled before execution",
+            should_stop=lambda: self._stop_requested(run, stop_event),
+        )
         for command, reason in zip(commands, reasons, strict=True):
             if reason is None:
                 consecutive_rejects = 0
@@ -1061,8 +1169,10 @@ class AgentOrchestrator:
         command: AgentCommand,
         counts: dict[str, int],
         notes: list[str] | None,
+        *,
+        intent_id: str | None = None,
     ) -> None:
-        """The same tool call over and over earns a note, once per command.
+        """The same semantic call earns a note, including after restart.
 
         For a shell call the key is the normalized signature, not the literal
         text: a retry with a new ``timeout`` or a reordered flag is the same
@@ -1074,11 +1184,21 @@ class AgentOrchestrator:
             candidate = params.get("command")
             if isinstance(candidate, str):
                 shell_command = candidate
-        if shell_command is not None:
+        semantic = None
+        if isinstance(command, RequestToolRunCommand):
+            semantic = semantic_action(command.tool_id, command.params)
+            key = f"semantic:{semantic.fingerprint}"
+            previous = sum(
+                semantic_action(item.tool_id, item.parameters).fingerprint == semantic.fingerprint
+                for item in self.execution.list_runs(run.operation_id)
+            )
+            counts[key] = max(counts.get(key, 0) + 1, previous + 1)
+        elif shell_command is not None:
             key = f"{command.type}:shell:{command_signature(shell_command)}"
+            counts[key] = counts.get(key, 0) + 1
         else:
             key = f"{command.type}:{repr(sorted(command.model_dump().items()))}"
-        counts[key] = counts.get(key, 0) + 1
+            counts[key] = counts.get(key, 0) + 1
         if counts[key] != REPEAT_THRESHOLD:
             return
         described = command.model_dump().get("tool_id") or command.type
@@ -1086,7 +1206,13 @@ class AgentOrchestrator:
             OperationEvent(
                 operation_id=run.operation_id,
                 event_type="agent.command.repeated",
-                payload={"run_id": run.id, "command": described, "times": counts[key]},
+                payload={
+                    "run_id": run.id,
+                    "command": described,
+                    "times": counts[key],
+                    "intent_id": intent_id,
+                    "semantic": semantic.journal_view if semantic is not None else None,
+                },
             )
         )
         if notes is not None:
@@ -1191,24 +1317,30 @@ class AgentOrchestrator:
         def build(level: int) -> str:
             """The step prompt at a context level; higher levels carry less context."""
             blackboard = Blackboard.from_events(self.operations.events(operation_id))
-            excerpt = self._blackboard_excerpt(
-                blackboard, run.id, _CONTEXT_LEVELS.get(level, 2)
-            )
+            excerpt = self._blackboard_excerpt(blackboard, run.id, _CONTEXT_LEVELS.get(level, 2))
             genes = self._genes_excerpt() if level < 1 else ""
-            tools = self._tools_excerpt() if level < 2 else ""
+            tools = self._tools_excerpt(operation_id, run, discovery_only=level >= 2)
             scope_line = self._scope_notice(operation_id)
             # the already-run digest is memory the per-step guards lack; drop it
             # first when the window is tight (level 2+) since it is advisory
             tried = self._recent_commands_notice(operation_id) if level < 2 else ""
+            observations = self._observation_excerpt(
+                operation_id, run, step, _CONTEXT_LEVELS.get(level, 2)
+            )
+            core = self.execution.context.core(operation_id, run.task_id)
+            frontier = self.work.graph.frontier(run.task_id, operation_id)
             prompt = (
                 f"{_EXECUTOR_INSTRUCTION}{profile_for(run.specialization).executor_focus}\n"
+                f"{core.content}\n"
+                f"Current work:\n{frontier or '(none)'}\n"
                 f"{genes}"
                 f"{tools}\n"
                 f"{scope_line}"
                 f"{tried}"
                 f"{rejection_notes}"
                 f"Current step: {step}\n"
-                f"Blackboard:\n{excerpt or '(empty)'}"
+                f"Blackboard:\n{excerpt or '(empty)'}\n"
+                f"Observations:\n{observations or '(empty)'}"
             )
             if extra_context:
                 prompt += f"\n\n{extra_context}"
@@ -1260,6 +1392,11 @@ class AgentOrchestrator:
         current = prompt
         level = 0
         overflows = 0
+        task_kind = (
+            ModelTaskKind.PLANNING
+            if parse is parse_planner_output
+            else ModelTaskKind.MECHANICAL_PROBE
+        )
         for attempt in range(MAX_PARSE_RETRIES + 1):
             try:
                 response = self._complete(
@@ -1270,6 +1407,7 @@ class AgentOrchestrator:
                     approval_resolver=approval_resolver,
                     model_approvals=model_approvals,
                     stop_event=stop_event,
+                    task_kind=task_kind,
                 )
             except ContextOverflowError as exc:
                 # shrinking beats dying: fewer blackboard entries, no optional blocks,
@@ -1319,6 +1457,7 @@ class AgentOrchestrator:
         approval_resolver: Callable[[str], bool] | None = None,
         model_approvals: dict[str, str] | None = None,
         stop_event: threading.Event | None = None,
+        task_kind: ModelTaskKind = ModelTaskKind.MECHANICAL_PROBE,
     ) -> Any:
         while True:
             if approval_id is None and model_approvals:
@@ -1331,6 +1470,7 @@ class AgentOrchestrator:
                     fallbacks=tuple(run.model_route[1:]),
                     approval_id=approval_id,
                     extra_payload={"agent_run_id": run.id},
+                    task_kind=task_kind,
                 )
             except ModelError as exc:
                 if is_context_overflow(str(exc)):
@@ -1381,6 +1521,34 @@ class AgentOrchestrator:
                     reason = f"invalid note key: {exc}"
                     self._reject(operation_id, run, command, reason)
                     return reason
+            elif isinstance(command, OpenIntentCommand):
+                self.work.open_intent(
+                    operation_id,
+                    run.task_id,
+                    command.title,
+                    parent_fact_id=command.parent_fact_id,
+                    next_test=command.next_test,
+                    stop_condition=command.stop_condition,
+                )
+            elif isinstance(command, TestIntentCommand):
+                self.work.test_intent(command.intent_id)
+            elif isinstance(command, RecordFactCommand):
+                self.work.record_fact(
+                    command.intent_id,
+                    command.summary,
+                    artifact_ids=command.artifact_ids,
+                    run_ids=command.run_ids,
+                    negative=command.negative,
+                    oracle=command.oracle,
+                )
+            elif isinstance(command, CloseIntentCommand):
+                self.work.close_intent(command.intent_id, command.outcome, command.reason)
+            elif isinstance(command, ValidateFindingCommand):
+                self.work.validate_finding(
+                    command.finding_id,
+                    proof=command.proof,
+                    actor="agent",
+                )
             elif isinstance(command, ProposeFindingCommand):
                 self._command_propose_finding(operation_id, run, command)
             elif isinstance(command, ProposeHypothesisCommand):
@@ -1397,9 +1565,7 @@ class AgentOrchestrator:
                 # re-affirming completion is not a mistake worth a refusal
                 if self._task_done(operation_id, run.task_id):
                     return None
-                self.kernel.complete_task(
-                    operation_id, run.task_id, no_finding=command.no_finding
-                )
+                self.kernel.complete_task(operation_id, run.task_id, no_finding=command.no_finding)
                 self._note_missing_finding(operation_id, run)
             elif isinstance(command, FailCommand):
                 raise AgentError(f"agent requested failure: {command.reason}")
@@ -1412,10 +1578,26 @@ class AgentOrchestrator:
         except CircuitBreakerOpenError as exc:
             # A dead process host ends the run; model feedback cannot repair it.
             raise AgentError(f"process circuit open: {exc}") from exc
+        except ActionBudgetExceeded as exc:
+            reason = failure_feedback(exc, self.redactor)
+            active = self._active_intent(operation_id, run.task_id)
+            self._append(
+                operation_id,
+                "agent.hypothesis.budget-exhausted",
+                {
+                    "run_id": run.id,
+                    "intent_id": active.id if active is not None else None,
+                    "reason": "replan-or-block",
+                    "failure_class": FailureClass.BUDGET.value,
+                },
+            )
+            self._reject(operation_id, run, command, reason)
+            return reason
         except (ToolNotFoundError, ToolExecutionError) as exc:
-            self._reject(operation_id, run, command, str(exc))
-            return str(exc)
-        except (KernelError, ArtifactError) as exc:
+            reason = failure_feedback(exc, self.redactor)
+            self._reject(operation_id, run, command, reason)
+            return reason
+        except (KernelError, ArtifactError, GraphError) as exc:
             self._reject(operation_id, run, command, str(exc))
             return str(exc)
         except ImpactError as exc:
@@ -1472,15 +1654,17 @@ class AgentOrchestrator:
         )
 
     def _command_record_impact(self, run: AgentRun, command: RecordImpactCommand) -> None:
-        """The model escalates impact itself; the ladder decides what counts."""
+        """The model proposes impact; only a verifier can confirm it."""
         if self.impact is None:
             raise AgentError("impact escalation is not wired into this harness")
-        self.impact.record(
+        self.work.record_impact(
             command.finding_id,
             command.level,
-            tuple(command.evidence),
+            evidence=tuple(command.evidence),
+            refs=tuple(command.refs),
             rollback=command.rollback,
             outcome=command.outcome,
+            actor="agent-proposal",
         )
         self._append(
             run.operation_id,
@@ -1489,7 +1673,9 @@ class AgentOrchestrator:
                 "run_id": run.id,
                 "finding_id": command.finding_id,
                 "level": command.level,
-                "outcome": command.outcome,
+                "outcome": "proposed",
+                "requested_outcome": command.outcome,
+                "proof_status": "proposed",
             },
         )
 
@@ -1508,12 +1694,14 @@ class AgentOrchestrator:
         approval_resolver: Callable[[str], bool] | None = None,
     ) -> None:
         self.execution.registry.get(command.tool_id)
+        active = self._active_intent(operation_id, run.task_id)
         try:
             result = self.execution.run_tool(
                 operation_id,
                 command.tool_id,
                 command.params,
                 task_id=run.task_id,
+                intent_id=active.id if active is not None else None,
                 approval_resolver=approval_resolver,
             )
         except MissingBinaryError as exc:
@@ -1521,30 +1709,8 @@ class AgentOrchestrator:
             # call. A scope refusal, a bad parameter or a timeout land elsewhere.
             self._missing_binary.add((run.id, command.tool_id))
             raise exc
-        # Feed a bounded, already-redacted excerpt back into the blackboard so
-        # the next executor step can actually see what the tool returned. Status
-        # and exit ride along, and stderr with them: a failed run usually says
-        # why there and nowhere else, and stdout alone left the model blind.
-        digest = [f"status={result.run.status.value} exit={result.run.exit_code}"]
-        excerpt = result.stdout.strip()[:1500]
-        if excerpt:
-            digest.append(excerpt)
-        error = result.stderr.strip()[:700]
-        if error:
-            digest.append(f"stderr:\n{error}")
-        if result.artifact_ids:
-            # a finding must name evidence, and the model otherwise reaches for
-            # the note key instead of the artifact id
-            digest.append(f"artifact_ids: {', '.join(result.artifact_ids)}")
-        self._append_note(
-            operation_id,
-            run,
-            NoteCommand(
-                type="note",
-                key=f"tool-result.{command.tool_id}",
-                value="\n".join(digest),
-            ),
-        )
+        if not result.observation_ids:
+            raise AgentError("tool result has no persisted observation")
 
     def _command_tool_provision(
         self, operation_id: str, run: AgentRun, command: RequestToolProvisionCommand
@@ -1603,20 +1769,13 @@ class AgentOrchestrator:
     def _command_propose_finding(
         self, operation_id: str, run: AgentRun, command: ProposeFindingCommand
     ) -> None:
-        for artifact_id in command.artifact_ids:
-            artifact = self.kernel.kernel.get_artifact(artifact_id)
-            if artifact is None or artifact.operation_id != operation_id:
-                raise ArtifactError(
-                    f"propose_finding references unknown artifact {artifact_id}"
-                )
-        finding = self.kernel.create_finding(
+        finding = self.work.propose_finding(
             operation_id,
-            command.title,
-            FindingSeverity(command.severity),
+            title=command.title,
+            severity=FindingSeverity(command.severity),
             summary=command.summary,
+            artifact_ids=command.artifact_ids,
         )
-        for artifact_id in command.artifact_ids:
-            self.kernel.attach_evidence(finding.id, artifact_id)
         self._append(
             operation_id,
             "agent.step",
@@ -1647,17 +1806,13 @@ class AgentOrchestrator:
             operation_id, command.title, category=category, notes=command.notes
         )
 
-    def _append_note(
-        self, operation_id: str, run: AgentRun, command: NoteCommand
-    ) -> None:
+    def _append_note(self, operation_id: str, run: AgentRun, command: NoteCommand) -> None:
         key = command.key
         if not key.startswith("shared.") and not key.startswith(f"run.{run.id}."):
             key = f"run.{run.id}.{key}"
         self._append_event(make_note_event(operation_id, run.id, key, command.value, self.redactor))
 
-    def _reject(
-        self, operation_id: str, run: AgentRun, command: AgentCommand, reason: str
-    ) -> None:
+    def _reject(self, operation_id: str, run: AgentRun, command: AgentCommand, reason: str) -> None:
         self._append(
             operation_id,
             "agent.command.rejected",
@@ -1694,43 +1849,61 @@ class AgentOrchestrator:
         return line + "]\n"
 
     def _recent_commands_notice(self, operation_id: str) -> str:
-        """What shell calls already ran this operation, and how they ended.
-
-        The per-step loop guards reset every goal step, so the model forgets it
-        already tried a credential or a probe and runs it again a step later —
-        the single biggest time sink in a long run. This digest survives steps
-        because it reads the tool-run log, and keying it by signature folds the
-        flag-tweaked retries into one line: the model sees ``timeout x3`` and
-        stops instead of varying the flags a fourth time.
-        """
+        """Bounded citations for all executed tools and rejected requests."""
         try:
             runs = self.execution.list_runs(operation_id)
+            events = self.operations.events(operation_id)
         except Exception:  # noqa: BLE001 — a nudge must never break a step
             return ""
-        outcome = {"completed": "ok", "failed": "fail", "timeout": "timeout"}
+        outcome = {
+            "completed": "ok",
+            "failed": "fail",
+            "timeout": "timeout",
+            "unknown": "unknown",
+            "cancelled": "cancelled",
+        }
         seen: dict[str, tuple[str, int]] = {}
         for run in runs[-80:]:
-            command = run.parameters.get("command")
-            if run.tool_id != "shell.exec" or not isinstance(command, str):
-                continue
             label = outcome.get(run.status.value)
-            if label is None:  # queued / running — not yet a result to learn from
+            if label is None:
                 continue
-            sig = command_signature(command)
-            _, count = seen.get(sig, ("", 0))
-            seen[sig] = (label, count + 1)
-        if not seen:
-            return ""
+            command = run.parameters.get("command")
+            if run.tool_id == "shell.exec" and isinstance(command, str):
+                signature = command_signature(command)
+            else:
+                encoded = json.dumps(
+                    run.parameters, ensure_ascii=False, sort_keys=True, default=str
+                )
+                safe = self.redactor.redact(encoded).text[:180]
+                signature = f"{run.tool_id} {safe}"
+            _, count = seen.get(signature, ("", 0))
+            seen[signature] = (label, count + 1)
         recent = list(seen.items())[-12:]
-        lines = "\n".join(
-            f"- {status}{f' x{count}' if count > 1 else ''}: {sig}"
-            for sig, (status, count) in recent
-        )
+        lines = [
+            f"- {status}{f' x{count}' if count > 1 else ''}: {signature}"
+            for signature, (status, count) in recent
+        ]
+        rejected = [event for event in events if event.event_type == "agent.command.rejected"][-8:]
+        for event in rejected:
+            command = event.payload.get("command")
+            command_id = (
+                str(command.get("tool_id") or command.get("type") or "unknown")
+                if isinstance(command, dict)
+                else "unknown"
+            )
+            citation = f"event:{event.id}" if event.id is not None else "event:unpersisted"
+            reason = redact_failure_detail(
+                str(event.payload.get("reason") or "rejected"), self.redactor
+            )[:140]
+            lines.append(f"- rejected {command_id} ({citation}): {reason}")
+        if not lines:
+            return ""
         return (
             "[already run this operation — do NOT repeat these; read their saved "
             "output or change approach instead of re-issuing a variant:\n"
-            f"{lines}\n"
-            "A line marked timeout or fail more than once is a dead end — stop.]\n"
+            + "\n".join(lines)
+            + "\nA line marked timeout, unknown or fail more than once is a dead end; "
+            "rejected citations were not executed. Stop or change approach.]\n"
         )
 
     def _genes_excerpt(self) -> str:
@@ -1747,19 +1920,68 @@ class AgentOrchestrator:
             return ""
         return "[evolved hints]\n" + "\n".join(blocks) + "\n\n"
 
-    def _tools_excerpt(self) -> str:
+    def _tools_excerpt(
+        self, operation_id: str, run: AgentRun, *, discovery_only: bool = False
+    ) -> str:
+        phase = {
+            "recon": "recon",
+            "testing": "exploit",
+            "analysis": "exploit",
+            "strategist": "reporting",
+            "researcher": "recon",
+        }.get(run.specialization.value, "recon")
+        authenticated = any(
+            event.event_type == "capability.achieved"
+            and event.payload.get("kind") == "authenticated_session"
+            for event in self.operations.events(operation_id)
+        )
+        _result, definitions = self.execution.tool_retrieval.execution(
+            RetrievalQuery(
+                operation_id=operation_id,
+                phase=phase,
+                specialization=run.specialization.value,
+                authenticated=authenticated,
+                offline=self.operations.get(operation_id).offline,
+            ),
+            discovery_only=discovery_only,
+        )
         lines = [
             "Available tools — reachable only through the request_tool_run "
             "command, with the id in tool_id and these parameters as its only keys "
             "(required ones must be present):",
         ]
-        for definition in self.execution.list_tools():
+        for definition in definitions:
             description = definition.description.split(".")[0][:80]
             lines.append(
                 f"- {definition.id} (risk {definition.risk_class.value}): {description}"
                 f"{_parameter_hint(definition.parameters)}"
             )
+        if not discovery_only:
+            lines.append(
+                "Discovery fallback: catalog.list(capability) finds other registered "
+                "tools; catalog.schema(tool_id) returns their full schema."
+            )
         return "\n".join(lines)
+
+    def _observation_excerpt(
+        self,
+        operation_id: str,
+        run: AgentRun,
+        text: str,
+        limit: int,
+    ) -> str:
+        scope = self.operations.get(operation_id).scope
+        active = self.execution.action_scheduler.active_intent(operation_id, run.task_id)
+        return self.execution.context.retrieve(
+            ObservationQuery(
+                operation_id=operation_id,
+                task_id=run.task_id,
+                asset_refs=scope.includes,
+                text=text,
+                limit=limit,
+            ),
+            intent_id=active.id if active is not None else None,
+        ).render()
 
     def _blackboard_excerpt(
         self, blackboard: Blackboard, run_id: str, limit: int = _MAX_BLACKBOARD_ITEMS
@@ -1770,9 +1992,7 @@ class AgentOrchestrator:
 
     def _append(self, operation_id: str, event_type: str, payload: dict[str, Any]) -> None:
         self._append_event(
-            OperationEvent(
-                operation_id=operation_id, event_type=event_type, payload=payload
-            )
+            OperationEvent(operation_id=operation_id, event_type=event_type, payload=payload)
         )
 
     def _append_event(self, event: OperationEvent) -> None:

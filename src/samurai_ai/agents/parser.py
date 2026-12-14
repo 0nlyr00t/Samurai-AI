@@ -25,6 +25,11 @@ _COMMAND_TYPES = frozenset(
     {
         "request_tool_run",
         "note",
+        "open_intent",
+        "test_intent",
+        "record_fact",
+        "close_intent",
+        "validate_finding",
         "propose_finding",
         "propose_hypothesis",
         "record_impact",

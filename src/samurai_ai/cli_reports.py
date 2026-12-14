@@ -29,6 +29,15 @@ def register_report_commands(
     )
     listing = report_commands.add_parser("list", help="List reports of an operation")
     listing.add_argument("operation_id")
+    status = report_commands.add_parser("status", help="Show document freshness and sign-off")
+    status.add_argument("operation_id")
+    status.add_argument("document_id")
+    signoff = report_commands.add_parser(
+        "signoff", help="Sign off an exact current report document"
+    )
+    signoff.add_argument("operation_id")
+    signoff.add_argument("document_id")
+    signoff.add_argument("--actor", default="operator")
     show = report_commands.add_parser("show", help="Show report metadata and content")
     show.add_argument("report_id")
     export = report_commands.add_parser(
@@ -37,6 +46,7 @@ def register_report_commands(
     export.add_argument("operation_id")
     export.add_argument("report_id")
     export.add_argument("--dest", type=Path, required=True)
+    export.add_argument("--actor", default="operator")
     mark = report_commands.add_parser(
         "mark-reported", help="Mark validated findings as reported"
     )
@@ -57,6 +67,22 @@ def handle_report_command(
             min_impact_points=args.min_impact,
         )
         _emit(report, args.json_output)
+        return 0
+    if args.report_command == "status":
+        status = reports.document_status(args.operation_id, args.document_id)
+        if args.json_output:
+            _print_json(status)
+        else:
+            print(
+                f"{status['document_id']}\t{status['status']}\t"
+                f"signed={str(status['signed']).lower()}"
+            )
+        return 0
+    if args.report_command == "signoff":
+        signoff = reports.signoff_document(
+            args.operation_id, args.document_id, actor=args.actor
+        )
+        _emit(signoff, args.json_output)
         return 0
     if args.report_command == "list":
         items = reports.reports.list_reports(args.operation_id)
@@ -79,13 +105,16 @@ def handle_report_command(
             print(
                 f"{existing.id}\t{existing.format.value}\t{existing.created_at.isoformat()}"
             )
-            content = (reports.reports.report_root.parent / existing.path).read_text(
-                encoding="utf-8"
-            )
+            path = reports.reports.report_root.parent / existing.path
+            if existing.format is ReportFormat.PDF:
+                path = path.with_suffix(".source.html")
+            content = path.read_text(encoding="utf-8")
             print(content)
         return 0
     if args.report_command == "export":
-        manifest = reports.export(args.operation_id, args.report_id, args.dest)
+        manifest = reports.export(
+            args.operation_id, args.report_id, args.dest, actor=args.actor
+        )
         if args.json_output:
             _print_json(manifest.model_dump(mode="json"))
         else:

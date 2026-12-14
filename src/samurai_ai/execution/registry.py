@@ -9,12 +9,14 @@ from __future__ import annotations
 import asyncio
 import shutil
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Protocol
 from uuid import uuid4
 
 from samurai_ai.config import sandbox_allowlist_path, vault_key_path
 from samurai_ai.domain.execution import (
+    ExternalOutcome,
+    FailureClass,
     NetworkAccess,
     ToolDefinition,
     ToolExecutionError,
@@ -22,9 +24,11 @@ from samurai_ai.domain.execution import (
     ToolNotFoundError,
     ToolValidationError,
 )
-from samurai_ai.domain.kernel import RiskClass
+from samurai_ai.domain.kernel import ArtifactKind, RiskClass
+from samurai_ai.domain.observations import ObservationDraft, ObservationKind
 from samurai_ai.domain.permission import command_window
 from samurai_ai.domain.scope import ScopeContract
+from samurai_ai.domain.web import RequestTemplate
 from samurai_ai.execution.http import HttpEgressBroker
 from samurai_ai.execution.process import (
     DEFAULT_STALL_SECONDS,
@@ -35,6 +39,19 @@ from samurai_ai.execution.sandbox import DockerSandboxRunner, get_profile
 
 
 @dataclass(frozen=True)
+class ProducedArtifact:
+    """An adapter output registered by the execution boundary, never by a tool."""
+
+    id: str
+    kind: ArtifactKind
+    data: bytes
+    summary: str = ""
+    extension: str = "bin"
+    metadata: dict[str, Any] = field(default_factory=dict)
+    finding_id: str | None = None
+
+
+@dataclass(frozen=True)
 class ToolOutput:
     stdout: str
     stderr: str
@@ -42,10 +59,20 @@ class ToolOutput:
     timed_out: bool = False
     #: the remote outcome could not be observed; retry requires reconciliation
     unknown: bool = False
+    failure_class: FailureClass | None = None
+    failure_detail: str = ""
+    external_outcome: ExternalOutcome | None = None
     secrets: tuple[str, ...] = ()
     egress_events: tuple[dict[str, Any], ...] = ()
     #: request/response pairs the service records as evidence (research reads)
     traffic: tuple[dict[str, Any], ...] = ()
+    #: structured, adapter-owned observations; no free-text type guessing
+    observations: tuple[ObservationDraft, ...] = ()
+    #: Binary/text payloads beyond stdout/stderr; IDs are allocated by the adapter
+    #: and ownership/source/task binding is applied by ToolExecutionService.
+    artifacts: tuple[ProducedArtifact, ...] = ()
+    #: Redacted request-template provenance persisted by the execution boundary.
+    request_template: RequestTemplate | None = None
 
 
 def stall_as_timeout(result: ProcessResult) -> tuple[bool, str]:
@@ -178,9 +205,7 @@ class ToolRegistry:
             return static + self._dynamic_resolver.definitions()
         return static
 
-    def validate_params(
-        self, definition: ToolDefinition, params: dict[str, Any]
-    ) -> dict[str, Any]:
+    def validate_params(self, definition: ToolDefinition, params: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(params, dict):
             raise ToolValidationError(f"params for {definition.id} must be an object")
         schema = definition.parameters
@@ -222,9 +247,7 @@ class ToolRegistry:
                 f"parameters properties for {definition.id} must be an object"
             )
         if definition.kind == ToolKind.HTTP and definition.network is not NetworkAccess.DIRECT:
-            raise ToolValidationError(
-                f"http tool {definition.id} must declare network=direct"
-            )
+            raise ToolValidationError(f"http tool {definition.id} must declare network=direct")
         if definition.kind == ToolKind.MCP and definition.network is NetworkAccess.PROXIED:
             raise ToolValidationError(
                 f"mcp tool {definition.id} reaches the network directly or not at all"
@@ -240,13 +263,8 @@ class ToolRegistry:
                 f"tool {definition.id} is {definition.risk_class.value} and cannot be read-only"
             )
         if definition.risk_class is RiskClass.R0 and not definition.read_only:
-            raise ToolValidationError(
-                f"r0 tool {definition.id} must be declared read-only"
-            )
-        if (
-            definition.kind == ToolKind.SANDBOX
-            and definition.network is NetworkAccess.DIRECT
-        ):
+            raise ToolValidationError(f"r0 tool {definition.id} must be declared read-only")
+        if definition.kind == ToolKind.SANDBOX and definition.network is NetworkAccess.DIRECT:
             # direct-class profiles run on bridge networking: nothing enforces
             # egress but the adapter's own scope check.
             pass
@@ -534,6 +552,13 @@ class HttpFetchTool:
             stdout=response.body.decode("utf-8", errors="replace"),
             stderr=stderr,
             exit_code=0,
+            observations=(
+                ObservationDraft(
+                    kind=ObservationKind.ENDPOINT,
+                    value=f"url={response.url} status={response.status}",
+                    asset_refs=(response.url,),
+                ),
+            ),
         )
 
 
@@ -605,12 +630,9 @@ class SandboxExecTool:
         if result.truncated:
             stderr += "\n[output truncated]"
         if outcome.egress_events:
-            allowed = sum(
-                1 for event in outcome.egress_events if event["verdict"] == "allowed"
-            )
+            allowed = sum(1 for event in outcome.egress_events if event["verdict"] == "allowed")
             stderr += (
-                f"\n[egress: {len(outcome.egress_events)} proxied request(s), "
-                f"{allowed} allowed]"
+                f"\n[egress: {len(outcome.egress_events)} proxied request(s), {allowed} allowed]"
             )
         return ToolOutput(
             stdout=result.stdout,
@@ -632,11 +654,15 @@ def _manifest_tools() -> tuple[Any, ...]:
 
 
 def default_registry(dynamic_resolver: DynamicToolResolver | None = None) -> ToolRegistry:
+    from samurai_ai.execution.binary_fuzzing import BinaryFuzzTool
+    from samurai_ai.execution.catalog import CatalogListTool, CatalogSchemaTool
     from samurai_ai.execution.exploits import (
         ExploitAnalyzeTool,
         ExploitBuildTool,
+        ExploitCleanupTool,
         ExploitRunTool,
     )
+    from samurai_ai.execution.fuzzing import ApiFuzzTool
     from samurai_ai.execution.remote import (
         AdbTool,
         RdpAuthTool,
@@ -646,6 +672,7 @@ def default_registry(dynamic_resolver: DynamicToolResolver | None = None) -> Too
         SshExecTool,
         SshPassExecTool,
     )
+    from samurai_ai.execution.research import ResearchLookupTool
     from samurai_ai.execution.security import (
         DnsxResolveTool,
         FfufFuzzTool,
@@ -657,10 +684,14 @@ def default_registry(dynamic_resolver: DynamicToolResolver | None = None) -> Too
         SubfinderPassiveTool,
     )
     from samurai_ai.execution.session_tools import SessionControlTool
+    from samurai_ai.execution.source_analysis import SourceAnalysisTool
     from samurai_ai.execution.virtualization import VmControlTool, VmDiskTool
+    from samurai_ai.execution.web_session import WebSessionTool
 
     registry = ToolRegistry(
         adapters=(
+            CatalogListTool(),
+            CatalogSchemaTool(),
             LocalEchoTool(),
             ProcessExecTool(),
             ShellExecTool(),
@@ -674,6 +705,10 @@ def default_registry(dynamic_resolver: DynamicToolResolver | None = None) -> Too
             FfufFuzzTool(),
             ResearchSearchTool(),
             ResearchReadTool(),
+            ResearchLookupTool(),
+            ApiFuzzTool(),
+            BinaryFuzzTool(),
+            SourceAnalysisTool(),
             SshExecTool(),
             SshPassExecTool(),
             SmbListTool(),
@@ -688,6 +723,8 @@ def default_registry(dynamic_resolver: DynamicToolResolver | None = None) -> Too
             PatchDiffTool(),
             ExploitBuildTool(),
             ExploitRunTool(),
+            ExploitCleanupTool(),
+            WebSessionTool(),
             *_manifest_tools(),
         ),
         dynamic_resolver=dynamic_resolver,

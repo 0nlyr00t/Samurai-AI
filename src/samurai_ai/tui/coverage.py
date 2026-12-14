@@ -13,7 +13,10 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import Any
 
+from samurai_ai.domain.coverage import CoverageSnapshot
+from samurai_ai.domain.coverage import CoverageStatus as DomainCoverageStatus
 from samurai_ai.domain.kernel import PlanTask, TaskStatus
 from samurai_ai.tui.hunt import CATEGORIES, DONE_STATES, category_of
 
@@ -24,6 +27,7 @@ class CoverageState(StrEnum):
     NOT_APPLICABLE = "not-applicable"
     BLOCKED_SCOPE = "blocked-by-scope"
     BLOCKED_POLICY = "blocked-by-policy"
+    STALE = "stale"
 
 
 MARKERS = {
@@ -32,6 +36,7 @@ MARKERS = {
     CoverageState.NOT_APPLICABLE: "—",
     CoverageState.BLOCKED_SCOPE: "⇥",
     CoverageState.BLOCKED_POLICY: "⛔",
+    CoverageState.STALE: "!",
 }
 
 
@@ -82,6 +87,62 @@ def check_rows(tasks: Sequence[PlanTask]) -> list[CoverageRow]:
             rows.append(CoverageRow("check", key, CoverageState.COVERED))
             continue
         rows.append(CoverageRow("check", key, CoverageState.PENDING))
+    return rows
+
+
+def domain_snapshot(app: Any) -> CoverageSnapshot | None:
+    """Read the shared coverage domain; no SurfaceGraph means legacy fallback."""
+    from samurai_ai.services.coverage import CoverageService
+    from samurai_ai.storage.surface import SurfaceRepository
+
+    operation = app.operation
+    if operation is None:
+        return None
+    surfaces = SurfaceRepository(app.service.repository.database)
+    if not surfaces.nodes(operation.id):
+        return None
+    return CoverageService(
+        app.service, app.kernel, surfaces, app.graph
+    ).snapshot(operation.id)
+
+
+def domain_rows(snapshot: CoverageSnapshot) -> list[CoverageRow]:
+    """Projection only: state, priority and totals belong to CoverageService."""
+    rows: list[CoverageRow] = []
+    for item in snapshot.items:
+        states = {
+            DomainCoverageStatus.COVERED: CoverageState.COVERED,
+            DomainCoverageStatus.PENDING: CoverageState.PENDING,
+            DomainCoverageStatus.STALE: CoverageState.STALE,
+            DomainCoverageStatus.BLOCKED: CoverageState.BLOCKED_POLICY,
+            DomainCoverageStatus.NOT_APPLICABLE: (
+                CoverageState.BLOCKED_SCOPE
+                if item.blocker == "scope"
+                else CoverageState.NOT_APPLICABLE
+            ),
+        }
+        observations = list(item.observation_ids)
+        evidence = [ref.id for ref in item.evidence_refs]
+        provenance: list[str] = []
+        if observations:
+            provenance.append(
+                f"obs={observations[0]}"
+                + (f"(+{len(observations) - 1})" if len(observations) > 1 else "")
+            )
+        if evidence:
+            provenance.append(
+                f"evidence={evidence[0]}"
+                + (f"(+{len(evidence) - 1})" if len(evidence) > 1 else "")
+            )
+        reason = " · ".join([item.reason, *provenance]).strip(" ·")
+        rows.append(
+            CoverageRow(
+                "coverage",
+                f"{item.rule.technique}: {item.node.label}",
+                states[item.state],
+                reason,
+            )
+        )
     return rows
 
 

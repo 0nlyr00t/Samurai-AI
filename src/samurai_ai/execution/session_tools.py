@@ -7,6 +7,8 @@ import json
 from typing import Any
 
 from samurai_ai.domain.execution import (
+    ExternalOutcome,
+    FailureClass,
     NetworkAccess,
     ToolDefinition,
     ToolKind,
@@ -160,6 +162,10 @@ class SessionControlTool:
             stderr="",
             exit_code=0,
             unknown=unknown,
+            failure_class=FailureClass.TRANSPORT_UNKNOWN if unknown else None,
+            external_outcome=(
+                ExternalOutcome.UNOBSERVED if unknown else ExternalOutcome.OBSERVED
+            ),
         )
 
     def _required(self, params: dict[str, Any], name: str) -> str:

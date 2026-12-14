@@ -43,11 +43,27 @@ def _fitness_from_report(path: Path) -> tuple[int, float, float, float]:
     """Read a suite report into fitness: repeats are the sample count."""
     raw = json.loads(path.read_text(encoding="utf-8"))
     aggregate = raw.get("aggregate") or {}
-    config = raw.get("config") or {}
-    samples = int(config.get("repeats") or 1) * len(raw.get("results") or [])
-    solve = float(aggregate.get("solve_rate") or 0.0)
-    invalid = float(aggregate.get("total_invalid_actions") or 0.0)
-    cost = float(aggregate.get("total_cost_usd") or 0.0)
+    if aggregate.get("security_solve_rate") is None:
+        raise GeneError("report has no security efficacy scenarios")
+    security = [
+        result
+        for result in raw.get("results") or []
+        if result.get("kind") == "security_efficacy"
+    ]
+    samples = sum(
+        int((result.get("statistics") or {}).get("attempts") or 1)
+        for result in security
+    )
+    if not samples:
+        raise GeneError("report has no security efficacy attempts")
+    solve = float(aggregate["security_solve_rate"])
+    security_metrics = [
+        result.get("metrics") or {}
+        for result in security
+        if result.get("metrics") is not None
+    ]
+    invalid = sum(float(item.get("invalid_actions") or 0.0) for item in security_metrics)
+    cost = sum(float(item.get("cost_usd") or 0.0) for item in security_metrics)
     return samples, solve, invalid, cost
 
 

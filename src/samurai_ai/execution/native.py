@@ -16,6 +16,8 @@ from typing import Any
 
 from samurai_ai.config import config_directory
 from samurai_ai.domain.execution import (
+    ExternalOutcome,
+    FailureClass,
     ToolDefinition,
     ToolExecutionError,
     ToolValidationError,
@@ -37,6 +39,9 @@ class NativeToolError(ToolExecutionError):
 
 class MissingBinaryError(NativeToolError):
     """Detected before spawning: the caller can offer a provision."""
+
+    failure_class = FailureClass.TOOL_MISSING
+    external_outcome = ExternalOutcome.NOT_ATTEMPTED
 
     def __init__(self, tool_id: str, executable: str) -> None:
         self.tool_id = tool_id

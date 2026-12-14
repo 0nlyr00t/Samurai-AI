@@ -50,12 +50,14 @@ from samurai_ai.agents.provider import (
     tool_result,
 )
 from samurai_ai.domain.completion import CompletionCriterion, CompletionDecision
-from samurai_ai.domain.completion import decide as decide_completion
+from samurai_ai.domain.evidence import EvidenceRef
 from samurai_ai.domain.execution import (
     ApprovalRequiredError,
     SecretRedactor,
     ToolRunStatus,
     ToolScopeError,
+    failure_feedback,
+    recovery_for,
 )
 from samurai_ai.domain.experiments import ExperimentError, ExperimentState
 from samurai_ai.domain.genes import GeneError, GeneKind
@@ -68,6 +70,7 @@ from samurai_ai.domain.graph import (
     NodeState,
 )
 from samurai_ai.domain.hypotheses import HypothesisCoverage, hypothesis_coverage
+from samurai_ai.domain.impact import ImpactError
 from samurai_ai.domain.kernel import (
     ArtifactKind,
     FindingSeverity,
@@ -84,8 +87,10 @@ from samurai_ai.domain.models import (
     ModelCapability,
     ModelError,
     ModelNotFoundError,
+    ModelTaskKind,
     ProviderUnavailableError,
 )
+from samurai_ai.domain.observations import ObservationQuery
 from samurai_ai.domain.operations import Operation, OperationEvent, OperationMode
 from samurai_ai.domain.permission import (
     CommandRisk,
@@ -95,12 +100,14 @@ from samurai_ai.domain.permission import (
     command_window,
     decide,
 )
+from samurai_ai.domain.retrieval import RetrievalQuery
 from samurai_ai.domain.reviewer import (
     OpenBlocker,
     ReviewerConfig,
     ReviewSeverity,
     parse_review_notes,
 )
+from samurai_ai.domain.scheduling import ScheduledJob, resource_key, semantic_action
 from samurai_ai.domain.scope import ScopeContract, scope_relatedness
 from samurai_ai.domain.stream_rules import (
     GuardBlockedError,
@@ -116,11 +123,13 @@ from samurai_ai.i18n import Translator
 from samurai_ai.services import goal_judge, title_smith
 from samurai_ai.services.chat import ChatHistoryService, marker
 from samurai_ai.services.closure import ClosureService, TerminalReport, TurnOutcome
+from samurai_ai.services.completion import CompletionPolicy
 from samurai_ai.services.finalization import ArtifactImportError, FinalizationService
 from samurai_ai.services.graph import GraphService
 from samurai_ai.services.memory import CampaignMemoryService
 from samurai_ai.services.tool_digest import summarize_for_model
 from samurai_ai.services.vault import VaultService
+from samurai_ai.services.work import WorkApplicationService
 from samurai_ai.services.work_ledger import WorkLedger
 from samurai_ai.tui import keys
 from samurai_ai.tui.clipboard import ClipboardResult
@@ -215,9 +224,7 @@ _BLOCK_RECOVERY = {
 #: the codes that mean "a limit", not "a human": a checkpoint may continue
 _CHECKPOINT_CODES = frozenset({"stalled"})
 #: the block reasons that mean "waiting", not "closed"
-_WAIT_REASONS = frozenset(
-    {BlockReason.CHECKPOINT.value, BlockReason.FINALIZATION_REQUIRED.value}
-)
+_WAIT_REASONS = frozenset({BlockReason.CHECKPOINT.value, BlockReason.FINALIZATION_REQUIRED.value})
 
 
 def _id_list(raw: object) -> tuple[str, ...]:
@@ -410,7 +417,7 @@ the work, and the agent or the operator closes it with a stated reason."""
 #: how a blocker reaches the agent: what it must do before signing off
 _BLOCKER_ANSWER = (
     "This is a blocker: before you finish, address it and call "
-    "resolve_review(note_id=\"{note_id}\", resolution=...) saying how — cite run, "
+    'resolve_review(note_id="{note_id}", resolution=...) saying how — cite run, '
     "artifact or finding ids where you can."
 )
 _REVIEWER_RECENT_RUNS = 8
@@ -439,7 +446,7 @@ def _guard_note(kind: str, matches: tuple[RuleMatch, ...]) -> str:
     blocks = []
     for match in matches:
         blocks.append(
-            f"<{kind} reason=\"rule_violation\" rule={quoteattr(match.rule.name)} "
+            f'<{kind} reason="rule_violation" rule={quoteattr(match.rule.name)} '
             f"source={quoteattr(match.source)}>\n"
             f"{escape(match.rule.reminder)}\n</{kind}>"
         )
@@ -562,7 +569,9 @@ class ChatController:
         _last_user_text: str
         _input_draft: str
         _live_answer: Any
+
         def _refresh_side_blocks(self) -> None: ...
+
         _last_ai_code: str | None
         _thinking_timer: Any
         _thinking_depth: int
@@ -592,14 +601,18 @@ class ChatController:
         def _refresh_chrome(self) -> None: ...
         def copy_to_clipboard(self, text: str) -> None: ...
         def copy_result(self, text: str) -> ClipboardResult: ...
+
         _clipboard_result: ClipboardResult | None
+
         def clipboard_status_text(self, result: ClipboardResult, chars: int) -> str: ...
         def push_screen(
             self, screen: Any, callback: Any = None, wait_for_dismiss: bool = False
         ) -> Any: ...
         def query_one(self, *args: Any, **kwargs: Any) -> Any: ...
         def call_from_thread(self, callback: Any, *args: Any) -> Any: ...
+
         size: Any
+
         def set_interval(self, *args: Any, **kwargs: Any) -> Any: ...
         def _directory_trusted(self) -> bool: ...
         def _tool_is_read_only(self, tool_id: str) -> bool: ...
@@ -613,11 +626,13 @@ class ChatController:
         def _context_limit(self) -> int: ...
         def run_worker(self, *args: Any, **kwargs: Any) -> Any: ...
         def push_screen_wait(self, screen: Any) -> Any: ...
+
         _scope_offered: set[str]
         _scope_declined: set[tuple[str, str]]
         _scope_auto_spent: int
 
         def _allowed_roots(self) -> tuple[str, ...]: ...
+
         _fresh_task_text: str | None
         _unstructured_shells: int
         _structure_nudged: bool
@@ -760,8 +775,12 @@ class ChatController:
                     "specialization": {
                         "type": "string",
                         "enum": [
-                            "general", "recon", "testing",
-                            "analysis", "strategist", "researcher",
+                            "general",
+                            "recon",
+                            "testing",
+                            "analysis",
+                            "strategist",
+                            "researcher",
                         ],
                     },
                     "task": {
@@ -957,6 +976,47 @@ class ChatController:
             },
         ),
         ToolSpec(
+            name="record_impact",
+            description=(
+                "Propose impact for a validated finding. This never confirms impact or "
+                "awards points: an independent verifier must confirm the EvidenceRefs."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "finding_id": {"type": "string", "minLength": 1},
+                    "level": {
+                        "type": "string",
+                        "enum": ["read", "write", "auth-bypass", "data-export", "rce"],
+                    },
+                    "evidence": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "minItems": 1,
+                        "maxItems": 8,
+                    },
+                    "refs": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "kind": {"type": "string"},
+                                "id": {"type": "string"},
+                                "role": {"type": "string"},
+                            },
+                            "required": ["kind", "id", "role"],
+                            "additionalProperties": False,
+                        },
+                        "maxItems": 12,
+                    },
+                    "rollback": {"type": "string", "maxLength": 1024},
+                    "outcome": {"type": "string", "enum": ["confirmed", "refuted"]},
+                },
+                "required": ["finding_id", "level", "evidence"],
+                "additionalProperties": False,
+            },
+        ),
+        ToolSpec(
             name="read_image",
             description=(
                 "Read a screenshot or image inside the working directory: local OCR "
@@ -1145,8 +1205,39 @@ class ChatController:
             },
         ),
     )
+    _CATALOG_TOOL_SPECS = (
+        ToolSpec(
+            name="catalog_list",
+            description="List registered tools by capability without full schemas.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "capability": {"type": "string", "maxLength": 64},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+                },
+                "additionalProperties": False,
+            },
+        ),
+        ToolSpec(
+            name="catalog_schema",
+            description="Get the full schema for a registered tool ID; execution stays governed.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "tool_id": {"type": "string", "minLength": 1, "maxLength": 128},
+                    "version": {"type": "integer", "minimum": 1},
+                },
+                "required": ["tool_id"],
+                "additionalProperties": False,
+            },
+        ),
+    )
     #: Chat tool name → registry tool id, for the ones that are real adapters.
-    _CHAT_TOOL_IDS = {"shell_exec": "shell.exec"}
+    _CHAT_TOOL_IDS = {
+        "shell_exec": "shell.exec",
+        "catalog_list": "catalog.list",
+        "catalog_schema": "catalog.schema",
+    }
 
     #: networks a task text can name; the bare IP part is already in _HOST_RE
     _CIDR_RE = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}/\d{1,2}\b")
@@ -1162,6 +1253,7 @@ class ChatController:
         "record_fact": "_run_record_fact_tool",
         "close_intent": "_run_close_intent_tool",
         "propose_finding": "_run_propose_finding_tool",
+        "record_impact": "_run_record_impact_tool",
         "record_traffic": "_run_record_traffic_tool",
         "update_todo": "_run_update_todo_tool",
         "experiment_gene": "_run_experiment_gene_tool",
@@ -1174,6 +1266,8 @@ class ChatController:
         "add_scope": "_run_request_scope_tool",
         "propose_plan": "_run_propose_plan_tool",
         "resolve_review": "_run_resolve_review_tool",
+        "catalog_list": "_run_catalog_tool",
+        "catalog_schema": "_run_catalog_tool",
     }
 
     #: Braille spinner, the way quiet harnesses show work in progress.
@@ -1245,6 +1339,20 @@ class ChatController:
         goal = self._operation_goal(self.operation.id)
         if goal:
             body += "\n\n" + self.translator.t("chat.goal-hint", goal=goal)
+        self.execution.context.core(self.operation.id)
+        active = self.execution.action_scheduler.active_operation_intent(self.operation.id)
+        observations = self.execution.context.retrieve(
+            ObservationQuery(
+                operation_id=self.operation.id,
+                task_id=active.task_id if active is not None else None,
+                asset_refs=self.operation.scope.includes,
+                text=goal or self.operation.objective or "",
+                limit=4,
+            ),
+            intent_id=active.id if active is not None else None,
+        ).render()
+        if observations:
+            body += "\n\nRelevant persisted observations:\n" + observations
         body = body.strip()
         if not body:
             return ""
@@ -1288,9 +1396,9 @@ class ChatController:
             if plan is None:
                 return prompt
             block = "\n".join(
-                self.graph.frontier(str(task.id))
+                self.graph.frontier(str(task.id), self.operation.id)
                 for task in plan.tasks
-                if self.graph.for_task(str(task.id))
+                if self.graph.for_task(str(task.id), self.operation.id)
             )
         except Exception:  # noqa: BLE001 - the graph must not break a turn
             return prompt
@@ -1374,12 +1482,9 @@ class ChatController:
         return counts
 
     def _hypothesis_coverage(self, operation_id: str) -> HypothesisCoverage:
-        graph = getattr(self, "graph", None)
-        ctf = getattr(self, "ctf", None)
-        return hypothesis_coverage(
-            graph.for_operation(operation_id) if graph is not None else (),
-            ctf.list_hypotheses(operation_id) if ctf is not None else (),
-        )
+        if getattr(self, "graph", None) is None:
+            return hypothesis_coverage()
+        return self._completion_policy().snapshot(operation_id).coverage
 
     def _continue_hypothesis_review(self, operation_id: str, nudges: int) -> bool:
         """Give live hypotheses real work before any successful sign-off."""
@@ -1387,15 +1492,11 @@ class ChatController:
         if coverage.complete or nudges >= _MAX_HYPOTHESIS_NUDGES:
             return False
         ids = coverage.unfinished_ids
-        self._write_dim(
-            self.translator.t("chat.open-hypotheses", count=len(ids)), process=False
-        )
+        self._write_dim(self.translator.t("chat.open-hypotheses", count=len(ids)), process=False)
         self._remember(
             Message(
                 role="user",
-                content=self.translator.t(
-                    "chat.open-hypotheses-note", ids=", ".join(ids[:6])
-                ),
+                content=self.translator.t("chat.open-hypotheses-note", ids=", ".join(ids[:6])),
             )
         )
         return True
@@ -1491,16 +1592,13 @@ class ChatController:
                 plan = self.kernel.get_current_plan(operation.id)
             except Exception:  # noqa: BLE001 - missing plan must not hide tools
                 plan = None
-        early = (
-            getattr(self, "_stage_label", "") in ("", "recon", "surface")
-            and (operation is None or plan is not None)
+        early = getattr(self, "_stage_label", "") in ("", "recon", "surface") and (
+            operation is None or plan is not None
         )
         specs = self._CHAT_TOOL_SPECS
         if early:
             specs = tuple(
-                spec.model_copy(
-                    update={"description": self._SHORT_DESCRIPTIONS[spec.name]}
-                )
+                spec.model_copy(update={"description": self._SHORT_DESCRIPTIONS[spec.name]})
                 if spec.name in self._LATER_TOOLS
                 else spec
                 for spec in specs
@@ -1512,6 +1610,23 @@ class ChatController:
                 experiment = None
             if experiment is not None and experiment.status.value == "active":
                 specs = (*specs, *_EXPERIMENT_TOOL_SPECS)
+        if operation is not None:
+            specs = (*specs, *self._CATALOG_TOOL_SPECS)
+            authenticated = any(
+                event.event_type == "capability.achieved"
+                and event.payload.get("kind") == "authenticated_session"
+                for event in self.service.events(operation.id)
+            )
+            _result, specs = self.execution.tool_retrieval.chat(
+                specs,
+                RetrievalQuery(
+                    operation_id=operation.id,
+                    phase=getattr(self, "_stage_label", "") or "recon",
+                    offline=operation.offline,
+                    authenticated=authenticated,
+                    limit=2,
+                ),
+            )
         return self._with_review_tool(specs)
 
     def _open_blockers(self) -> list[OpenBlocker]:
@@ -1586,9 +1701,7 @@ class ChatController:
     def _strategist_allowed(self, operation_id: str) -> bool:
         """Auxiliary attack work needs a relevant objective and a real reserve."""
         goal = self.goals.current(operation_id)
-        objective = (
-            goal.objective if goal is not None else self._operation_goal(operation_id)
-        )
+        objective = goal.objective if goal is not None else self._operation_goal(operation_id)
         if is_document_objective(objective):
             return False
         if goal is None:
@@ -1625,9 +1738,7 @@ class ChatController:
         if self._unstructured_shells < self._STRUCTURE_NUDGE_AT:
             return
         self._structure_nudged = True
-        self._write_dim(
-            self.translator.t("chat.structure-nudge", count=self._unstructured_shells)
-        )
+        self._write_dim(self.translator.t("chat.structure-nudge", count=self._unstructured_shells))
         self._steer_queue.append(SteerItem(self.translator.t("chat.structure-note")))
 
     def _note_structure_written(self) -> None:
@@ -1695,7 +1806,6 @@ class ChatController:
             )
         )
 
-
     def _guard_stream_token(self, token: str) -> None:
         matcher = self._guard_matcher
         if matcher is None:
@@ -1733,9 +1843,7 @@ class ChatController:
                 )
             )
             self._write_dim(
-                self.translator.t(
-                    "guard.matched", name=match.rule.name, action=action
-                ),
+                self.translator.t("guard.matched", name=match.rule.name, action=action),
                 process=False,
             )
 
@@ -1752,9 +1860,7 @@ class ChatController:
         if text and response.tool_calls:
             by_call.setdefault(response.tool_calls[0].id, []).extend(text)
             text = []
-        self._guard_tool_reminders = {
-            call_id: tuple(items) for call_id, items in by_call.items()
-        }
+        self._guard_tool_reminders = {call_id: tuple(items) for call_id, items in by_call.items()}
         self._guard_text_reminders = tuple(text)
 
     def _flush_guard_text_reminder(self) -> None:
@@ -1762,9 +1868,7 @@ class ChatController:
         if not matches:
             return
         self._guard_text_reminders = ()
-        self._remember(
-            Message(role="user", content=_guard_note("system-reminder", matches))
-        )
+        self._remember(Message(role="user", content=_guard_note("system-reminder", matches)))
 
     def _with_guard_tool_reminder(self, call_id: str, message: Message) -> Message:
         matches = self._guard_tool_reminders.pop(call_id, ())
@@ -1950,9 +2054,7 @@ class ChatController:
             spent += len(message.content)
         return batch
 
-    async def _reviewer_worker(
-        self, operation_id: str, runtime: _ReviewerRuntime
-    ) -> None:
+    async def _reviewer_worker(self, operation_id: str, runtime: _ReviewerRuntime) -> None:
         current = asyncio.current_task()
         try:
             while runtime.queue:
@@ -2022,9 +2124,7 @@ class ChatController:
                     )
                 else:
                     self._write_dim(
-                        self.translator.t(
-                            "reviewer.note", severity=note.severity.value, text=text
-                        ),
+                        self.translator.t("reviewer.note", severity=note.severity.value, text=text),
                         process=False,
                     )
             else:
@@ -2044,6 +2144,11 @@ class ChatController:
             f"- {run.id} {run.tool_id} status={run.status.value} exit={run.exit_code}"
             for run in runs
         ] or ["(none)"]
+        completion = self._completion_policy().snapshot(operation_id)
+        lines.append("completion blockers (authoritative readiness snapshot):")
+        for name, ids in completion.blockers.items():
+            if ids:
+                lines.append(f"- {name}: {', '.join(ids[:8])}")
         blockers = self.reviewers.open_blockers(operation_id)
         if blockers:
             lines.append("your blockers still open (do not repeat them):")
@@ -2074,6 +2179,7 @@ class ChatController:
                     approval_id=approval_id,
                     fallbacks=(config.fallback,) if config.fallback else (),
                     extra_payload={"reviewer": True},
+                    task_kind=ModelTaskKind.VERIFICATION,
                 )
             except ApprovalRequiredError as exc:
                 self.kernel.approve(exc.approval_id, decided_by="auto")
@@ -2266,9 +2372,11 @@ class ChatController:
         model_id = self.settings.get_value("model.fast") or self._active_chat_model()
         if not model_id:
             return None
+        redactor = self._review_redactor(operation_id)
+        safe_folded = [self._redact_fold_message(message, redactor) for message in folded]
         messages = (
             Message(role="system", content="You condense an agent's working history."),
-            *folded,
+            *safe_folded,
             Message(role="user", content=self.translator.t("chat.compact-prompt")),
         )
         try:
@@ -2286,7 +2394,27 @@ class ChatController:
         if response is None:
             return None
         self._count_usage(response.usage)
-        return response.text.strip() or None
+        return redactor.redact(response.text).text.strip() or None
+
+    @staticmethod
+    def _redact_fold_message(message: Message, redactor: SecretRedactor) -> Message:
+        calls = []
+        for call in message.tool_calls:
+            try:
+                arguments = json.loads(
+                    redactor.redact(json.dumps(call.arguments, ensure_ascii=False)).text
+                )
+                if not isinstance(arguments, dict):
+                    arguments = {"redacted": True}
+            except (json.JSONDecodeError, TypeError):
+                arguments = {"redacted": True}
+            calls.append(call.model_copy(update={"arguments": arguments}))
+        return message.model_copy(
+            update={
+                "content": redactor.redact(message.content).text,
+                "tool_calls": tuple(calls),
+            }
+        )
 
     def _apply_fold(
         self, operation_id: str, cut: int, narrative: str | None, *, reason: str
@@ -2541,9 +2669,7 @@ class ChatController:
             # the guard working as designed is information, not an error
             journal = self.query_one("#journal", BlockJournal)
             journal.write(Text(f"[scope] {exc}", style=self.paint("accent")))
-            self._remember(
-                Message(role="user", content=f"[shell !{command}] out of scope: {exc}")
-            )
+            self._remember(Message(role="user", content=f"[shell !{command}] out of scope: {exc}"))
             self._shell_running = ""
             return
         except Exception as exc:  # noqa: BLE001 - surfaced to the operator
@@ -2598,9 +2724,7 @@ class ChatController:
         leftovers = [item.text for item in self._steer_queue if item.from_operator]
         if not leftovers:
             return
-        self._steer_queue = [
-            item for item in self._steer_queue if not item.from_operator
-        ]
+        self._steer_queue = [item for item in self._steer_queue if not item.from_operator]
         draft = "\n".join(leftovers)
         self._input_draft = f"{self._input_draft}\n{draft}" if self._input_draft else draft
         if getattr(self, "is_active", True):
@@ -2800,15 +2924,23 @@ class ChatController:
                     on_token=(
                         _drop_token
                         if silent
-                        else self._guard_stream_token if guarded else self._stream_token
+                        else self._guard_stream_token
+                        if guarded
+                        else self._stream_token
                     ),
-                    should_stop=lambda: self._stop_requested
-                    or self._transport_fault is not None
-                    or (
-                        guarded
-                        and bool(self._guard_matcher and self._guard_matcher.abort)
+                    should_stop=lambda: (
+                        self._stop_requested
+                        or self._transport_fault is not None
+                        or (guarded and bool(self._guard_matcher and self._guard_matcher.abort))
                     ),
                     should_cancel=lambda: self._transport_fault is not None,
+                    task_kind=(
+                        ModelTaskKind.SUMMARY
+                        if silent
+                        else ModelTaskKind.MECHANICAL_PROBE
+                        if tools
+                        else ModelTaskKind.PLANNING
+                    ),
                     **delta_callback,
                 )
             except ModelCallStopped:
@@ -2909,14 +3041,10 @@ class ChatController:
             ),
             process=False,
         )
-        self._remember(
-            Message(role="user", content=self.translator.t("chat.replan-nudge"))
-        )
+        self._remember(Message(role="user", content=self.translator.t("chat.replan-nudge")))
         self._refresh_chrome()
         if updated.checkpoints_without_progress >= _MAX_STALL_CHECKPOINTS:
-            self.goals.stall(
-                updated.id, code="stalled", recovery=_BLOCK_RECOVERY["stalled"]
-            )
+            self.goals.stall(updated.id, code="stalled", recovery=_BLOCK_RECOVERY["stalled"])
             self._terminal_code = "stalled"
             return TerminalReason.PARKED
         return None
@@ -2946,9 +3074,7 @@ class ChatController:
         goal = self.goals.current(operation_id)
         if goal is not None:
             if goal.state is GoalState.BLOCKED:
-                self.goals.annotate_block(
-                    goal.id, code=code, recovery=_BLOCK_RECOVERY[code]
-                )
+                self.goals.annotate_block(goal.id, code=code, recovery=_BLOCK_RECOVERY[code])
             else:
                 self.goals.block(
                     goal.id,
@@ -3030,12 +3156,14 @@ class ChatController:
             verdict = await self._judge_goal(operation_id, model_id)
             if (transport_terminal := self._process_circuit_terminal()) is not None:
                 return transport_terminal
-            decision = decide_completion(verdict, self._missing_proof(operation_id))
+            decision = self._completion_policy().decide(operation_id, verdict)[0]
             if decision is not CompletionDecision.COMPLETE:
                 # a collapsed run explains itself better than missing proof
-                if decision is CompletionDecision.UNPROVEN and self._completion_reason(
-                    operation_id, runs_at_start, findings_at_start
-                ) is TerminalReason.COMPLETED:
+                if (
+                    decision is CompletionDecision.UNPROVEN
+                    and self._completion_reason(operation_id, runs_at_start, findings_at_start)
+                    is TerminalReason.COMPLETED
+                ):
                     # remembered: the next turn must know what proof is missing
                     self._report_unproven(operation_id, remember=True)
                 if decision is CompletionDecision.UNAVAILABLE:
@@ -3065,10 +3193,10 @@ class ChatController:
         self, operation_id: str, model_id: str, reasoning: str | None
     ) -> tuple[bool, bool]:
         """Return (ready, settled) after at most one write-only attempt."""
-        if self._finalization_service().snapshot(operation_id).ready_to_complete:
+        if self._completion_policy().snapshot(operation_id).ready_to_complete:
             return True, False
         await self._settle(operation_id, model_id, reasoning)
-        ready = self._finalization_service().snapshot(operation_id).ready_to_complete
+        ready = self._completion_policy().snapshot(operation_id).ready_to_complete
         return ready, True
 
     async def _finish_finalization(
@@ -3098,9 +3226,7 @@ class ChatController:
                 self.goals.stall(goal.id, code=code, recovery=_BLOCK_RECOVERY[code])
                 self._terminal_code = code
             return TerminalReason.PARKED
-        ready, settled = await self._settle_finalization(
-            operation_id, model_id, reasoning
-        )
+        ready, settled = await self._settle_finalization(operation_id, model_id, reasoning)
         if (transport_terminal := self._process_circuit_terminal()) is not None:
             return transport_terminal
         if not ready:
@@ -3127,9 +3253,7 @@ class ChatController:
                 self._present_final_response(response)
             goal = self.goals.current(operation_id)
             if goal is not None and goal.state is not GoalState.BLOCKED:
-                self.goals.stall(
-                    goal.id, code="work_open", recovery=_BLOCK_RECOVERY["work_open"]
-                )
+                self.goals.stall(goal.id, code="work_open", recovery=_BLOCK_RECOVERY["work_open"])
             self._terminal_code = "work_open"
             return TerminalReason.PARKED
         if settled:
@@ -3194,14 +3318,11 @@ class ChatController:
             self._remember(Message(role="system", content=recall))
         experiment = self.experiments.state(operation_id)
         if experiment is not None and experiment.status.value == "active":
-            self._remember(
-                Message(role="user", content=_experiment_instruction(experiment))
-            )
+            self._remember(Message(role="user", content=_experiment_instruction(experiment)))
         rounds_left = self._max_tool_rounds()
         current_goal = self.goals.current(operation_id)
         finalizing = current_goal is not None and (
-            current_goal.state is GoalState.FINALIZING
-            or current_goal.block_reason in _WAIT_REASONS
+            current_goal.state is GoalState.FINALIZING or current_goal.block_reason in _WAIT_REASONS
         )
         promise_nudges = 0
         refusal_nudges = 0
@@ -3487,7 +3608,7 @@ class ChatController:
                     verdict = await self._judge_goal(operation_id, model_id)
                     if (transport_terminal := self._process_circuit_terminal()) is not None:
                         return transport_terminal
-                    decision = decide_completion(verdict, self._missing_proof(operation_id))
+                    decision = self._completion_policy().decide(operation_id, verdict)[0]
                     if decision in (
                         CompletionDecision.COMPLETE,
                         CompletionDecision.UNPROVEN,
@@ -3527,9 +3648,7 @@ class ChatController:
                     and not self.goals.reached(operation_id)
                 ):
                     return TerminalReason.PARKED
-                return self._completion_verdict(
-                    operation_id, runs_at_start, findings_at_start
-                )
+                return self._completion_verdict(operation_id, runs_at_start, findings_at_start)
             if _cut_short(response.stop_reason):
                 # the output cap ended the answer inside a call: its arguments
                 # may be truncated, so nothing from this answer runs
@@ -3597,7 +3716,6 @@ class ChatController:
             if self._finding_count() > findings_before:
                 findings_before = self._finding_count()
                 self._progress.finding_seen()
-
 
     def _adopt_goal(self, text: str) -> None:
         """Take the task as the goal when none was set; the operator can override.
@@ -3693,7 +3811,7 @@ class ChatController:
 
     def _missing_proof(self, operation_id: str) -> tuple[str, ...]:
         """What the store still lacks for the finish line; empty when met."""
-        return self._finalization_service().missing_proof(operation_id)
+        return self._completion_policy().snapshot(operation_id).finalization.missing_proof
 
     def _report_unproven(self, operation_id: str, *, remember: bool) -> None:
         missing = "; ".join(self._missing_proof(operation_id))
@@ -3776,9 +3894,7 @@ class ChatController:
                 )
             for call in emitted:
                 self._remember(
-                    tool_result(
-                        call, f"[tool {call.name}] not executed: process circuit open"
-                    )
+                    tool_result(call, f"[tool {call.name}] not executed: process circuit open")
                 )
             return
         # the write-only boundary holds here too: a settle round must not run
@@ -3797,9 +3913,7 @@ class ChatController:
             )
         for call in rejected:
             self._remember(
-                tool_result(
-                    call, f"[tool {call.name}] finalization does not allow new research"
-                )
+                tool_result(call, f"[tool {call.name}] finalization does not allow new research")
             )
         for message in await self._run_round(calls):
             self._remember(message)
@@ -3878,15 +3992,11 @@ class ChatController:
         if target is None:
             return model_id, reasoning
         self._route_model = target
-        checklist = "\n".join(
-            f"- [{status}] {title}" for title, status in self._turn_todo
-        )
+        checklist = "\n".join(f"- [{status}] {title}" for title, status in self._turn_todo)
         self._remember(
             Message(
                 role="user",
-                content=self.translator.t(
-                    "handoff.continue", model=target, checklist=checklist
-                ),
+                content=self.translator.t("handoff.continue", model=target, checklist=checklist),
             )
         )
         self._write_dim(self.translator.t("handoff.changed", model=target), process=False)
@@ -3897,20 +4007,12 @@ class ChatController:
         )
         return target, updated_reasoning
 
-    def _continue_experiment(
-        self, operation_id: str, response: ChatResponse
-    ) -> bool:
+    def _continue_experiment(self, operation_id: str, response: ChatResponse) -> bool:
         state = self.experiments.state(operation_id)
-        if (
-            state is None
-            or state.status.value != "active"
-            or state.remaining <= 0
-        ):
+        if state is None or state.status.value != "active" or state.remaining <= 0:
             return False
         self._present_final_response(response)
-        self._remember(
-            Message(role="user", content=_experiment_instruction(state))
-        )
+        self._remember(Message(role="user", content=_experiment_instruction(state)))
         return True
 
     def _max_tool_rounds(self) -> int:
@@ -3951,9 +4053,12 @@ class ChatController:
             blocked_by_plan = self._plan_mode and not self._tool_is_read_only(tool_id or "")
             if tool_id is None or not command or blocked_by_plan:
                 continue
-            if self.execution.timeout_repeat(
-                self.operation.id if self.operation else "", tool_id, command
-            ) is not None:
+            if (
+                self.execution.timeout_repeat(
+                    self.operation.id if self.operation else "", tool_id, command
+                )
+                is not None
+            ):
                 # do not ask the operator to approve a probe that will only be
                 # refused by the anti-repeat guard a moment later
                 allowed_by_id[call.id] = False
@@ -4009,17 +4114,60 @@ class ChatController:
         """
         calls = [_bounded_call(call) for call in calls]
         await self._preapprove(calls)
-        gate = asyncio.Semaphore(self._PARALLEL_LIMIT)
+        jobs = tuple(self._scheduled_job(call) for call in calls)
+        by_id = {job.id: call for job, call in zip(jobs, calls, strict=True)}
 
-        async def one(call: ToolCall) -> Message:
-            async with gate:
-                if self._transport_fault is not None:
-                    return tool_result(
-                        call, f"[tool {call.name}] not executed: process circuit open"
-                    )
-                return await self._run_chat_tool(call)
+        async def invoke(job: ScheduledJob) -> Message:
+            call = by_id[job.id]
+            if self._transport_fault is not None:
+                return tool_result(call, f"[tool {call.name}] not executed: process circuit open")
+            return await self._run_chat_tool(call)
 
-        return list(await asyncio.gather(*(one(call) for call in calls)))
+        return await self.execution.execution_scheduler.run_async(
+            jobs,
+            invoke,
+            on_skipped=lambda job: tool_result(
+                by_id[job.id],
+                f"[tool {by_id[job.id].name}] not executed: operator stop",
+            ),
+            should_stop=lambda: self._stop_requested,
+            max_concurrent=self._PARALLEL_LIMIT,
+        )
+
+    def _scheduled_job(self, call: ToolCall) -> ScheduledJob:
+        operation_id = self.operation.id if self.operation is not None else ""
+        tool_id = self._CHAT_TOOL_IDS.get(call.name, call.name)
+        read_only = call.name in {"check_scope", "catalog_list", "catalog_schema"}
+        risk = RiskClass.R0 if read_only else RiskClass.R3
+        if call.name == "shell_exec":
+            command = str(call.arguments.get("command", ""))
+            command_risk = classify_command(
+                command, str(self._cwd), allowed_roots=self._allowed_roots()
+            )
+            try:
+                words = shlex.split(command) if command.strip() else []
+            except ValueError:
+                words = []
+            executable = Path(words[0]).name if words else ""
+            read_only = (
+                executable in {"echo", "printf", "cat", "ls", "pwd", "grep", "rg", "head", "tail"}
+                and command_risk.empty
+                and not any(mark in command for mark in (";", "|", "&", ">", "<", "`"))
+                and "$(" not in command
+            )
+            risk = RiskClass.R0 if read_only else RiskClass.R3
+        semantic = semantic_action(tool_id, call.arguments)
+        resources = [resource_key("tool", tool_id)]
+        if "command" in call.arguments:
+            resources.append(resource_key("target", semantic.target_hash))
+        return ScheduledJob(
+            id=call.id,
+            operation_id=operation_id,
+            read_only=read_only,
+            execution_mode="parallel" if read_only else "sequential",
+            risk=risk,
+            resource_keys=tuple(resources),
+        )
 
     async def _run_chat_tool(self, call: ToolCall) -> Message:
         result = await self._run_chat_tool_result(call)
@@ -4034,11 +4182,7 @@ class ChatController:
         a replayed history with two calls under one id is rejected, so such a
         call gets a fresh id and its pending stream-rule reminder follows it.
         """
-        taken = {
-            call.id
-            for message in self._chat_history
-            for call in message.tool_calls
-        }
+        taken = {call.id for message in self._chat_history for call in message.tool_calls}
         native: list[ToolCall] = []
         for call in calls:
             if call.id and call.id not in taken:
@@ -4095,16 +4239,29 @@ class ChatController:
             return Message(
                 role="user",
                 content=(
-                    f"[tool {call.name}] transport halted: {exc}. "
+                    f"[tool {call.name}] transport halted\n{failure_feedback(exc)}\n"
                     "No automatic retry; the operator must check the VPN/VM."
                 ),
             )
         except Exception as exc:  # noqa: BLE001 - one tool must not lose the turn
             # the model gets the failure as a result and can correct itself; an
             # escaping exception used to take the whole worker down instead
-            self._write_line(f"[error] {call.name}: {exc}")
-            return Message(role="user", content=f"[tool {call.name}] error: {exc}")
+            feedback = failure_feedback(exc)
+            self._write_line(f"[error] {call.name}: {feedback}")
+            return Message(role="user", content=f"[tool {call.name}] {feedback}")
         return result
+
+    async def _run_catalog_tool(self, call: ToolCall) -> Message:
+        tool_id = self._CHAT_TOOL_IDS[call.name]
+        if self.operation is None:
+            return Message(role="user", content=f"[tool {call.name}] no open operation")
+        result = await asyncio.to_thread(
+            self.execution.run_tool,
+            self.operation.id,
+            tool_id,
+            dict(call.arguments),
+        )
+        return Message(role="user", content=f"[tool {call.name}]\n{result.stdout}")
 
     async def _run_spawn_tool(self, call: ToolCall) -> Message:
         instruction = str(call.arguments.get("instruction", "")).strip()
@@ -4122,9 +4279,7 @@ class ChatController:
         except ValueError:
             specialization = AgentSpecialization.GENERAL
         task = str(call.arguments.get("task", "") or "").strip() or None
-        run_id = await self.spawn_subagent(
-            instruction, specialization=specialization, task_id=task
-        )
+        run_id = await self.spawn_subagent(instruction, specialization=specialization, task_id=task)
         if run_id is None:
             return Message(
                 role="user",
@@ -4160,9 +4315,7 @@ class ChatController:
             return False
         run_id, ready = tracked
         if not ready.is_set():
-            self._write_dim(
-                self.translator.t("subagent.waiting", run=run_id), process=False
-            )
+            self._write_dim(self.translator.t("subagent.waiting", run=run_id), process=False)
         while not ready.is_set():
             if self._stop_requested:
                 return False
@@ -4264,7 +4417,8 @@ class ChatController:
             covered = {
                 target
                 for target in targets
-                if not target[0].isdigit() and "." in target
+                if not target[0].isdigit()
+                and "." in target
                 and (target == rule[2:] or target.endswith(rule[1:]))
             }
             rest = [target for target in targets if target not in covered]
@@ -4295,9 +4449,7 @@ class ChatController:
         )
         self.operation = self.service.replace_scope(self.operation.id, updated)
         self._forget_covered_refusals(updated)
-        self._write_dim(
-            self.translator.t("scope.extended", rules=", ".join(valid)), process=False
-        )
+        self._write_dim(self.translator.t("scope.extended", rules=", ".join(valid)), process=False)
         if record:
             for target in valid:
                 self._scope_event("include", target, "operator added it", author=author)
@@ -4337,8 +4489,7 @@ class ChatController:
         return Message(
             role="user",
             content=(
-                f"[tool check_scope] {target}: {decision.reason.value}{rule} — "
-                f"{decision.detail}"
+                f"[tool check_scope] {target}: {decision.reason.value}{rule} — {decision.detail}"
             ),
         )
 
@@ -4352,16 +4503,15 @@ class ChatController:
             return Message(role="user", content="[tool add_scope] no targets given")
         fresh = [target for target in targets if not self.operation.scope.covers(target)]
         if not fresh:
-            return Message(
-                role="user", content="[tool add_scope] all targets already in scope"
-            )
+            return Message(role="user", content="[tool add_scope] all targets already in scope")
         wildcard = self._wildcard_offer(fresh)
         if wildcard is not None:
             rule, _count = wildcard
             covered = {
                 target
                 for target in fresh
-                if not target[0].isdigit() and "." in target
+                if not target[0].isdigit()
+                and "." in target
                 and (target == rule[2:] or target.endswith(rule[1:]))
             }
             rest = [target for target in fresh if target not in covered]
@@ -4453,9 +4603,7 @@ class ChatController:
         if not allowed:
             return Message(role="user", content=f"[tool provision_tool] {tool_id} declined")
         try:
-            result = await asyncio.to_thread(
-                provisioner.run, self.operation.id, tool_id, profile
-            )
+            result = await asyncio.to_thread(provisioner.run, self.operation.id, tool_id, profile)
         except ProvisionLockedError as exc:
             return Message(role="user", content=f"[tool provision_tool] {exc}")
         except ProvisionError as exc:
@@ -4511,26 +4659,27 @@ class ChatController:
 
     async def _run_open_intent_tool(self, call: ToolCall) -> Message:
         title = str(call.arguments.get("title", "") or "").strip()
+        parent = ""
         try:
             task_id = self._graph_task(title)
-            root = self._graph_root(task_id, title)
             parent = str(call.arguments.get("parent_fact", "") or "").strip()
-            if not parent:
-                facts = [
-                    node
-                    for node in self.graph.for_task(task_id)
-                    if node.kind is NodeKind.FACT and node.state is NodeState.CONFIRMED
-                ]
-                parent = facts[-1].id if facts else root.id
             assert self.operation is not None
-            intent = self.graph.open_intent(self.operation.id, task_id, title, parent)
-            plan = {
-                key: str(call.arguments.get(key) or "").strip()[:200]
-                for key in ("next_test", "stop_condition")
-                if str(call.arguments.get(key) or "").strip()
-            }
-            if plan:
-                intent = self.graph.annotate_intent(intent.id, plan)
+            intent = self._work_service().open_intent(
+                self.operation.id,
+                task_id,
+                title,
+                parent_fact_id=parent,
+                next_test=str(call.arguments.get("next_test", "") or ""),
+                stop_condition=str(call.arguments.get("stop_condition", "") or ""),
+            )
+            parent = next(
+                (
+                    node.id
+                    for node in self.graph.lineage(intent.id)
+                    if node.kind in (NodeKind.FACT, NodeKind.ORIGIN)
+                ),
+                "",
+            )
         except GraphError as exc:
             return Message(role="user", content=f"[tool open_intent] {exc}")
         self._graph_used = True
@@ -4583,16 +4732,12 @@ class ChatController:
             self._write_dim(self.translator.t("chat.frame-nothing"), process=False)
         if outcome.remaining:
             self._write_dim(
-                self.translator.t(
-                    "chat.frame-remaining", lines="\n".join(outcome.remaining)
-                ),
+                self.translator.t("chat.frame-remaining", lines="\n".join(outcome.remaining)),
                 process=False,
             )
         if outcome.blockers:
             self._write_dim(
-                self.translator.t(
-                    "chat.frame-blockers", lines="\n".join(outcome.blockers)
-                ),
+                self.translator.t("chat.frame-blockers", lines="\n".join(outcome.blockers)),
                 process=False,
             )
         if report.next_action:
@@ -4609,14 +4754,10 @@ class ChatController:
     def _terminal_blockers(self, operation_id: str) -> dict[str, tuple[str, ...]]:
         """The blocker lists the frame reads, empty when the snapshot fails."""
         try:
-            snapshot = self._finalization_service().snapshot(operation_id)
+            snapshot = self._completion_policy().snapshot(operation_id)
         except Exception:  # noqa: BLE001 - the frame degrades, it does not stop
             return {}
-        return {
-            "missing_proof": snapshot.missing_proof,
-            "pending_approvals": snapshot.pending_approvals,
-            "pending_execution": snapshot.pending_execution,
-        }
+        return snapshot.blockers
 
     def _closure_service(self) -> ClosureService:
         return ClosureService(self.service, self.kernel, self.graph, self.ctf, self.execution)
@@ -4637,6 +4778,28 @@ class ChatController:
             trusted_roots=tuple(Path(root) for root in self._allowed_roots()),
         )
 
+    def _work_service(self) -> WorkApplicationService:
+        return WorkApplicationService(
+            self.service,
+            self.kernel,
+            self.execution,
+            graph=self.graph,
+            goals=self.goals,
+            finalization=self._finalization_service(),
+        )
+
+    def _completion_policy(self) -> CompletionPolicy:
+        return CompletionPolicy(
+            self.service,
+            self.kernel,
+            self.graph,
+            self.goals,
+            ctf=self.ctf,
+            execution=self.execution,
+            redteam=getattr(self, "redteam", None),
+            finalization=self._finalization_service(),
+        )
+
     async def _run_import_artifact_tool(self, call: ToolCall) -> Message:
         raw_kind = str(call.arguments.get("kind", "other") or "other")
         try:
@@ -4650,8 +4813,7 @@ class ChatController:
                 kind=kind,
                 summary=str(call.arguments.get("summary", "") or ""),
                 task_id=str(call.arguments.get("task_id", "") or "") or None,
-                source_run_id=str(call.arguments.get("source_run_id", "") or "").strip()
-                or None,
+                source_run_id=str(call.arguments.get("source_run_id", "") or "").strip() or None,
             )
         except (ArtifactImportError, KernelError, OSError, ValueError) as exc:
             return Message(role="user", content=f"[tool import_artifact] {exc}")
@@ -4682,22 +4844,19 @@ class ChatController:
         severity = self._finding_severity(call.arguments.get("severity"))
         return {
             "summary": str(call.arguments.get("summary", "") or ""),
-            "artifact_ids": tuple(
-                str(item) for item in call.arguments.get("artifact_ids", [])
-            ),
+            "artifact_ids": tuple(str(item) for item in call.arguments.get("artifact_ids", [])),
             "run_ids": _id_list(call.arguments.get("run_ids")),
             "outcome": str(call.arguments.get("outcome", "done") or "done"),
             "reason": str(call.arguments.get("reason", "") or ""),
             "negative": str(call.arguments.get("result", "") or "") == "negative",
-            "finding_title": str(call.arguments.get("finding_title", "") or "").strip()
-            or None,
+            "finding_title": str(call.arguments.get("finding_title", "") or "").strip() or None,
             "severity": severity,
             "finding_summary": str(call.arguments.get("finding_summary", "") or ""),
         }
 
     async def _run_finalize_result_tool(self, call: ToolCall) -> Message:
         try:
-            fact = self._finalization_service().record_result_and_close(
+            fact = self._work_service().record_result_and_close(
                 self.operation.id if self.operation else "",
                 str(call.arguments.get("intent", "") or ""),
                 **self._finalize_result_kwargs(call),
@@ -4707,9 +4866,7 @@ class ChatController:
         self._note_structure_written()
         if call.arguments.get("finding_title"):
             self._progress.finding_seen()
-        return Message(
-            role="user", content=f"[tool finalize_result] {fact.id} recorded and closed"
-        )
+        return Message(role="user", content=f"[tool finalize_result] {fact.id} recorded and closed")
 
     async def _run_record_fact_tool(self, call: ToolCall) -> Message:
         intent_id = str(call.arguments.get("intent", "") or "").strip()
@@ -4718,12 +4875,10 @@ class ChatController:
         artifacts = tuple(str(item) for item in raw if str(item).strip())
         try:
             intent = self._resolve_intent(intent_id)
-            if intent.state is NodeState.OPEN:
-                intent = self.graph.start_intent(intent.id)
-            fact = self.graph.record_fact(
+            fact = self._work_service().record_fact(
                 intent.id,
                 summary,
-                artifacts,
+                artifact_ids=artifacts,
                 negative=str(call.arguments.get("result", "")) == "negative",
                 run_ids=_id_list(call.arguments.get("run_ids")),
             )
@@ -4784,8 +4939,9 @@ class ChatController:
         except GraphError:
             pass
         wanted = intent_id.strip().lower()
+        assert self.operation is not None
         for task in self._graph_tasks():
-            for node in self.graph.for_task(task):
+            for node in self.graph.for_task(task, self.operation.id):
                 if node.kind is NodeKind.INTENT and node.text().strip().lower() == wanted:
                     return node
         assert self.operation is not None
@@ -4801,21 +4957,18 @@ class ChatController:
         reason = str(call.arguments.get("reason", "") or "")
         try:
             resolved = self._resolve_intent(intent_id)
-            intent = self.graph.close_intent(resolved.id, outcome, reason)
+            intent = self._work_service().close_intent(resolved.id, outcome, reason)
         except GraphError as exc:
             return Message(role="user", content=f"[tool close_intent] {exc}")
         self._write_dim(self.translator.t("graph.intent-closed", intent=intent.id, state=outcome))
         return Message(role="user", content=f"[tool close_intent] {intent.id} is {outcome}")
-
 
     async def _run_propose_plan_tool(self, call: ToolCall) -> Message:
         """Show the proposal; the operator decides whether it becomes the plan."""
         title = str(call.arguments.get("title", "")).strip()
         raw_tasks = call.arguments.get("tasks")
         if not title or not isinstance(raw_tasks, list):
-            return Message(
-                role="user", content="[tool propose_plan] title and tasks are required"
-            )
+            return Message(role="user", content="[tool propose_plan] title and tasks are required")
         tasks: list[dict[str, object]] = []
         for item in raw_tasks[:12]:
             if isinstance(item, str):
@@ -4860,7 +5013,6 @@ class ChatController:
             role="user",
             content=f"[tool propose_plan] shown to the operator: {len(tasks)} tasks",
         )
-
 
     async def _run_remember_secret_tool(self, call: ToolCall) -> Message:
         """A found credential goes into the vault and shows up in the sidebar."""
@@ -4973,9 +5125,7 @@ class ChatController:
             return Message(role="user", content=f"[tool experiment_run] {exc}")
         value = str(run.value) if run.value is not None else "missing"
         self._write_dim(
-            self.translator.t(
-                "experiment.run", run=run.id, value=value, code=run.exit_code
-            )
+            self.translator.t("experiment.run", run=run.id, value=value, code=run.exit_code)
         )
         return Message(
             role="user",
@@ -5042,9 +5192,9 @@ class ChatController:
         severity = self._finding_severity(call.arguments.get("severity"))
         try:
             assert self.operation is not None
-            finding = self._finalization_service().register_finding(
+            finding = self._work_service().propose_finding(
                 self.operation.id,
-                fact_id,
+                fact_id=fact_id,
                 title=title,
                 severity=severity,
                 summary=summary,
@@ -5065,6 +5215,33 @@ class ChatController:
             role="user",
             content=(
                 f"[tool propose_finding] {finding.id} registered on {fact_id} ({severity.value})"
+            ),
+        )
+
+    async def _run_record_impact_tool(self, call: ToolCall) -> Message:
+        try:
+            refs = tuple(
+                EvidenceRef.model_validate(item) for item in call.arguments.get("refs", [])
+            )
+            assert self.operation is not None
+            finding_id = str(call.arguments.get("finding_id", "") or "")
+            state = self._work_service().record_impact(
+                finding_id,
+                str(call.arguments.get("level", "") or ""),
+                evidence=tuple(str(item) for item in call.arguments.get("evidence", [])),
+                refs=refs,
+                rollback=str(call.arguments.get("rollback", "") or ""),
+                outcome=str(call.arguments.get("outcome", "confirmed") or "confirmed"),
+                actor="agent-proposal",
+            )
+        except (ValueError, KernelError, ImpactError) as exc:
+            return Message(role="user", content=f"[tool record_impact] {exc}")
+        return Message(
+            role="user",
+            content=(
+                f"[tool record_impact] {finding_id} proposal recorded; "
+                f"level={state.level.value if state.level else 'unconfirmed'} "
+                "points=0; independent verification required"
             ),
         )
 
@@ -5272,6 +5449,13 @@ class ChatController:
         if tool_id == "shell.exec" and self.operation is not None:
             repeated = self.execution.timeout_repeat(self.operation.id, tool_id, command)
             if repeated is not None:
+                self.service.repository.append_event(
+                    OperationEvent(
+                        operation_id=self.operation.id,
+                        event_type="safety.replay-denied",
+                        payload={"run_id": repeated.id, "tool_id": tool_id},
+                    )
+                )
                 note = self.translator.t("chat.timeout-repeat", run=repeated.id)
                 self._write_dim(note, process=False)
                 return Message(role="user", content=f"[tool {call.name}] {note}")
@@ -5296,9 +5480,7 @@ class ChatController:
             )
             if decision.is_denied:
                 if risk.escape:
-                    note = self.translator.t(
-                        "chat.filesystem-denied", paths=", ".join(risk.escape)
-                    )
+                    note = self.translator.t("chat.filesystem-denied", paths=", ".join(risk.escape))
                     self._write_dim(note, process=False)
                     return Message(role="user", content=f"[tool {call.name}] {note}")
                 self._write_dim(
@@ -5322,9 +5504,7 @@ class ChatController:
             hint = True
         if not hint:
             if risk.escape:
-                note = self.translator.t(
-                    "chat.filesystem-denied", paths=", ".join(risk.escape)
-                )
+                note = self.translator.t("chat.filesystem-denied", paths=", ".join(risk.escape))
                 self._write_dim(note, process=False)
                 return Message(role="user", content=f"[tool {call.name}] {note}")
             self._write_dim(self.translator.t("chat.tool-denied", command=command), process=False)
@@ -5333,9 +5513,7 @@ class ChatController:
         # the id is written from the worker thread, so it travels in a plain box
         holder: dict[str, str] = {}
         self._running_tools += 1
-        task = asyncio.ensure_future(
-            self._execute_shell(call.name, tool_id, command, mode, holder)
-        )
+        task = asyncio.ensure_future(self._execute_shell(call.name, tool_id, command, mode, holder))
         task.add_done_callback(self._tool_finished)
         try:
             result, approval_id = await asyncio.wait_for(
@@ -5346,8 +5524,9 @@ class ChatController:
         except MissingBinaryError as exc:
             # the typed miss the provision gate needs: the binary is absent
             self._missing_binary_tools.add(exc.tool_id)
-            self._write_line(f"[error] {call.name}: {exc}")
-            return Message(role="user", content=f"[tool {call.name}] error: {exc}")
+            feedback = failure_feedback(exc)
+            self._write_line(f"[error] {call.name}: {feedback}")
+            return Message(role="user", content=f"[tool {call.name}] {feedback}")
         except TimeoutError:
             run_id = holder.get("run", "")
             self._park(task, call_label)
@@ -5379,7 +5558,7 @@ class ChatController:
         """
         literal = getattr(exc, "literal", "")
         if not literal:
-            return Message(role="user", content=f"[tool {call.name}] out of scope: {exc}")
+            return Message(role="user", content=f"[tool {call.name}] {failure_feedback(exc)}")
         key = (self.operation.id if self.operation else "", literal.lower())
         if key in self._scope_declined:
             note = self.translator.t("scope.skipped-before", target=literal)
@@ -5387,14 +5566,14 @@ class ChatController:
         # Malformed variables are model feedback, not operator scope decisions.
         if str(getattr(exc, "detail", "")).startswith("invalid "):
             self._scope_declined.add(key)
-            return Message(role="user", content=f"[tool {call.name}] out of scope: {exc}")
+            return Message(role="user", content=f"[tool {call.name}] {failure_feedback(exc)}")
         target = literal.split("://")[-1].split("/")[0]
         included, reason = await self._decide_scope(target, exc, mode)
         if not included:
             self._scope_declined.add(key)
             return Message(
                 role="user",
-                content=f"[tool {call.name}] out of scope — {reason}: {exc}",
+                content=f"[tool {call.name}] {reason}: {failure_feedback(exc)}",
             )
         if self._transport_fault is not None:
             return Message(
@@ -5434,9 +5613,7 @@ class ChatController:
         self._handoff_shell_seen = True
         return self._shell_result_message(call.name, tool_id, command, result, approval_id)
 
-    async def _decide_scope(
-        self, target: str, exc: ToolScopeError, mode: Any
-    ) -> tuple[bool, str]:
+    async def _decide_scope(self, target: str, exc: ToolScopeError, mode: Any) -> tuple[bool, str]:
         """Decide an out-of-scope target without stopping for the operator.
 
         The scope agent widens autonomously within the moderate boundary (same
@@ -5459,9 +5636,7 @@ class ChatController:
         )
         if not reasons:
             self._scope_event("decline", target, "unrelated to the current scope")
-            self._write_dim(
-                self.translator.t("scope.auto-outside", target=target), process=False
-            )
+            self._write_dim(self.translator.t("scope.auto-outside", target=target), process=False)
             return False, "unrelated to the current scope (add it by hand if needed)"
         if self._scope_auto_spent >= self._SCOPE_AUTO_BUDGET:
             self._scope_event("decline", target, "auto-scope budget spent")
@@ -5491,9 +5666,7 @@ class ChatController:
         )
         return verdict, why
 
-    async def _scope_analyst(
-        self, target: str, reasons: list[str]
-    ) -> tuple[bool | None, str]:
+    async def _scope_analyst(self, target: str, reasons: list[str]) -> tuple[bool | None, str]:
         """One focused model call: include this target, or decline, with a reason.
 
         ``None`` means the model could not be reached, so the caller decides how
@@ -5527,9 +5700,7 @@ class ChatController:
             return None, "scope agent unavailable"
         return _parse_scope_verdict(response.text)
 
-    async def _scope_ask_operator(
-        self, target: str, exc: ToolScopeError
-    ) -> tuple[bool, str]:
+    async def _scope_ask_operator(self, target: str, exc: ToolScopeError) -> tuple[bool, str]:
         """Fallback when the agent cannot decide and an operator is at the keyboard."""
         from samurai_ai.tui.screens.scope_ask import ScopeAskScreen
 
@@ -5604,6 +5775,15 @@ class ChatController:
     ) -> tuple[Any, str | None]:
         """The blocking call, plus its approval dance, off the event loop."""
         approval_id: str | None = None
+        active = (
+            self.execution.action_scheduler.active_operation_intent(self.operation.id)
+            if self.operation is not None
+            else None
+        )
+        if active is not None and self.operation is not None:
+            self.execution.action_scheduler.record_shadow_safe(
+                self.operation.id, active.task_id, actual_intent_id=active.id
+            )
 
         def note(run_id: str) -> None:
             holder["run"] = run_id
@@ -5614,6 +5794,8 @@ class ChatController:
                 self.operation.id if self.operation else "",
                 tool_id,
                 {"command": command},
+                task_id=active.task_id if active is not None else None,
+                intent_id=active.id if active is not None else None,
                 on_started=note,
             )
         except ApprovalRequiredError as exc:
@@ -5624,6 +5806,8 @@ class ChatController:
                 self.operation.id if self.operation else "",
                 tool_id,
                 {"command": command},
+                task_id=active.task_id if active is not None else None,
+                intent_id=active.id if active is not None else None,
                 approval_id=approval_id,
                 on_started=note,
             )
@@ -5650,7 +5834,7 @@ class ChatController:
                 journal = self.query_one("#journal", BlockJournal)
                 journal.write(Text(f"[scope] {exc}", style=self.paint("accent")))
                 self._background_results.append(
-                    Message(role="user", content=f"[tool {label}] out of scope: {exc}")
+                    Message(role="user", content=f"[tool {label}] {failure_feedback(exc)}")
                 )
                 return
             except CircuitBreakerOpenError as exc:
@@ -5660,16 +5844,17 @@ class ChatController:
                     Message(
                         role="user",
                         content=(
-                            f"[tool {label}] transport halted: {exc}. "
+                            f"[tool {label}] transport halted\n{failure_feedback(exc)}\n"
                             "No automatic retry; the operator must check the VPN/VM."
                         ),
                     )
                 )
                 return
             except Exception as exc:  # noqa: BLE001 - one tool must not lose the turn
-                self._write_line(f"[error] {exc}")
+                feedback = failure_feedback(exc)
+                self._write_line(f"[error] {feedback}")
                 self._background_results.append(
-                    Message(role="user", content=f"[tool {label}] error: {exc}")
+                    Message(role="user", content=f"[tool {label}] {feedback}")
                 )
                 return
             tool_name, _, short = label.partition(": ")
@@ -5749,9 +5934,17 @@ class ChatController:
             raw_limit=self._TOOL_OUTPUT_FEEDBACK_LIMIT,
         )
         mark = " (background)" if background else ""
+        metadata = ""
+        if result.run.failure_class is not None:
+            recovery = recovery_for(result.run.failure_class)
+            metadata = (
+                f"failure_class={result.run.failure_class.value} "
+                f"recovery={recovery.value if recovery is not None else 'none'} "
+                f"external_outcome={result.run.external_outcome.value}\n"
+            )
         return Message(
             role="user",
-            content=f"[tool result {name} exit={exit_code}]{mark}\n{digest}",
+            content=f"[tool result {name} exit={exit_code}]{mark}\n{metadata}{digest}",
         )
 
     def _write_tool_block(
@@ -5953,9 +6146,7 @@ class ChatController:
         else:
             new = not self._autonomy_enabled()
         self.settings.set_value("agent.autonomy", "1" if new else "0")
-        self._write_dim(
-            self.translator.t("autonomy.on" if new else "autonomy.off"), process=False
-        )
+        self._write_dim(self.translator.t("autonomy.on" if new else "autonomy.off"), process=False)
         self._refresh_chrome()
 
     def _copy_last(self, what: str = "text") -> None:

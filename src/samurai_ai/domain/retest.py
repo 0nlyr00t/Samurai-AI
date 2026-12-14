@@ -14,6 +14,8 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from samurai_ai.domain.evidence import EvidenceRef
+
 SUMMARY_MAX = 2000
 EVIDENCE_MAX = 4000
 
@@ -43,6 +45,12 @@ class Retest(BaseModel):
     evidence: str = ""
     control: str = ""
     control_pair: str = ""
+    verification_refs: tuple[EvidenceRef, ...] = ()
+    control_refs: tuple[EvidenceRef, ...] = ()
+    cleanup_refs: tuple[EvidenceRef, ...] = ()
+    cleanup_verification_refs: tuple[EvidenceRef, ...] = ()
+    proof_status: str = "legacy_unverified"
+    override_reason: str = ""
     created_by: str = "operator"
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     finished_at: datetime | None = None

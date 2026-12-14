@@ -36,8 +36,7 @@ PROFILES: dict[AgentSpecialization, SpecializationProfile] = {
     ),
     AgentSpecialization.TESTING: SpecializationProfile(
         planner_focus=(
-            " Focus on verification steps: turn each hypothesis into a concrete, "
-            "tool-backed test."
+            " Focus on verification steps: turn each hypothesis into a concrete, tool-backed test."
         ),
         executor_focus=(
             " Prefer tool runs that test a specific hypothesis; record the outcome "
@@ -78,14 +77,15 @@ PROFILES: dict[AgentSpecialization, SpecializationProfile] = {
             " You are the intelligence desk: for every service, version, product "
             "or technology the blackboard names, plan a lookup — known CVEs, "
             "public exploits, default credentials, vendor advisories, common "
-            "misconfigurations. Prefer research.search and research.read over "
-            "blind probing."
+            "misconfigurations. Consume research.lookup for queued observation-driven "
+            "requests and use its cited drafts; use research.search/read only for "
+            "an explicit uncovered question, never blind probing."
         ),
         executor_focus=(
-            " Report, do not attack: each finding becomes a propose_hypothesis "
-            "(title names the vector and the CVE/advisory when there is one) with "
-            "the evidence link in notes, or a note when it is context. Never run "
-            "an exploit yourself."
+            " Report, do not attack: a cited research.lookup hypothesis becomes a "
+            "propose_hypothesis (title names the vector and CVE/advisory) with "
+            "citation IDs and source URL in notes; contextual drafts become notes. "
+            "Never create a validated finding or run an exploit/state-changing tool."
         ),
     ),
 }

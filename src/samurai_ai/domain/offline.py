@@ -13,9 +13,7 @@ from urllib.parse import urlsplit
 from samurai_ai.domain.execution import ToolDefinition
 
 #: hosts that count as "local" without a resolver
-LOCAL_HOSTS = frozenset(
-    {"localhost", "127.0.0.1", "::1", "0.0.0.0", "host.docker.internal", ""}
-)
+LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "0.0.0.0", "host.docker.internal", ""})
 LOCAL_SUFFIXES = (".local", ".localhost", ".internal")
 
 
@@ -32,6 +30,10 @@ def is_local_url(url: str) -> bool:
 
 def needs_internet(tool_id: str) -> bool:
     """Tools that reach the outside by design, whatever their target is."""
+    if tool_id == "research.lookup":
+        # The adapter is offline-aware: only a fresh local cache is readable;
+        # a miss or stale entry returns before selecting an intel adapter.
+        return False
     return tool_id.startswith(("research.", "recon.subfinder", "recon.dnsx"))
 
 

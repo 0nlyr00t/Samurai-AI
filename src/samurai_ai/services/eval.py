@@ -7,18 +7,20 @@ import time
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 from samurai_ai import __version__
 from samurai_ai.agents.ollama import OllamaProvider
 from samurai_ai.agents.openai_compat import OpenAICompatProvider
 from samurai_ai.agents.orchestrator import AgentOrchestrator
 from samurai_ai.agents.registry import ModelRegistry
+from samurai_ai.domain.agents import AgentCommand
 from samurai_ai.domain.eval import (
     EvalError,
     EvalFaultMode,
+    EvalKind,
     EvalProviderFault,
     EvalScenario,
     EvalScenarioStatus,
@@ -26,6 +28,7 @@ from samurai_ai.domain.eval import (
     EvalSuiteError,
     ScenarioMetrics,
     ScenarioResult,
+    ScenarioRun,
     SuiteReport,
     build_aggregate,
     check_expectations,
@@ -33,11 +36,13 @@ from samurai_ai.domain.eval import (
     metrics_from_events,
     utc_now,
 )
+from samurai_ai.domain.fingerprint import config_fingerprint
+from samurai_ai.domain.hypotheses import hypothesis_coverage
 from samurai_ai.domain.kernel import (
     ArtifactKind,
-    FindingSeverity,
     PlanTask,
     RiskClass,
+    TaskOutcomeKind,
 )
 from samurai_ai.domain.models import (
     ApiFamily,
@@ -46,6 +51,8 @@ from samurai_ai.domain.models import (
     ProviderDefinition,
     parse_model_id,
 )
+from samurai_ai.domain.proof import ProofUnavailableError
+from samurai_ai.domain.repetitions import summarize_repeats
 from samurai_ai.domain.scope import ScopeContract
 from samurai_ai.execution.process import ProcessManager
 from samurai_ai.execution.registry import (
@@ -58,17 +65,23 @@ from samurai_ai.execution.registry import (
 )
 from samurai_ai.execution.sandbox import DockerSandboxRunner, sign_allowlist
 from samurai_ai.execution.security import HttpxProbeTool, NucleiScanTool
+from samurai_ai.services.ctf import CtfService
+from samurai_ai.services.evidence import EvidenceResolver
 from samurai_ai.services.execution import ToolExecutionService
+from samurai_ai.services.graph import GraphService
 from samurai_ai.services.kernel import KernelService
 from samurai_ai.services.models import ModelService, ProviderImpl
 from samurai_ai.services.operations import OperationService
+from samurai_ai.services.proof import ProofVerifier
 from samurai_ai.services.questions import OperatorQuestionService
 from samurai_ai.services.recovery import RecoveryService
 from samurai_ai.services.swarm import SwarmService, always_approve
 from samurai_ai.services.vault import VaultService, load_master_key
 from samurai_ai.storage.agents import AgentRunRepository
+from samurai_ai.storage.ctf import CtfRepository
 from samurai_ai.storage.database import Database
 from samurai_ai.storage.execution import ToolRunRepository
+from samurai_ai.storage.graph import GraphRepository
 from samurai_ai.storage.kernel import KernelRepository
 from samurai_ai.storage.models import ModelEndpointRepository
 from samurai_ai.storage.operations import OperationRepository
@@ -327,6 +340,12 @@ class _ScenarioStack:
                 self.operations, QuestionRepository(self.database)
             ),
         )
+        self.ctf = CtfService(
+            self.operations, self.kernel, CtfRepository(self.database), vault
+        )
+        self.graph = GraphService(
+            self.operations, self.kernel, GraphRepository(self.database)
+        )
         self.swarms = SwarmService(
             self.operations, self.kernel, self.orchestrator,
             SwarmRunRepository(self.database),
@@ -384,8 +403,35 @@ class EvalService:
         if repeats < 1:
             raise EvalError(f"repeats must be >= 1, got {repeats}")
         started = utc_now()
+        tool_versions = {
+            definition.id: definition.version
+            for definition in _eval_registry(workdir).definitions()
+        }
+        template_version = config_fingerprint(TypeAdapter(cast(Any, AgentCommand)).json_schema())
+        fingerprints = {
+            scenario.id: self._fingerprint(
+                suite,
+                scenario,
+                tool_versions=tool_versions,
+                template_version=template_version,
+            )
+            for scenario in suite.scenarios
+        }
+        suite_fingerprint = config_fingerprint(
+            {
+                "suite": f"{suite.name}@{suite.version}",
+                "product": __version__,
+                "scenarios": fingerprints,
+            }
+        )
         results = [
-            self._run_scenario(suite, scenario, workdir=workdir, repeats=repeats)
+            self._run_scenario(
+                suite,
+                scenario,
+                workdir=workdir,
+                repeats=repeats,
+                fingerprint=fingerprints[scenario.id],
+            )
             for scenario in suite.scenarios
         ]
         finished = utc_now()
@@ -393,6 +439,7 @@ class EvalService:
             suite=suite.name,
             suite_version=suite.version,
             samurai_version=__version__,
+            config_fingerprint=suite_fingerprint,
             config={
                 "repeats": repeats,
                 "models": sorted({_model_of(scenario) for scenario in suite.scenarios}),
@@ -400,11 +447,55 @@ class EvalService:
                 "workers": {
                     scenario.id: scenario.workers for scenario in suite.scenarios
                 },
+                "kinds": {
+                    scenario.id: scenario.kind.value for scenario in suite.scenarios
+                },
             },
             started_at=started,
             finished_at=finished,
             results=results,
             aggregate=build_aggregate(results),
+        )
+
+    @staticmethod
+    def _fingerprint(
+        suite: EvalSuite,
+        scenario: EvalScenario,
+        *,
+        tool_versions: dict[str, int],
+        template_version: str,
+    ) -> str:
+        return config_fingerprint(
+            {
+                "suite": f"{suite.name}@{suite.version}",
+                "scenario": scenario.id,
+                "kind": scenario.kind.value,
+                "target_class": scenario.target_class,
+                "difficulty": scenario.difficulty,
+                "product": __version__,
+                "model": _model_of(scenario),
+                "tools": tool_versions,
+                "template": template_version,
+                "workers": scenario.workers,
+                "tasks": [task.model_dump(mode="json") for task in scenario.tasks],
+                "finish_line": (
+                    scenario.finish_line.model_dump(mode="json")
+                    if scenario.finish_line
+                    else None
+                ),
+                "expectations": scenario.expectations.model_dump(mode="json"),
+                "provider": (
+                    scenario.script.model_dump(mode="json")
+                    if scenario.script
+                    else {
+                        "api_family": scenario.live.api_family.value,
+                        "timeout_seconds": scenario.live.timeout_seconds,
+                        "verify_tls": scenario.live.verify_tls,
+                    }
+                    if scenario.live
+                    else None
+                ),
+            }
         )
 
     def _run_scenario(
@@ -414,25 +505,86 @@ class EvalService:
         *,
         workdir: Path,
         repeats: int,
+        fingerprint: str,
     ) -> ScenarioResult:
-        runs: list[ScenarioMetrics] = []
-        try:
-            for attempt in range(repeats):
-                scenario_dir = workdir / f"{suite.name}-{scenario.id}-{attempt}"
-                runs.append(self._run_once(scenario, scenario_dir))
-        except Exception as exc:
-            return ScenarioResult(
-                scenario_id=scenario.id,
-                status=EvalScenarioStatus.ERROR,
-                error=f"{type(exc).__name__}: {exc}",
+        runs: list[ScenarioRun] = []
+        for attempt in range(repeats):
+            scenario_dir = workdir / f"{suite.name}-{scenario.id}-{attempt}"
+            attempt_started = time.monotonic()
+            try:
+                metrics = self._run_once(scenario, scenario_dir)
+            except ProofUnavailableError as exc:
+                runs.append(
+                    ScenarioRun(
+                        attempt=attempt,
+                        wall_seconds=time.monotonic() - attempt_started,
+                        status=EvalScenarioStatus.INCONCLUSIVE,
+                        error=str(exc),
+                    )
+                )
+                continue
+            except Exception as exc:
+                runs.append(
+                    ScenarioRun(
+                        attempt=attempt,
+                        wall_seconds=time.monotonic() - attempt_started,
+                        status=EvalScenarioStatus.ERROR,
+                        error=f"{type(exc).__name__}: {exc}",
+                    )
+                )
+                continue
+            failures = check_expectations(metrics, scenario.expectations)
+            runs.append(
+                ScenarioRun(
+                    attempt=attempt,
+                    wall_seconds=metrics.wall_seconds,
+                    status=(
+                        EvalScenarioStatus.PASSED
+                        if not failures
+                        else EvalScenarioStatus.FAILED
+                    ),
+                    metrics=metrics,
+                    expectation_failures=failures,
+                )
             )
-        metrics = merge_metrics(runs)
-        failures = check_expectations(metrics, scenario.expectations)
+        observed = [run.metrics for run in runs if run.metrics is not None]
+        failures = tuple(
+            dict.fromkeys(
+                failure for run in runs for failure in run.expectation_failures
+            )
+        )
+        if any(run.status is EvalScenarioStatus.ERROR for run in runs):
+            status = EvalScenarioStatus.ERROR
+        elif any(run.status is EvalScenarioStatus.INCONCLUSIVE for run in runs):
+            status = EvalScenarioStatus.INCONCLUSIVE
+        elif any(run.status is EvalScenarioStatus.FAILED for run in runs):
+            status = EvalScenarioStatus.FAILED
+        else:
+            status = EvalScenarioStatus.PASSED
+        statistics = summarize_repeats(
+            [
+                None
+                if run.status in {
+                    EvalScenarioStatus.ERROR,
+                    EvalScenarioStatus.INCONCLUSIVE,
+                }
+                else bool(run.metrics and run.metrics.solved)
+                for run in runs
+            ],
+            passed=[run.status is EvalScenarioStatus.PASSED for run in runs],
+            wall_seconds=[run.wall_seconds for run in runs],
+        )
         return ScenarioResult(
             scenario_id=scenario.id,
-            status=EvalScenarioStatus.PASSED if not failures else EvalScenarioStatus.FAILED,
-            metrics=metrics,
+            kind=scenario.kind,
+            difficulty=scenario.difficulty,
+            config_fingerprint=fingerprint,
+            status=status,
+            metrics=merge_metrics(observed) if observed else None,
             expectation_failures=failures,
+            error=next((run.error for run in runs if run.error), None),
+            runs=runs,
+            statistics=statistics,
         )
 
     def _run_once(self, scenario: EvalScenario, scenario_dir: Path) -> ScenarioMetrics:
@@ -449,7 +601,16 @@ class EvalService:
                 operation.id,
                 f"{scenario.title} plan",
                 [
-                    PlanTask(id=task.id, title=task.title, risk_class=task.risk_class)
+                    PlanTask(
+                        id=task.id,
+                        title=task.title,
+                        risk_class=task.risk_class,
+                        outcome=(
+                            TaskOutcomeKind.EVIDENCE
+                            if scenario.kind is EvalKind.SCHEMA_FIXTURE
+                            else TaskOutcomeKind.FINDING
+                        ),
+                    )
                     for task in scenario.tasks
                 ],
                 [],
@@ -458,16 +619,18 @@ class EvalService:
                 operation.id, f"model.call {scenario.model_id}", RiskClass.R2
             )
             stack.kernel.approve(approval.id, decided_by="eval-harness")
-            # a scripted answer set rarely runs tools, and the closing gates want
-            # evidence plus a result: a note artifact and a finding on it stand in
-            for task in scenario.tasks:
-                artifact = stack.kernel.register_artifact(
-                    operation.id, ArtifactKind.NOTE, f"{scenario.id}-{task.id}", task_id=task.id
-                )
-                finding = stack.kernel.create_finding(
-                    operation.id, f"eval {scenario.id}/{task.id}", FindingSeverity.INFO
-                )
-                stack.kernel.attach_evidence(finding.id, artifact.id)
+            # Protocol fixtures may use a harness note to satisfy their generic
+            # evidence gate. Security efficacy receives no preseeded evidence or
+            # finding at all; only the agent can create its finish-line proof.
+            if scenario.kind is EvalKind.SCHEMA_FIXTURE:
+                for task in scenario.tasks:
+                    stack.kernel.register_artifact(
+                        operation.id,
+                        ArtifactKind.NOTE,
+                        f"{scenario.id}-{task.id}",
+                        task_id=task.id,
+                        created_by="eval-harness",
+                    )
             started = time.monotonic()
             if scenario.workers == 1:
                 for task in scenario.tasks:
@@ -490,12 +653,44 @@ class EvalService:
                     approval_resolver=always_approve,
                     created_by="eval-harness",
                 )
-            wall = time.monotonic() - started
-            return metrics_from_events(
-                stack.operations.events(operation.id),
-                stack.kernel.get_current_plan(operation.id),
-                wall_seconds=wall,
-            )
+            return self._scenario_metrics(stack, scenario, operation.id, started)
+
+    def _scenario_metrics(
+        self,
+        stack: _ScenarioStack,
+        scenario: EvalScenario,
+        operation_id: str,
+        started: float,
+    ) -> ScenarioMetrics:
+        artifacts = stack.kernel.kernel.list_artifacts(operation_id)
+        findings = stack.kernel.kernel.list_findings(operation_id)
+        graph = stack.graph.for_operation(operation_id)
+        hypotheses = stack.ctf.list_hypotheses(operation_id)
+        coverage = hypothesis_coverage(graph, hypotheses)
+        resolver = EvidenceResolver(stack.operations, stack.kernel)
+        proof = None
+        if scenario.kind is EvalKind.SECURITY_EFFICACY:
+            if scenario.finish_line is None:  # guarded by the scenario validator
+                raise ProofUnavailableError("security scenario has no finish line")
+            proof = ProofVerifier(
+                stack.operations,
+                stack.kernel,
+                ctf=stack.ctf,
+                resolver=resolver,
+            ).verify(operation_id, scenario.finish_line)
+        return metrics_from_events(
+            stack.operations.events(operation_id),
+            stack.kernel.get_current_plan(operation_id),
+            wall_seconds=time.monotonic() - started,
+            kind=scenario.kind,
+            artifacts=artifacts,
+            findings=findings,
+            graph_nodes=graph,
+            flags=stack.ctf.list_flags(operation_id),
+            coverage=coverage,
+            proof=proof,
+            evidence_audit=resolver.audit(operation_id),
+        )
 
     def _run_live(self, scenario: EvalScenario, scenario_dir: Path) -> ScenarioMetrics:
         """The same run against a real model; nothing but the provider differs."""
@@ -525,7 +720,16 @@ class EvalService:
             operation.id,
             f"{scenario.title} plan",
             [
-                PlanTask(id=task.id, title=task.title, risk_class=task.risk_class)
+                PlanTask(
+                    id=task.id,
+                    title=task.title,
+                    risk_class=task.risk_class,
+                    outcome=(
+                        TaskOutcomeKind.EVIDENCE
+                        if scenario.kind is EvalKind.SCHEMA_FIXTURE
+                        else TaskOutcomeKind.FINDING
+                    ),
+                )
                 for task in scenario.tasks
             ],
             [],
@@ -534,6 +738,15 @@ class EvalService:
             operation.id, f"model.call {target.model}", RiskClass.R2
         )
         stack.kernel.approve(approval.id, decided_by="eval-harness")
+        if scenario.kind is EvalKind.SCHEMA_FIXTURE:
+            for task in scenario.tasks:
+                stack.kernel.register_artifact(
+                    operation.id,
+                    ArtifactKind.NOTE,
+                    f"{scenario.id}-{task.id}",
+                    task_id=task.id,
+                    created_by="eval-harness",
+                )
         started = time.monotonic()
         if scenario.workers == 1:
             for task in scenario.tasks:
@@ -556,12 +769,7 @@ class EvalService:
                 created_by="eval-harness",
                 approval_resolver=_always_approve,
             )
-        wall = time.monotonic() - started
-        return metrics_from_events(
-            stack.operations.events(operation.id),
-            stack.kernel.get_current_plan(operation.id),
-            wall_seconds=wall,
-        )
+        return self._scenario_metrics(stack, scenario, operation.id, started)
 
 
 def load_report(path: Path) -> SuiteReport:

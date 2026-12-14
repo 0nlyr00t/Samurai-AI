@@ -8,7 +8,11 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from samurai_ai import __version__
-from samurai_ai.domain.execution import ToolExecutionError
+from samurai_ai.domain.execution import (
+    ExternalOutcome,
+    FailureClass,
+    ToolExecutionError,
+)
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 MCP_CLIENT_NAME = "samurai-ai"
@@ -25,15 +29,18 @@ class McpError(ToolExecutionError):
 
 
 class McpValidationError(McpError):
-    pass
+    failure_class = FailureClass.VALIDATION
+    external_outcome = ExternalOutcome.NOT_ATTEMPTED
 
 
 class McpProtocolError(McpError):
-    pass
+    failure_class = FailureClass.PARSER
+    external_outcome = ExternalOutcome.UNOBSERVED
 
 
 class McpTransportError(McpError):
-    pass
+    failure_class = FailureClass.TRANSPORT_UNKNOWN
+    external_outcome = ExternalOutcome.UNOBSERVED
 
 
 class McpServerNotFoundError(LookupError):

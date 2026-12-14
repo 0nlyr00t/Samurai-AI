@@ -5,6 +5,8 @@ from enum import StrEnum
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from samurai_ai.domain.execution import ExternalOutcome, FailureClass
+
 _MODEL_ID = re.compile(
     r"([a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?)/([A-Za-z0-9._:/-]{1,128})@v([1-9][0-9]*)\Z"
 )
@@ -23,6 +25,17 @@ class ModelCallStopped(ModelError):
     """Cancellation before a provider attempt; routers must not retry or fall back."""
 
 
+class ModelRoutingError(ModelError):
+    """A versioned policy cannot supply an authorized route."""
+
+    failure_class = FailureClass.POLICY
+    external_outcome = ExternalOutcome.NOT_ATTEMPTED
+
+    def __init__(self, reason: str, message: str) -> None:
+        self.reason = reason
+        super().__init__(message)
+
+
 class ModelNotFoundError(LookupError):
     pass
 
@@ -32,12 +45,13 @@ class CapabilityError(ModelError):
         self.model_id = model_id
         self.missing = missing
         super().__init__(
-            f"model {model_id} does not support required capabilities: "
-            f"{', '.join(missing)}"
+            f"model {model_id} does not support required capabilities: {', '.join(missing)}"
         )
 
 
 class ProviderUnavailableError(ModelError):
+    external_outcome = ExternalOutcome.UNOBSERVED
+
     def __init__(
         self,
         message: str,
@@ -52,7 +66,56 @@ class ProviderUnavailableError(ModelError):
         self.auth = auth
         #: seconds the server asked us to wait, when it said
         self.retry_after = retry_after
+        self.failure_class = (
+            FailureClass.AUTH
+            if auth or status in (401, 407)
+            else FailureClass.RATE_LIMIT
+            if status == 429
+            else FailureClass.PROVIDER
+        )
         super().__init__(message)
+
+
+class ModelTaskKind(StrEnum):
+    EXTRACTION = "extraction"
+    PARSING = "parsing"
+    SUMMARY = "summary"
+    MECHANICAL_PROBE = "mechanical_probe"
+    PLANNING = "planning"
+    EXPLOIT_DEBUG = "exploit_debug"
+    CONFLICT_RESOLUTION = "conflict_resolution"
+    VERIFICATION = "verification"
+
+
+class RoutingMode(StrEnum):
+    STATIC = "static"
+    SHADOW = "shadow"
+    RULES_V1 = "rules-v1"
+
+
+class RouteFeatures(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    failure_count: int = Field(default=0, ge=0, le=1000)
+    stable_successes: int = Field(default=0, ge=0, le=1000)
+    conflicting_evidence: bool = False
+    high_uncertainty: bool = False
+    new_chain: bool = False
+
+
+class RouteDecision(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    policy_version: str
+    mode: RoutingMode
+    task_kind: ModelTaskKind | None
+    requested_candidates: tuple[str, ...]
+    candidates: tuple[str, ...]
+    recommended_candidates: tuple[str, ...]
+    reason: str
+    features: RouteFeatures
+    required_capabilities: tuple[ModelCapability, ...] = ()
+    independent_required: bool = False
 
 
 class ModelCapability(StrEnum):
@@ -121,9 +184,7 @@ class ModelDefinition(BaseModel):
     @classmethod
     def validate_id(cls, value: str) -> str:
         if not _MODEL_ID.fullmatch(value):
-            raise ModelError(
-                f"model id must look like <provider>/<model>@v<N>: {value!r}"
-            )
+            raise ModelError(f"model id must look like <provider>/<model>@v<N>: {value!r}")
         return value
 
     @property

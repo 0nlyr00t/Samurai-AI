@@ -61,11 +61,11 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "traffic.clipped": " (clipped)",
         "retest.usage": (
             "/retest <finding>  or  /retest verdict <id> <verdict> <summary> | "
-            "<evidence> [| control]"
+            "<evidence> [| control] [| refs kind:id:role ... | override reason]"
         ),
         "retest.rules": (
-            "[retest] verdicts: reproduced (evidence), fixed (evidence + a control that "
-            "still works), inconclusive (say what blocked you)"
+            "[retest] reproduced/fixed need typed refs; fixed also needs a control. "
+            "Text requires an explicit audited override; inconclusive records the blocker"
         ),
         "retest.started": "retest {id} on finding {finding}",
         "retest.finished": "retest {id}: {verdict}",
@@ -809,6 +809,7 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "cov.not-applicable": "n/a",
         "cov.blocked-by-scope": "out of scope",
         "cov.blocked-by-policy": "blocked",
+        "cov.stale": "stale evidence",
         "cov.open": "open",
         "board.evidence-title": "Evidence first",
         "ev.empty": "no findings yet — candidates appear here, validated ones stay marked",
@@ -1363,11 +1364,11 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "traffic.clipped": " (обрезано)",
         "retest.usage": (
             "/retest <находка>  или  /retest verdict <id> <вердикт> <итог> | "
-            "<доказательства> [| контроль]"
+            "<доказательства> [| контроль] [| refs kind:id:role ... | override причина]"
         ),
         "retest.rules": (
-            "[retest] вердикты: reproduced (доказательства), fixed (доказательства + "
-            "контрольный запрос), inconclusive (скажи, что помешало)"
+            "[retest] reproduced/fixed требуют typed refs; fixed также контроль. "
+            "Текст — только с явным audited override; inconclusive фиксирует блокер"
         ),
         "retest.started": "рететс {id} по находке {finding}",
         "retest.finished": "рететс {id}: {verdict}",
@@ -2103,6 +2104,7 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "cov.not-applicable": "н/п",
         "cov.blocked-by-scope": "вне скоупа",
         "cov.blocked-by-policy": "заблокировано",
+        "cov.stale": "устаревшее доказательство",
         "cov.open": "открыть",
         "board.evidence-title": "Сначала доказательства",
         "ev.empty": "находок нет — кандидаты появятся здесь, подтверждённые останутся помечены",

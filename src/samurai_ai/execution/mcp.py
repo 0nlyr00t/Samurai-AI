@@ -23,7 +23,7 @@ import sys
 from pathlib import Path
 from typing import Any, Protocol
 
-from samurai_ai.domain.execution import NetworkAccess, ToolDefinition, ToolKind
+from samurai_ai.domain.execution import FailureClass, NetworkAccess, ToolDefinition, ToolKind
 from samurai_ai.domain.kernel import RiskClass
 from samurai_ai.domain.mcp import (
     MCP_CLIENT_NAME,
@@ -112,7 +112,8 @@ class StdioMcpTransport:
         except TimeoutError as exc:
             raise McpTransportError(
                 f"MCP server {self.command[0]!r} did not respond within "
-                f"{self.request_timeout}s"
+                f"{self.request_timeout}s",
+                failure_class=FailureClass.TIMEOUT,
             ) from exc
         except (asyncio.LimitOverrunError, ValueError) as exc:
             raise McpProtocolError("MCP response frame exceeds the 1 MiB limit") from exc

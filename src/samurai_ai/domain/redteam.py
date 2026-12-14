@@ -11,6 +11,7 @@ from samurai_ai.domain.attack import is_valid_tactic
 from samurai_ai.domain.kernel import PlanTask, RiskClass, StageGate
 from samurai_ai.domain.playbooks import PlaybookTemplate
 from samurai_ai.domain.reports import ReportFormat
+from samurai_ai.domain.telemetry import DetectionStatus as DetectionStatus
 
 
 class RedTeamError(ValueError):
@@ -69,11 +70,10 @@ class AttackStepStatus(StrEnum):
     SKIPPED = "skipped"
 
 
-class DetectionStatus(StrEnum):
+class DetectionProofStatus(StrEnum):
     PENDING = "pending"
-    DETECTED = "detected"
-    MISSED = "missed"
-    NOT_OBSERVED = "not-observed"
+    LEGACY_UNVERIFIED = "legacy_unverified"
+    VERIFIED = "verified"
 
 
 class CheckpointStatus(StrEnum):
@@ -119,8 +119,11 @@ class AttackStep(BaseModel):
     detection_criteria: str = ""
     status: AttackStepStatus = AttackStepStatus.PLANNED
     detection: DetectionStatus = DetectionStatus.PENDING
+    detection_proof_status: DetectionProofStatus = DetectionProofStatus.PENDING
+    detection_outcome_id: str | None = None
     depends_on: tuple[str, ...] = ()
     evidence_ids: tuple[str, ...] = ()
+    intent_id: str | None = None
     notes: str = ""
     version: int = Field(default=1, ge=1)
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
@@ -186,6 +189,12 @@ class AttackStep(BaseModel):
         self._apply_notes(notes)
         self._touch()
 
+    def link_intent(self, intent_id: str) -> None:
+        if self.intent_id is not None and self.intent_id != intent_id:
+            raise AttackStepStateError("attack step is already linked to another intent")
+        self.intent_id = intent_id
+        self._touch()
+
     def record_detection(self, status: DetectionStatus, notes: str = "") -> None:
         if self.status is not AttackStepStatus.EXECUTED:
             raise AttackStepStateError(
@@ -200,7 +209,25 @@ class AttackStep(BaseModel):
                 f"{self.detection.value}"
             )
         self.detection = status
+        self.detection_proof_status = DetectionProofStatus.LEGACY_UNVERIFIED
+        self.detection_outcome_id = None
         self._apply_notes(notes)
+        self._touch()
+
+    def apply_detection_outcome(
+        self, outcome_id: str, status: DetectionStatus, result_artifact_id: str
+    ) -> None:
+        if self.status is not AttackStepStatus.EXECUTED or status is DetectionStatus.PENDING:
+            raise AttackStepStateError("strict detection requires an executed step and verdict")
+        if self.detection_outcome_id == outcome_id:
+            return
+        if self.detection_proof_status is DetectionProofStatus.VERIFIED:
+            raise AttackStepStateError("a different strict detection projection already exists")
+        self.detection = status
+        self.detection_proof_status = DetectionProofStatus.VERIFIED
+        self.detection_outcome_id = outcome_id
+        if result_artifact_id not in self.evidence_ids:
+            self.evidence_ids = (*self.evidence_ids, result_artifact_id)
         self._touch()
 
     def attach_evidence(self, artifact_id: str) -> None:
@@ -254,6 +281,9 @@ class Debrief(BaseModel):
     step_count: int = Field(ge=0)
     open_gaps: tuple[str, ...] = ()
     created_by: str = "system"
+    document_id: str | None = None
+    document_sha256: str | None = Field(default=None, min_length=64, max_length=64)
+    evidence_fingerprint: str | None = Field(default=None, min_length=64, max_length=64)
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
 

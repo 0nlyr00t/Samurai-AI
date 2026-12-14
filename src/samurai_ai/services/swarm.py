@@ -1,7 +1,7 @@
-"""Parallel specialized agent swarms over independent plan tasks.
+"""Specialized agent swarms with resource-safe parallel read-only members.
 
-A swarm runs one governed agent run per selected task concurrently through a
-bounded thread pool. Members are ordinary AgentRuns: same command whitelist,
+A swarm runs governed AgentRuns through the shared scheduler; only read-only
+R0/R1 tasks may overlap. Members use the same command whitelist,
 same approvals/scope/budgets — nothing is bypassed. Specialization changes
 only prompt focus. The swarm record and per-member linkage are persisted so a
 swarm report can quantify wall time against the sequential estimate.
@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from samurai_ai.agents.orchestrator import AgentOrchestrator
@@ -26,6 +25,7 @@ from samurai_ai.domain.kernel import (
 )
 from samurai_ai.domain.models import parse_model_id
 from samurai_ai.domain.operations import OperationEvent
+from samurai_ai.domain.scheduling import ScheduledJob, resource_key
 from samurai_ai.domain.swarm import (
     MAX_SWARM_WORKERS,
     AgentSpecialization,
@@ -35,6 +35,7 @@ from samurai_ai.domain.swarm import (
     SwarmStatus,
     SwarmTaskError,
 )
+from samurai_ai.services.execution_scheduler import ExecutionScheduler
 from samurai_ai.services.kernel import KernelService
 from samurai_ai.services.operations import OperationService
 from samurai_ai.storage.swarm import SwarmRunRepository
@@ -118,17 +119,14 @@ class SwarmService:
         if not route:
             raise SwarmError("swarm requires at least one model candidate")
         if not 1 <= workers <= MAX_SWARM_WORKERS:
-            raise SwarmError(
-                f"workers must be between 1 and {MAX_SWARM_WORKERS}, got {workers}"
-            )
+            raise SwarmError(f"workers must be between 1 and {MAX_SWARM_WORKERS}, got {workers}")
         plan = self._require_plan(operation_id)
         selected = self._select_tasks(plan, task_ids, workers)
         specs = specializations or {}
         unknown_specs = sorted(set(specs) - {task.id for task in selected})
         if unknown_specs:
             raise SwarmTaskError(
-                f"specializations reference tasks outside the swarm: "
-                f"{', '.join(unknown_specs)}"
+                f"specializations reference tasks outside the swarm: {', '.join(unknown_specs)}"
             )
 
         swarm = SwarmRun(
@@ -147,9 +145,7 @@ class SwarmService:
                 "task_ids": list(swarm.task_ids),
                 "workers": workers,
                 "model_route": list(swarm.model_route),
-                "specializations": {
-                    task_id: spec.value for task_id, spec in sorted(specs.items())
-                },
+                "specializations": {task_id: spec.value for task_id, spec in sorted(specs.items())},
                 "workspace": workspace,
                 "skills": list(skill_names),
             },
@@ -161,27 +157,89 @@ class SwarmService:
             self._finish(swarm, SwarmStatus.FAILED, reason="task start failed")
             raise
 
-        results: dict[str, AgentRunStatus] = {}
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = {
-                task.id: pool.submit(
-                    self._run_member,
-                    operation_id,
-                    swarm.id,
-                    task.id,
-                    list(route),
-                    specs.get(task.id, AgentSpecialization.GENERAL),
-                    approval_id,
-                    created_by,
-                    workspace,
-                    tuple(skill_names),
-                    approval_resolver,
-                    stop_event,
-                )
-                for task in selected
-            }
-            for task_id, future in futures.items():
-                results[task_id] = future.result()
+        scheduler = ExecutionScheduler(
+            self.operations,
+            max_concurrent=workers,
+            resource_limits={
+                "provider": self.orchestrator.models._model_concurrency(),
+                "task": 1,
+                "target": 1,
+            },
+        )
+        jobs = tuple(
+            ScheduledJob(
+                id=f"{swarm.id}:{task.id}",
+                operation_id=operation_id,
+                read_only=task.risk_class in {RiskClass.R0, RiskClass.R1},
+                execution_mode=(
+                    "parallel" if task.risk_class in {RiskClass.R0, RiskClass.R1} else "sequential"
+                ),
+                risk=task.risk_class,
+                resource_keys=(
+                    resource_key("task", task.id),
+                    resource_key("target", task.title),
+                ),
+            )
+            for task in selected
+        )
+        by_id = {job.id: task for job, task in zip(jobs, selected, strict=True)}
+
+        def invoke(job: ScheduledJob) -> AgentRunStatus:
+            task = by_id[job.id]
+            return self._run_member(
+                operation_id,
+                swarm.id,
+                task.id,
+                list(route),
+                specs.get(task.id, AgentSpecialization.GENERAL),
+                approval_id,
+                created_by,
+                workspace,
+                tuple(skill_names),
+                approval_resolver,
+                stop_event,
+                read_only_only=job.read_only,
+            )
+
+        def skipped(job: ScheduledJob) -> AgentRunStatus:
+            task = by_id[job.id]
+            member = AgentRun(
+                operation_id=operation_id,
+                task_id=task.id,
+                swarm_id=swarm.id,
+                specialization=specs.get(task.id, AgentSpecialization.GENERAL),
+                model_route=tuple(route),
+                created_by=created_by,
+                workspace=workspace,
+                skills=tuple(skill_names),
+            )
+            self.orchestrator.runs.add(member)
+            member.finish(AgentRunStatus.FAILED)
+            self.orchestrator.runs.finish(member)
+            self._append(
+                operation_id,
+                "agent.swarm.member-skipped",
+                {"swarm_id": swarm.id, "task_id": task.id, "reason": "stopped"},
+            )
+            self._append(
+                operation_id,
+                "agent.run.finish",
+                {
+                    "run_id": member.id,
+                    "status": AgentRunStatus.FAILED.value,
+                    "reason": "cancelled before scheduler start",
+                    "swarm_id": swarm.id,
+                },
+            )
+            return AgentRunStatus.FAILED
+
+        values = scheduler.run_sync(
+            jobs,
+            invoke,
+            on_skipped=skipped,
+            should_stop=lambda: stop_event is not None and stop_event.is_set(),
+        )
+        results = dict(zip(swarm.task_ids, values, strict=True))
 
         completed = sum(1 for status in results.values() if status is AgentRunStatus.COMPLETED)
         if completed == len(results):
@@ -231,8 +289,6 @@ class SwarmService:
             "merged": sum(1 for ids in merged.values() if len(ids) > 1),
             "duplicates": duplicates,
         }
-
-
 
     def report(self, swarm_id: str) -> dict[str, Any]:
         swarm = self.get_swarm(swarm_id)
@@ -291,12 +347,11 @@ class SwarmService:
             "wall_time_seconds": round(wall_time, 3) if wall_time is not None else None,
             "sequential_estimate_seconds": round(sequential_estimate, 3),
             "speedup": speedup,
+            "completion": self.orchestrator.completion.snapshot(swarm.operation_id).as_dict(),
             "usage": {
                 "calls": sum(row["usage"]["calls"] for row in member_rows),
                 "prompt_tokens": sum(row["usage"]["prompt_tokens"] for row in member_rows),
-                "completion_tokens": sum(
-                    row["usage"]["completion_tokens"] for row in member_rows
-                ),
+                "completion_tokens": sum(row["usage"]["completion_tokens"] for row in member_rows),
                 "cost_usd": round(sum(row["usage"]["cost_usd"] for row in member_rows), 6),
             },
             "created_at": swarm.created_at.isoformat(),
@@ -316,6 +371,7 @@ class SwarmService:
         skill_names: tuple[str, ...],
         approval_resolver: Callable[[str], bool] | None = None,
         stop_event: threading.Event | None = None,
+        read_only_only: bool = False,
     ) -> AgentRunStatus:
         try:
             run = self.orchestrator.run_task(
@@ -330,6 +386,7 @@ class SwarmService:
                 skill_names=skill_names,
                 approval_resolver=approval_resolver,
                 stop_event=stop_event,
+                read_only_only=read_only_only,
             )
         except Exception as exc:
             self._append(
@@ -350,8 +407,7 @@ class SwarmService:
             selected = tuple(
                 task
                 for task in plan.tasks
-                if task.status is TaskStatus.PENDING
-                and self._dependencies_met(plan, task)
+                if task.status is TaskStatus.PENDING and self._dependencies_met(plan, task)
             )
             if not selected:
                 raise SwarmTaskError("no ready tasks in the current plan")
@@ -365,9 +421,7 @@ class SwarmService:
             if task is None:
                 raise SwarmTaskError(f"unknown task {task_id} in the current plan")
             if task.status is not TaskStatus.PENDING:
-                raise SwarmTaskError(
-                    f"task {task_id} is not pending (status {task.status.value})"
-                )
+                raise SwarmTaskError(f"task {task_id} is not pending (status {task.status.value})")
             if not self._dependencies_met(plan, task):
                 raise SwarmTaskError(f"task {task_id} has unfinished dependencies")
             selected_list.append(task)
@@ -419,4 +473,3 @@ def _finding_key(finding: Finding) -> str:
 
     title = re.sub(r"[^a-z0-9]+", " ", finding.title.lower()).strip()
     return title
-

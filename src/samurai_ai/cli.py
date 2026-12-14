@@ -12,6 +12,7 @@ from samurai_ai.agents.orchestrator import AgentOrchestrator
 from samurai_ai.agents.registry import ModelRegistry
 from samurai_ai.cli_agents import handle_agent_command, register_agent_commands
 from samurai_ai.cli_auth import handle_auth_command, handle_role_command
+from samurai_ai.cli_capability import handle_capability_command, register_capability_commands
 from samurai_ai.cli_ctf import handle_ctf_command, register_ctf_commands
 from samurai_ai.cli_discover import handle_discover_command, register_discover_command
 from samurai_ai.cli_doctor import register_doctor_command
@@ -45,6 +46,7 @@ from samurai_ai.cli_skills import (
 )
 from samurai_ai.cli_swarm import handle_swarm_command, register_swarm_commands
 from samurai_ai.cli_team import handle_team_command
+from samurai_ai.cli_telemetry import handle_telemetry_command, register_telemetry_commands
 from samurai_ai.cli_vault import handle_vault_command, register_vault_commands
 from samurai_ai.cli_web import handle_web_command, register_web_commands
 from samurai_ai.config import (
@@ -324,6 +326,7 @@ def build_parser() -> argparse.ArgumentParser:
     tui.add_argument("--operation", dest="operation_id")
 
     register_kernel_commands(subcommands)
+    register_capability_commands(subcommands)
     register_recovery_commands(subcommands)
     register_execution_commands(subcommands)
     register_vault_commands(subcommands)
@@ -335,6 +338,7 @@ def build_parser() -> argparse.ArgumentParser:
     register_report_commands(subcommands)
     register_ctf_commands(subcommands)
     register_redteam_commands(subcommands)
+    register_telemetry_commands(subcommands)
     register_planning_commands(subcommands)
     register_swarm_commands(subcommands)
     register_goal_commands(subcommands)
@@ -474,6 +478,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         kernel_result = handle_kernel_command(args, kernel_service, impact_service)
         if kernel_result is not None:
             return kernel_result
+        capability_result = handle_capability_command(args, operation_service, kernel_service)
+        if capability_result is not None:
+            return capability_result
         execution_result = handle_execution_command(args, execution_service, model_service)
         if execution_result is not None:
             return execution_result
@@ -508,6 +515,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         redteam_result = handle_redteam_command(args, redteam_service, export_service)
         if redteam_result is not None:
             return redteam_result
+        telemetry_result = handle_telemetry_command(
+            args, operation_service, kernel_service, vault_service
+        )
+        if telemetry_result is not None:
+            return telemetry_result
         planning_result = handle_planning_command(args, planning_service, export_service)
         if planning_result is not None:
             return planning_result
@@ -966,9 +978,10 @@ def _make_services(
     playbooks = PlaybookService(operations, kernel, PlaybookRepository(database))
     reports = ReportService(
         operations, kernel, playbooks, ReportRepository(database), vault,
-        impact=ImpactService(operations, kernel),
+        impact=ImpactService(operations, kernel), capabilities=execution.capabilities,
     )
     redteam = RedTeamService(operations, kernel, RedTeamRepository(database), vault)
+    agents.redteam = redteam
     planning = PlanningService(operations, kernel, PlanningRepository(database), vault)
     swarm = SwarmService(operations, kernel, agents, SwarmRunRepository(database))
     provisioner = Provisioner(
@@ -980,6 +993,7 @@ def _make_services(
     agents.provisioner = provisioner
     provisioner.watch(execution.registry)
     goals = GoalService(operations, GoalRepository(database))
+    agents.goals = goals
     exports = IntegrationExportService(operations, kernel, redteam, planning, vault)
     access = AccessService(
         settings,

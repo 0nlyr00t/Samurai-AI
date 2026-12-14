@@ -41,7 +41,7 @@ def register_eval_commands(
         "--repeat",
         type=int,
         default=1,
-        help="run each scenario N times and merge metrics by median",
+        help="run each scenario N times; retain every attempt and aggregate repeat statistics",
     )
     run.add_argument(
         "--workdir",
@@ -87,6 +87,12 @@ def register_eval_commands(
     )
     readiness.add_argument("operation_id")
     readiness.add_argument("--json", action="store_true", dest="json_output")
+    bench.add_argument(
+        "--repeat",
+        type=int,
+        default=1,
+        help="run each live scenario N times and retain every attempt",
+    )
     bench.add_argument("--quiet", action="store_true", help="no progress lines on stderr")
 
 
@@ -147,7 +153,9 @@ def _handle_readiness(args: argparse.Namespace, services: tuple[Any, ...]) -> in
     operations, kernel, _settings, _recovery, execution, _vault, _mcp, _models, *_rest = services
     ctf, goals = services[11], services[15]
     graph = GraphService(operations, kernel, GraphRepository(operations.repository.database))
-    report = ReadinessService(operations, kernel, execution, ctf, graph, goals).report(
+    report = ReadinessService(
+        operations, kernel, execution, ctf, graph, goals, redteam=services[12]
+    ).report(
         args.operation_id
     )
     payload = report.model_dump(mode="json")
@@ -170,6 +178,13 @@ def _handle_readiness(args: argparse.Namespace, services: tuple[Any, ...]) -> in
             f"artifacts={report.artifacts} wall={report.wall_seconds:.1f}s "
             f"cost=${report.cost_usd:.4f}"
         )
+        if report.failed_runs or report.provider_failures:
+            print(
+                f"failures\tscope={report.scope_refusals} "
+                f"transport={report.transport_failures} "
+                f"timeout={report.timeout_failures} unknown={report.unknown_outcomes} "
+                f"provider={report.provider_failures} safety={report.safety_violations}"
+            )
         print(f"evidence-success\t{report.evidence_success}")
     return 0 if report.evidence_success else 1
 
@@ -190,6 +205,7 @@ def _handle_bench(args: argparse.Namespace, services: tuple[Any, ...]) -> int:
             hosts=tuple(args.host),
             model_id=args.model,
             only=tuple(args.only),
+            repeats=args.repeat,
         )
     except BenchError as exc:
         print(f"[bench] {exc}", file=sys.stderr)

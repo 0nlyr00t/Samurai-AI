@@ -252,13 +252,14 @@ vault placeholders.
 5. VM и эмуляторы — хостовые бинари (`VBoxManage`, `virsh`, `qemu-img`, `adb`)
    через `process.exec`-путь: закрытый argv по backend/action, имена VM и пути
    валидируются, отсутствующий бинарь даёт отказ, а не ошибку спавна.
-6. Эксплойты: `exploit.analyze` (checksec/ROPgadget), `exploit.build` (gcc или
-   синтаксис pwntools) без сети, `exploit.run` — скрипт по туннелю. Скелет в
+6. Эксплойты: `exploit.analyze` принимает binary artifact, `exploit.build` —
+   source artifact и компилирует C или проверяет Python на noexec mounts без
+   сети. `exploit.run` принимает сохранённый build artifact, а не скрипт, и
+   исполняет C/Python на отдельном executable output по туннелю. Workspace
+   durable, manifests хранят source/image/toolchain hashes и EvidenceRefs;
+   `exploit.cleanup` убирает staging после сбора доказательств. Скелет в
    `assets/exploits/pwn-template.py` на голом stdlib (сокеты): pwntools в белте
    есть для целей, которым нужны его тубсы, но прогон от него не зависит.
-   Драйвер прогона сам находит endpoint по двоеточию в аргументах — позиция не
-   угадывается: перепутанный порядок раньше писал маркер `tunnel` в файл PoC и
-   «успешно» отдавал NameError вместо вердикта.
 
 Удалённый доступ проверен живыми прогонами: sshd-контейнер как цель (ssh через
 туннель, команда отработала в чужом контейнере, объём учтён в egress), контейнер
@@ -270,7 +271,9 @@ Samba (перечисление шар) и xrdp (согласование RDP). 
 
 Остаточные риски: белт работает от root только в профиле браузера (ops-профиль
 остаётся на nobody), образ тяжёлый (748 МБ) и локально собранный, `qemu-img
-convert` пишет в хостовую ФС, `exploit.run` исполняет присланный моделью скрипт.
+convert` пишет в хостовую ФС. Approved exploit payload исполняет сохранённый
+artifact, но scoped proxy/tunnel по-прежнему не доказывает аудит произвольных
+raw sockets вне своего канала.
 
 ## 3e. Лестница импакта (волна 9)
 

@@ -19,7 +19,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import uuid4
 
-from samurai_ai.domain.execution import ToolExecutionError, ToolValidationError
+from samurai_ai.domain.execution import (
+    ExternalOutcome,
+    FailureClass,
+    ToolExecutionError,
+    ToolValidationError,
+    failure_class_for_exception,
+)
 
 DEFAULT_ALLOWED_EXECUTABLES: frozenset[str] = frozenset({"echo"})
 _READ_CHUNK = 65536
@@ -30,11 +36,13 @@ _STALL_POLL_SECONDS = 1.0
 
 
 class CircuitBreakerOpenError(ToolExecutionError):
-    pass
+    failure_class = FailureClass.TARGET_UNREACHABLE
+    external_outcome = ExternalOutcome.NOT_ATTEMPTED
 
 
 class ProcessNotFoundError(ToolExecutionError):
-    pass
+    failure_class = FailureClass.VALIDATION
+    external_outcome = ExternalOutcome.NOT_ATTEMPTED
 
 
 @dataclass(frozen=True)
@@ -132,7 +140,10 @@ class ProcessManager:
             if eof:
                 stream.close()
         except (BrokenPipeError, ConnectionResetError) as exc:
-            raise ToolExecutionError(f"process {handle_id} stdin is unavailable") from exc
+            raise ToolExecutionError(
+                f"process {handle_id} stdin is unavailable",
+                failure_class=FailureClass.TRANSPORT_UNKNOWN,
+            ) from exc
 
     def collect(self, handle_id: str) -> ProcessResult:
         """The finished result, kept after `wait` so an attach does not re-run."""
@@ -198,7 +209,11 @@ class ProcessManager:
             )
         except OSError as exc:
             self._record_failure()
-            raise ToolExecutionError(f"failed to spawn {arguments[0]!r}: {exc}") from exc
+            raise ToolExecutionError(
+                f"failed to spawn {arguments[0]!r}: {exc}",
+                failure_class=failure_class_for_exception(exc),
+                external_outcome=ExternalOutcome.NOT_ATTEMPTED,
+            ) from exc
         if stdin_data is not None and process.stdin is not None:
             # Bounded payload: the pipe buffer holds it, so feeding it here is
             # deadlock-free and the child sees EOF immediately afterwards.
