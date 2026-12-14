@@ -33,6 +33,7 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from samurai_ai.agents.parser import _extract_json_object
+from samurai_ai.domain.models import ModelTaskKind
 from samurai_ai.domain.scope import ScopeContract
 from samurai_ai.domain.tool_manifest import ToolManifest
 from samurai_ai.execution.http import HttpEgressBroker
@@ -239,9 +240,7 @@ class ModelCandidate:
     def __call__(self, documentation: str) -> str:
         model = self.model_id or self._fallback_model()
         if model is None:
-            raise DraftError(
-                "no model: pass --model or set a default with 'samurai model default'"
-            )
+            raise DraftError("no model: pass --model or set a default with 'samurai model default'")
         response = self.models.complete(
             self.operation_id,
             model,
@@ -249,6 +248,7 @@ class ModelCandidate:
             max_tokens=2000,
             fallbacks=self.fallbacks,
             approval_id=self.approval_id,
+            task_kind=ModelTaskKind.EXTRACTION,
         )
         return response.text
 
@@ -428,9 +428,7 @@ def assess(document: str, candidate: dict[str, Any], *, templates: Path | None) 
         elif not _strings(healthcheck):
             problems.append("provision.healthcheck is empty: readiness cannot be proven")
         elif isinstance(executable, str) and executable in _strings(healthcheck):
-            problems.append(
-                "provision.healthcheck must be the flags only, without the executable"
-            )
+            problems.append("provision.healthcheck must be the flags only, without the executable")
         else:
             for token in _strings(healthcheck):
                 if token in _GENERIC_FLAGS:
@@ -486,9 +484,7 @@ class DraftService:
         self.templates = templates
         self.model_id = model_id
 
-    def draft(
-        self, source: str, output: Path, *, offline: bool = False
-    ) -> Draft:
+    def draft(self, source: str, output: Path, *, offline: bool = False) -> Draft:
         _reject_registry_output(output)
         if self.extractor is None:
             raise DraftError("no candidate extractor configured")

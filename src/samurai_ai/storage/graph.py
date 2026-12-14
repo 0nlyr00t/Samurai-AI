@@ -176,11 +176,17 @@ class GraphRepository:
             ).fetchall()
         return [_node(row) for row in rows]
 
-    def for_task(self, task_id: str) -> list[GraphNode]:
+    def for_task(
+        self, task_id: str, operation_id: str | None = None
+    ) -> list[GraphNode]:
+        query = "SELECT * FROM exploration_nodes WHERE task_id = ?"
+        parameters: tuple[str, ...] = (task_id,)
+        if operation_id is not None:
+            query += " AND operation_id = ?"
+            parameters = (task_id, operation_id)
         with self.database.connect() as connection:
             rows = connection.execute(
-                "SELECT * FROM exploration_nodes WHERE task_id = ? ORDER BY created_at, id",
-                (task_id,),
+                query + " ORDER BY created_at, id", parameters
             ).fetchall()
         return [_node(row) for row in rows]
 
@@ -192,44 +198,66 @@ class GraphRepository:
             ).fetchall()
         return [_node(row) for row in rows]
 
-    def count_intents(self, task_id: str) -> int:
+    def count_intents(self, task_id: str, operation_id: str | None = None) -> int:
         with self.database.connect() as connection:
             row = connection.execute(
-                "SELECT COUNT(*) AS total FROM exploration_nodes WHERE task_id = ? AND kind = ?",
-                (task_id, NodeKind.INTENT.value),
+                "SELECT COUNT(*) AS total FROM exploration_nodes "
+                "WHERE task_id = ? AND kind = ? AND (? IS NULL OR operation_id = ?)",
+                (task_id, NodeKind.INTENT.value, operation_id, operation_id),
             ).fetchone()
         return int(row["total"]) if row else 0
 
-    def count_open_intents(self, task_id: str) -> int:
+    def count_open_intents(self, task_id: str, operation_id: str | None = None) -> int:
         with self.database.connect() as connection:
             placeholders = ", ".join("?" for _ in self._open_states())
             row = connection.execute(
                 f"SELECT COUNT(*) AS total FROM exploration_nodes "
-                f"WHERE task_id = ? AND kind = ? AND state IN ({placeholders})",
-                (task_id, NodeKind.INTENT.value, *self._open_states()),
+                f"WHERE task_id = ? AND kind = ? AND (? IS NULL OR operation_id = ?) "
+                f"AND state IN ({placeholders})",
+                (
+                    task_id,
+                    NodeKind.INTENT.value,
+                    operation_id,
+                    operation_id,
+                    *self._open_states(),
+                ),
             ).fetchone()
         return int(row["total"]) if row else 0
 
-    def active_hints(self, task_id: str) -> list[GraphNode]:
+    def active_hints(
+        self, task_id: str, operation_id: str | None = None
+    ) -> list[GraphNode]:
         with self.database.connect() as connection:
             rows = connection.execute(
                 "SELECT * FROM exploration_nodes "
-                "WHERE task_id = ? AND kind = ? AND state = ? ORDER BY created_at",
-                (task_id, NodeKind.HINT.value, NodeState.ACTIVE.value),
+                "WHERE task_id = ? AND kind = ? AND state = ? "
+                "AND (? IS NULL OR operation_id = ?) ORDER BY created_at",
+                (
+                    task_id,
+                    NodeKind.HINT.value,
+                    NodeState.ACTIVE.value,
+                    operation_id,
+                    operation_id,
+                ),
             ).fetchall()
         return [_node(row) for row in rows]
 
-    def consume_hints(self, task_id: str, now: str) -> int:
+    def consume_hints(
+        self, task_id: str, now: str, operation_id: str | None = None
+    ) -> int:
         with self.database.transaction() as connection:
             cursor = connection.execute(
                 "UPDATE exploration_nodes SET state = ?, updated_at = ? "
-                "WHERE task_id = ? AND kind = ? AND state = ?",
+                "WHERE task_id = ? AND kind = ? AND state = ? "
+                "AND (? IS NULL OR operation_id = ?)",
                 (
                     NodeState.CONSUMED.value,
                     now,
                     task_id,
                     NodeKind.HINT.value,
                     NodeState.ACTIVE.value,
+                    operation_id,
+                    operation_id,
                 ),
             )
             return int(cursor.rowcount or 0)
