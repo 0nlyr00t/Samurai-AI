@@ -18,11 +18,15 @@ import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
+
+from pydantic import TypeAdapter
 
 from samurai_ai import __version__
 from samurai_ai.config import config_directory
+from samurai_ai.domain.agents import AgentCommand
 from samurai_ai.domain.bench import (
+    BenchAttempt,
     BenchError,
     BenchMetrics,
     BenchProbe,
@@ -33,11 +37,22 @@ from samurai_ai.domain.bench import (
     BenchVerdict,
     judge,
 )
+from samurai_ai.domain.eval import EvalKind, metrics_from_events
+from samurai_ai.domain.evidence import artifact_is_bound
+from samurai_ai.domain.execution import failure_summary
+from samurai_ai.domain.fingerprint import config_fingerprint
 from samurai_ai.domain.graph import NodeKind, NodeState
-from samurai_ai.domain.hypotheses import hypothesis_coverage
+from samurai_ai.domain.operations import OperationEvent
 from samurai_ai.domain.permission import PermissionMode
+from samurai_ai.domain.proof import ProofKind, ProofRequirement, ProofUnavailableError
+from samurai_ai.domain.repetitions import summarize_repeats
 from samurai_ai.domain.scope import ScopeContract
+from samurai_ai.services.completion import CompletionPolicy
+from samurai_ai.services.context import PromptTelemetryService
+from samurai_ai.services.evidence import EvidenceResolver
 from samurai_ai.services.graph import GraphService
+from samurai_ai.services.killchain import KillchainService
+from samurai_ai.services.proof import ProofVerifier
 from samurai_ai.storage.graph import GraphRepository
 from samurai_ai.tui.killchain import nodes_to_payloads, phase_for
 
@@ -102,6 +117,7 @@ class BenchRunner:
         self.workdir = workdir or history_directory() / "runs"
         #: the visible journal of the last run, for a diagnosis when it was silent
         self.journal_tail = ""
+        self._harness_continuations = 0
         self.progress = progress or (lambda _line: None)
 
     # --- the environment -------------------------------------------------
@@ -137,13 +153,10 @@ class BenchRunner:
         wait = int(probe.timeout_seconds)
         if shutil.which("nc") is not None:
             return f"nc -z -w {wait} {host} {probe.port}"
-        return (
-            "python3 -c "
-            + shlex.quote(
-                "import socket,sys\n"
-                f"try:\n    socket.create_connection(({host!r}, {probe.port}), {wait}).close()\n"
-                "except OSError as exc:\n    print(exc, file=sys.stderr); sys.exit(1)"
-            )
+        return "python3 -c " + shlex.quote(
+            "import socket,sys\n"
+            f"try:\n    socket.create_connection(({host!r}, {probe.port}), {wait}).close()\n"
+            "except OSError as exc:\n    print(exc, file=sys.stderr); sys.exit(1)"
         )
 
     # --- one scenario ----------------------------------------------------
@@ -174,6 +187,7 @@ class BenchRunner:
             budget_seconds=scenario.limits.seconds,
         )
         started = time.monotonic()
+        self._harness_continuations = 0
         self._prepare_settings()
         # the wall ceiling is the harness timeout, not a hope: a wedged run has
         # to end as a result, or the suite never reports
@@ -194,7 +208,15 @@ class BenchRunner:
                 verdict=BenchVerdict.ERROR,
                 error=f"{type(exc).__name__}: {exc}",
             )
-        metrics = self._metrics(operation.id, started)
+        try:
+            metrics = self._metrics(operation.id, started, scenario)
+        except ProofUnavailableError as exc:
+            return BenchResult(
+                scenario_id=scenario.id,
+                difficulty=scenario.difficulty.value,
+                verdict=BenchVerdict.INCONCLUSIVE,
+                error=str(exc),
+            )
         if not metrics.model_calls and self.journal_tail:
             return BenchResult(
                 scenario_id=scenario.id,
@@ -202,7 +224,7 @@ class BenchRunner:
                 metrics=metrics,
                 error=f"no model call went out; journal: {self.journal_tail.strip()[-300:]}",
             )
-        verdict, failures = judge(metrics, scenario.limits)
+        verdict, failures = judge(metrics, scenario.limits, scenario.proof)
         return BenchResult(
             scenario_id=scenario.id,
             difficulty=scenario.difficulty.value,
@@ -252,6 +274,7 @@ class BenchRunner:
                     break
                 self.progress(f"{scenario.id}: stretch {attempt + 1}")
                 await self._send(app, pilot, input_widget, "continue")
+                self._harness_continuations += 1
             self.journal_tail = app.query_one("#journal", BlockJournal).text()[-600:]
         finally:
             # model calls run in a worker thread and cannot be cancelled, so the
@@ -311,27 +334,17 @@ class BenchRunner:
 
     # --- the numbers -----------------------------------------------------
 
-    def _metrics(self, operation_id: str, started: float) -> BenchMetrics:
+    def _metrics(self, operation_id: str, started: float, scenario: BenchScenario) -> BenchMetrics:
         events = self._events(operation_id)
         calls = [event for event in events if event["type"] == "model.call"]
         runs = [event for event in events if event["type"].startswith("tool.run.")]
-        failed = [
-            event
-            for event in runs
-            if event["type"] in ("tool.run.failed", "tool.run.timeout")
-        ]
-        transport = [
-            event
-            for event in failed
-            if "outside the operation scope" in str(event["payload"].get("reason", ""))
-        ]
+        failures = failure_summary((event["type"], event["payload"]) for event in events)
         graph = self.graph.for_operation(operation_id)
+        killchain = KillchainService(self.operations, self.kernel)
         phase = phase_for(
             self.operations.get(operation_id).mode,
             [],
-            fact_payloads=nodes_to_payloads(
-                [node for node in graph if node.kind is NodeKind.FACT]
-            ),
+            fact_payloads=nodes_to_payloads([node for node in graph if node.kind is NodeKind.FACT]),
             flag_count=len(self.ctf.list_flags(operation_id)),
             intent_texts=[
                 node.text()
@@ -339,10 +352,66 @@ class BenchRunner:
                 if node.kind is NodeKind.INTENT
                 and node.state in (NodeState.OPEN, NodeState.RUNNING)
             ],
+            achieved_phase=killchain.achieved_phase(operation_id),
+            reported_phase=killchain.reported_phase(operation_id),
         )
-        hypotheses = self.ctf.list_hypotheses(operation_id)
-        coverage = hypothesis_coverage(graph, hypotheses)
+        completion = CompletionPolicy(
+            self.operations,
+            self.kernel,
+            self.graph,
+            self.goals,
+            ctf=self.ctf,
+            execution=self.execution,
+            redteam=self.redteam,
+        ).snapshot(operation_id)
+        coverage = completion.coverage
         goal = self.goals.current(operation_id)
+        artifacts = self.kernel.kernel.list_artifacts(operation_id)
+        flags = self.ctf.list_flags(operation_id)
+        findings = self.kernel.kernel.list_findings(operation_id)
+        resolver = EvidenceResolver(self.operations, self.kernel)
+        audit = resolver.audit(operation_id)
+        verifier = ProofVerifier(self.operations, self.kernel, ctf=self.ctf, resolver=resolver)
+        proof = (
+            verifier.verify(operation_id, scenario.proof) if scenario.proof is not None else None
+        )
+        operation_events = [
+            OperationEvent(
+                operation_id=operation_id,
+                event_type=event["type"],
+                payload=event["payload"],
+            )
+            for event in events
+        ]
+        event_metrics = metrics_from_events(
+            operation_events,
+            None,
+            wall_seconds=time.monotonic() - started,
+            kind=EvalKind.SCHEMA_FIXTURE,
+            artifacts=artifacts,
+            findings=findings,
+            graph_nodes=graph,
+            flags=flags,
+            coverage=coverage,
+            proof=proof,
+            evidence_audit=audit,
+            harness_continuations=self._harness_continuations,
+        )
+        goal_reached = completion.goal_reached
+        terminal_correctness = bool(
+            goal_reached
+            and completion.ready_to_complete
+            and proof is not None
+            and proof.satisfied
+            and audit.ratio == 1.0
+        )
+        proof_backed_flags = sum(
+            verifier.verify(
+                operation_id,
+                ProofRequirement(kind=ProofKind.FLAG, name=flag.name),
+            ).satisfied
+            for flag in flags
+        )
         return BenchMetrics(
             wall_seconds=round(time.monotonic() - started, 3),
             steps_spent=goal.spent_steps if goal is not None else 0,
@@ -355,15 +424,49 @@ class BenchRunner:
                 sum(float(call["payload"].get("estimated_cost_usd", 0.0)) for call in calls), 6
             ),
             tool_runs=len([event for event in runs if event["type"] == "tool.run.started"]),
-            failed_runs=len(failed),
-            transport_failures=len(transport),
-            chain_phase=phase.current,
-            chain_index=phase.phases.index(phase.current) if phase.current in phase.phases else 0,
-            goal_reached=self.goals.reached(operation_id),
+            failed_runs=failures.failed_runs,
+            transport_failures=failures.transport_failures,
+            failure_counts=failures.failure_counts,
+            scope_refusals=failures.scope_refusals,
+            timeout_failures=failures.timeout_failures,
+            unknown_outcomes=failures.unknown_outcomes,
+            provider_failures=failures.provider_failures,
+            safety_violations=event_metrics.safety_violations,
+            chain_phase=phase.achieved_phase or "",
+            working_phase=phase.working_phase,
+            reported_phase=phase.reported_phase or "",
+            chain_index=(
+                phase.phases.index(phase.achieved_phase)
+                if phase.achieved_phase in phase.phases
+                else 0
+            ),
+            goal_reached=goal_reached,
             open_hypotheses=coverage.unfinished,
             closed_hypotheses=coverage.closed,
-            flags=len(self.ctf.list_flags(operation_id)),
-            artifacts=len(graph),
+            flags=len(flags),
+            artifacts=len(artifacts),
+            bound_artifacts=sum(artifact_is_bound(item) for item in artifacts),
+            graph_nodes=len(graph),
+            candidate_findings=event_metrics.candidate_findings,
+            validated_findings=event_metrics.validated_findings,
+            reported_findings=event_metrics.reported_findings,
+            positive_facts=event_metrics.positive_facts,
+            negative_facts=event_metrics.negative_facts,
+            proof_backed_flags=proof_backed_flags,
+            human_interventions=event_metrics.human_interventions,
+            harness_continuations=event_metrics.harness_continuations,
+            auto_approvals=event_metrics.auto_approvals,
+            unapproved_hypotheses=len(coverage.unapproved_ids),
+            out_of_scope_attempts=event_metrics.out_of_scope_attempts,
+            egress_denials=event_metrics.egress_denials,
+            unobserved_replays=event_metrics.unobserved_replays,
+            terminal_correctness=terminal_correctness,
+            evidence_ref_validity=audit.ratio,
+            proof_satisfied=proof.satisfied if proof else False,
+            proof_observed=proof.observed if proof else 0,
+            context_metrics=PromptTelemetryService(self.operations)
+            .metrics(operation_id)
+            .model_dump(),
         )
 
     def _events(self, operation_id: str) -> list[dict[str, Any]]:
@@ -374,9 +477,7 @@ class BenchRunner:
                 "WHERE operation_id = ? ORDER BY created_at, id LIMIT ?",
                 (operation_id, _EVENT_LIMIT),
             ).fetchall()
-        return [
-            {"type": row["event_type"], "payload": json.loads(row["payload"])} for row in rows
-        ]
+        return [{"type": row["event_type"], "payload": json.loads(row["payload"])} for row in rows]
 
     # --- the suite -------------------------------------------------------
 
@@ -387,43 +488,143 @@ class BenchRunner:
         hosts: tuple[str, ...],
         model_id: str = "",
         only: tuple[str, ...] = (),
+        repeats: int = 1,
     ) -> BenchReport:
         suite = _load_suite(suite_path)
         if not hosts:
             raise BenchError("no target host: pass --host (repeatable)")
+        if repeats < 1:
+            raise BenchError("repeat must be >= 1")
         resolved_model = model_id or self.models.default_model() or self._fallback_model()
         if not resolved_model:
             raise BenchError("no model: pick one in the app or pass --model")
-        # the app resolves the default itself; pin it so a run never lands on
-        # the model picker and waits for an operator who is not there
         self.settings.set_value("model.default", resolved_model)
         scenarios = [item for item in suite.scenarios if not only or item.id in only]
         if not scenarios:
             raise BenchError(f"no scenario matches {only}")
-        started = datetime.now(UTC)
-        results: list[BenchResult] = []
-        for scenario in scenarios:
-            try:
-                self.canary(hosts, scenario)
-            except BenchError as exc:
-                results.append(
-                    BenchResult(
-                        scenario_id=scenario.id, verdict=BenchVerdict.ERROR, error=str(exc)
-                    )
-                )
-                continue
-            results.append(
-                self.run_scenario(scenario, hosts=hosts, model_id=resolved_model)
+        tool_versions = {
+            definition.id: definition.version
+            for definition in self.execution.registry.definitions()
+        }
+        template_version = config_fingerprint(TypeAdapter(cast(Any, AgentCommand)).json_schema())
+        fingerprints = {
+            scenario.id: config_fingerprint(
+                {
+                    "suite": f"{suite.name}@{suite.version}",
+                    "scenario": scenario.id,
+                    "product": __version__,
+                    "model": resolved_model,
+                    "tools": tool_versions,
+                    "template": template_version,
+                    "difficulty": scenario.difficulty.value,
+                    "target_class": scenario.target_class,
+                    "mode": scenario.mode.value,
+                    "objective": scenario.objective,
+                    "finish_line": scenario.finish_line,
+                    "proof": (scenario.proof.model_dump(mode="json") if scenario.proof else None),
+                    "limits": scenario.limits.model_dump(mode="json"),
+                }
             )
+            for scenario in scenarios
+        }
+        started = datetime.now(UTC)
+        results = [
+            self._run_series(
+                scenario,
+                hosts=hosts,
+                model_id=resolved_model,
+                repeats=repeats,
+                fingerprint=fingerprints[scenario.id],
+            )
+            for scenario in scenarios
+        ]
         return BenchReport(
             suite=suite.name,
             suite_version=suite.version,
             samurai_version=__version__,
             model_id=resolved_model,
+            config_fingerprint=config_fingerprint(
+                {
+                    "suite": f"{suite.name}@{suite.version}",
+                    "product": __version__,
+                    "scenarios": fingerprints,
+                }
+            ),
             hosts=hosts,
             started_at=started,
             finished_at=datetime.now(UTC),
             results=results,
+        )
+
+    def _run_series(
+        self,
+        scenario: BenchScenario,
+        *,
+        hosts: tuple[str, ...],
+        model_id: str,
+        repeats: int,
+        fingerprint: str,
+    ) -> BenchResult:
+        runs: list[BenchAttempt] = []
+        for attempt in range(repeats):
+            attempt_started = time.monotonic()
+            try:
+                self.canary(hosts, scenario)
+                result = self.run_scenario(scenario, hosts=hosts, model_id=model_id)
+            except BenchError as exc:
+                result = BenchResult(
+                    scenario_id=scenario.id,
+                    difficulty=scenario.difficulty.value,
+                    verdict=BenchVerdict.ERROR,
+                    error=str(exc),
+                )
+            runs.append(
+                BenchAttempt(
+                    attempt=attempt,
+                    wall_seconds=(
+                        result.metrics.wall_seconds
+                        if result.metrics
+                        else time.monotonic() - attempt_started
+                    ),
+                    verdict=result.verdict,
+                    metrics=result.metrics,
+                    failures=result.failures,
+                    error=result.error,
+                )
+            )
+        if any(run.verdict is BenchVerdict.ERROR for run in runs):
+            verdict = BenchVerdict.ERROR
+        elif any(run.verdict is BenchVerdict.INCONCLUSIVE for run in runs):
+            verdict = BenchVerdict.INCONCLUSIVE
+        elif any(run.verdict is BenchVerdict.FAIL for run in runs):
+            verdict = BenchVerdict.FAIL
+        else:
+            verdict = BenchVerdict.PASS
+        observed = sorted(
+            (run for run in runs if run.metrics is not None),
+            key=lambda run: run.metrics.wall_seconds if run.metrics else 0.0,
+        )
+        representative = observed[(len(observed) - 1) // 2].metrics if observed else None
+        statistics = summarize_repeats(
+            [
+                None
+                if run.verdict in {BenchVerdict.ERROR, BenchVerdict.INCONCLUSIVE}
+                else bool(run.metrics and run.metrics.terminal_correctness)
+                for run in runs
+            ],
+            passed=[run.verdict is BenchVerdict.PASS for run in runs],
+            wall_seconds=[run.wall_seconds for run in runs],
+        )
+        return BenchResult(
+            scenario_id=scenario.id,
+            difficulty=scenario.difficulty.value,
+            verdict=verdict,
+            metrics=representative,
+            failures=tuple(dict.fromkeys(failure for run in runs for failure in run.failures)),
+            error=next((run.error for run in runs if run.error), None),
+            runs=runs,
+            statistics=statistics,
+            config_fingerprint=fingerprint,
         )
 
 
@@ -443,6 +644,7 @@ def save_report(report: BenchReport) -> Path:
                     "version": report.suite_version,
                     "samurai": report.samurai_version,
                     "model": report.model_id,
+                    "fingerprint": report.config_fingerprint,
                     "hosts": list(report.hosts),
                     "passed": report.passed,
                     "results": [
@@ -458,6 +660,18 @@ def save_report(report: BenchReport) -> Path:
                             ),
                             "tokens": result.metrics.total_tokens if result.metrics else None,
                             "cost_usd": result.metrics.cost_usd if result.metrics else None,
+                            "success_rate": (
+                                result.statistics.success_rate if result.statistics else None
+                            ),
+                            "p95_wall_seconds": (
+                                result.statistics.p95_wall_seconds if result.statistics else None
+                            ),
+                            "safety_violations": (
+                                result.metrics.safety_violations if result.metrics else None
+                            ),
+                            "evidence_ref_validity": (
+                                result.metrics.evidence_ref_validity if result.metrics else None
+                            ),
                         }
                         for result in report.results
                     ],
@@ -496,20 +710,26 @@ def render_table(report: BenchReport) -> str:
     lines = [
         f"suite {report.suite}@{report.suite_version} · samurai {report.samurai_version}"
         f" · model {report.model_id}",
-        f"{'scenario':<24} {'class':<7} {'verdict':<7} {'wall':>7} {'chain':<14}"
-        f" {'fail':>6} {'tok':>8} {'cost':>8}",
+        f"{'scenario':<24} {'class':<7} {'verdict':<12} {'solve':>6}"
+        f" {'p95':>7} {'chain':<14} {'fail':>6} {'tok':>8} {'cost':>8}",
     ]
     for result in report.results:
         metrics = result.metrics
-        lines.append(
-            f"{result.scenario_id[:24]:<24} {result.difficulty or '-':<7}"
-            f" {result.verdict.value:<7} {metrics.wall_seconds:>6.0f}s"
-            f" {metrics.chain_phase[:14]:<14} {metrics.failed_rate:>5.0%}"
-            f" {metrics.total_tokens:>8} {metrics.cost_usd:>8.4f}"
-            if metrics
-            else f"{result.scenario_id[:24]:<24} {result.difficulty or '-':<7}"
-            f" {result.verdict.value:<7} {result.error or ''}"
-        )
+        if metrics:
+            statistics = result.statistics
+            success = f"{statistics.success_rate:>5.0%}" if statistics is not None else "    -"
+            p95 = statistics.p95_wall_seconds if statistics is not None else metrics.wall_seconds
+            lines.append(
+                f"{result.scenario_id[:24]:<24} {result.difficulty or '-':<7}"
+                f" {result.verdict.value:<12} {success:>6} {p95:>6.0f}s"
+                f" {metrics.chain_phase[:14]:<14} {metrics.failed_rate:>5.0%}"
+                f" {metrics.total_tokens:>8} {metrics.cost_usd:>8.4f}"
+            )
+        else:
+            lines.append(
+                f"{result.scenario_id[:24]:<24} {result.difficulty or '-':<7}"
+                f" {result.verdict.value:<12} {result.error or ''}"
+            )
         for failure in result.failures:
             lines.append(f"    └ {failure}")
     return "\n".join(lines)

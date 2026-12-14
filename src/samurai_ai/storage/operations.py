@@ -117,8 +117,18 @@ class OperationRepository:
             self._append_event(connection, event)
 
     def append_event(self, event: OperationEvent) -> None:
+        self.append_events((event,))
+
+    def append_events(self, events: tuple[OperationEvent, ...]) -> None:
+        """Append a related journal group atomically."""
+        if not events:
+            return
+        operation_ids = {event.operation_id for event in events}
+        if len(operation_ids) != 1:
+            raise ValueError("an atomic event group must belong to one operation")
         with self.database.transaction() as connection:
-            self._append_event(connection, event)
+            for event in events:
+                self._append_event(connection, event)
 
     def events(self, operation_id: str) -> list[OperationEvent]:
         with self.database.connect() as connection:

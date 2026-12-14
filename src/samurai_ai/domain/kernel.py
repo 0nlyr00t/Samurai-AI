@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from datetime import UTC, datetime
 from enum import StrEnum
+from typing import Any
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -259,6 +260,9 @@ class Artifact(BaseModel):
     created_by: str = "system"
     #: the tool run that wrote this evidence; unset for operator/system records
     source_run_id: str | None = None
+    #: Adapter-owned provenance (for example compiler/image/source hashes).
+    #: Values describe this immutable payload; they are not authorization input.
+    metadata: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
 
@@ -290,7 +294,13 @@ class Finding(BaseModel):
         self._touch()
 
     def attach_evidence(self, artifact_id: str) -> None:
-        if self.status not in (FindingStatus.CANDIDATE, FindingStatus.VALIDATING):
+        if self.status not in (
+            FindingStatus.CANDIDATE,
+            FindingStatus.VALIDATING,
+            FindingStatus.VALIDATED,
+            FindingStatus.REPORTED,
+            FindingStatus.FIXED,
+        ):
             raise FindingStateError(
                 f"finding {self.id} cannot accept evidence in {self.status.value}"
             )

@@ -915,7 +915,6 @@ DROP TRIGGER IF EXISTS custom_playbooks_no_delete;
 """
 
 
-
 _MIGRATION_32 = """
 -- per-step resume points for an interrupted agent run
 CREATE TABLE IF NOT EXISTS run_checkpoints (
@@ -1010,6 +1009,513 @@ SET context_limit = 1000000
 WHERE context_limit = 32768 AND provider_id != 'ollama';
 """
 
+_MIGRATION_36 = """
+ALTER TABLE traffic_pairs ADD COLUMN source_run_id TEXT;
+ALTER TABLE finding_retests ADD COLUMN verification_refs TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE finding_retests ADD COLUMN control_refs TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE finding_retests ADD COLUMN cleanup_refs TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE finding_retests ADD COLUMN proof_status TEXT NOT NULL DEFAULT 'legacy_unverified';
+ALTER TABLE finding_retests ADD COLUMN override_reason TEXT NOT NULL DEFAULT '';
+"""
+
+
+_MIGRATION_37 = """
+CREATE TABLE IF NOT EXISTS observations (
+    id TEXT PRIMARY KEY,
+    operation_id TEXT NOT NULL REFERENCES operations(id) ON DELETE CASCADE,
+    task_id TEXT,
+    intent_id TEXT,
+    run_id TEXT NOT NULL REFERENCES tool_runs(id),
+    tool_id TEXT NOT NULL,
+    tool_version INTEGER NOT NULL,
+    asset_refs TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    value TEXT NOT NULL,
+    confidence REAL NOT NULL CHECK(confidence >= 0 AND confidence <= 1),
+    raw_artifact_id TEXT REFERENCES artifacts(id),
+    artifact_ids TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    duplicate_of TEXT REFERENCES observations(id),
+    created_at TEXT NOT NULL,
+    parser_version TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS observations_operation_created
+ON observations(operation_id, created_at, id);
+
+CREATE INDEX IF NOT EXISTS observations_operation_fingerprint
+ON observations(operation_id, fingerprint);
+
+CREATE INDEX IF NOT EXISTS observations_task_intent
+ON observations(task_id, intent_id);
+
+CREATE TRIGGER IF NOT EXISTS observations_no_update
+BEFORE UPDATE ON observations
+BEGIN
+    SELECT RAISE(ABORT, 'observations are append-only');
+END;
+
+CREATE TRIGGER IF NOT EXISTS observations_no_delete
+BEFORE DELETE ON observations
+BEGIN
+    SELECT RAISE(ABORT, 'observations are append-only');
+END;
+"""
+
+
+_MIGRATION_38 = """
+CREATE TABLE IF NOT EXISTS surface_nodes (
+    id TEXT PRIMARY KEY,
+    operation_id TEXT NOT NULL REFERENCES operations(id) ON DELETE CASCADE,
+    stable_key TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    data TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(operation_id, stable_key)
+);
+
+CREATE INDEX IF NOT EXISTS surface_nodes_operation_kind
+ON surface_nodes(operation_id, kind, status, id);
+
+CREATE TABLE IF NOT EXISTS surface_node_revisions (
+    node_id TEXT NOT NULL REFERENCES surface_nodes(id) ON DELETE CASCADE,
+    revision INTEGER NOT NULL,
+    data TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(node_id, revision)
+);
+
+CREATE TRIGGER IF NOT EXISTS surface_node_revisions_no_update
+BEFORE UPDATE ON surface_node_revisions
+BEGIN
+    SELECT RAISE(ABORT, 'surface node revisions are append-only');
+END;
+
+CREATE TRIGGER IF NOT EXISTS surface_node_revisions_no_delete
+BEFORE DELETE ON surface_node_revisions
+BEGIN
+    SELECT RAISE(ABORT, 'surface node revisions are append-only');
+END;
+
+CREATE TABLE IF NOT EXISTS surface_edges (
+    id TEXT PRIMARY KEY,
+    operation_id TEXT NOT NULL REFERENCES operations(id) ON DELETE CASCADE,
+    stable_key TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    data TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(operation_id, stable_key)
+);
+
+CREATE INDEX IF NOT EXISTS surface_edges_operation_kind
+ON surface_edges(operation_id, kind, status, id);
+
+CREATE INDEX IF NOT EXISTS surface_edges_endpoints
+ON surface_edges(operation_id, stable_key);
+
+CREATE TABLE IF NOT EXISTS surface_edge_revisions (
+    edge_id TEXT NOT NULL REFERENCES surface_edges(id) ON DELETE CASCADE,
+    revision INTEGER NOT NULL,
+    data TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(edge_id, revision)
+);
+
+CREATE TRIGGER IF NOT EXISTS surface_edge_revisions_no_update
+BEFORE UPDATE ON surface_edge_revisions
+BEGIN
+    SELECT RAISE(ABORT, 'surface edge revisions are append-only');
+END;
+
+CREATE TRIGGER IF NOT EXISTS surface_edge_revisions_no_delete
+BEFORE DELETE ON surface_edge_revisions
+BEGIN
+    SELECT RAISE(ABORT, 'surface edge revisions are append-only');
+END;
+
+CREATE TABLE IF NOT EXISTS surface_invalidations (
+    operation_id TEXT NOT NULL REFERENCES operations(id) ON DELETE CASCADE,
+    source_id TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY(operation_id, source_id)
+);
+"""
+
+
+_MIGRATION_39 = """
+CREATE TABLE IF NOT EXISTS web_sessions (
+    id TEXT PRIMARY KEY,
+    operation_id TEXT NOT NULL REFERENCES operations(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    status TEXT NOT NULL,
+    data TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS web_sessions_operation_name
+ON web_sessions(operation_id, name, status, id);
+"""
+
+
+_MIGRATION_40 = """
+CREATE TABLE IF NOT EXISTS research_requests (
+    id TEXT PRIMARY KEY,
+    operation_id TEXT NOT NULL REFERENCES operations(id) ON DELETE CASCADE,
+    observation_id TEXT NOT NULL REFERENCES observations(id) ON DELETE CASCADE,
+    fingerprint TEXT NOT NULL,
+    product TEXT NOT NULL,
+    version TEXT NOT NULL,
+    confidence REAL NOT NULL,
+    asset_refs TEXT NOT NULL,
+    status TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(operation_id, fingerprint)
+);
+
+CREATE INDEX IF NOT EXISTS research_requests_operation_status
+ON research_requests(operation_id, status, created_at, id);
+
+CREATE TABLE IF NOT EXISTS research_cache (
+    operation_id TEXT NOT NULL REFERENCES operations(id) ON DELETE CASCADE,
+    fingerprint TEXT NOT NULL,
+    source TEXT NOT NULL,
+    response_json TEXT NOT NULL,
+    retrieved_at TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    PRIMARY KEY(operation_id, fingerprint, source)
+);
+"""
+
+
+_MIGRATION_41 = """
+CREATE TABLE IF NOT EXISTS model_budget_reservations (
+    id TEXT PRIMARY KEY,
+    operation_id TEXT NOT NULL REFERENCES operations(id) ON DELETE CASCADE,
+    model_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    reserved_calls INTEGER NOT NULL,
+    reserved_tokens INTEGER NOT NULL,
+    reserved_cost_usd REAL NOT NULL,
+    actual_calls INTEGER NOT NULL DEFAULT 0,
+    actual_tokens INTEGER NOT NULL DEFAULT 0,
+    actual_cost_usd REAL NOT NULL DEFAULT 0,
+    external_outcome TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    finished_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS model_budget_reservations_operation_status
+ON model_budget_reservations(operation_id, status, created_at, id);
+"""
+
+
+_MIGRATION_42 = """
+CREATE TABLE IF NOT EXISTS fuzz_campaigns (
+    id TEXT PRIMARY KEY,
+    operation_id TEXT NOT NULL REFERENCES operations(id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    data TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS fuzz_campaigns_operation_status
+ON fuzz_campaigns(operation_id, status, created_at, id);
+
+CREATE TABLE IF NOT EXISTS fuzz_requests (
+    id TEXT PRIMARY KEY,
+    campaign_id TEXT NOT NULL REFERENCES fuzz_campaigns(id) ON DELETE CASCADE,
+    operation_id TEXT NOT NULL REFERENCES operations(id) ON DELETE CASCADE,
+    ordinal INTEGER NOT NULL,
+    fingerprint TEXT NOT NULL,
+    status TEXT NOT NULL,
+    data TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    run_id TEXT REFERENCES tool_runs(id),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(campaign_id, fingerprint),
+    UNIQUE(campaign_id, ordinal)
+);
+
+CREATE INDEX IF NOT EXISTS fuzz_requests_campaign_status
+ON fuzz_requests(campaign_id, status, ordinal, id);
+
+CREATE INDEX IF NOT EXISTS fuzz_requests_operation_run
+ON fuzz_requests(operation_id, run_id);
+"""
+
+
+_MIGRATION_43 = """
+CREATE TABLE IF NOT EXISTS binary_fuzz_jobs (
+    id TEXT PRIMARY KEY,
+    operation_id TEXT NOT NULL REFERENCES operations(id) ON DELETE CASCADE,
+    build_artifact_id TEXT NOT NULL,
+    build_sha256 TEXT NOT NULL,
+    engine TEXT NOT NULL,
+    status TEXT NOT NULL,
+    data TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS binary_fuzz_jobs_operation_build
+ON binary_fuzz_jobs(operation_id, build_sha256, created_at, id);
+
+CREATE TABLE IF NOT EXISTS binary_fuzz_crashes (
+    id TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL REFERENCES binary_fuzz_jobs(id) ON DELETE CASCADE,
+    operation_id TEXT NOT NULL REFERENCES operations(id) ON DELETE CASCADE,
+    build_sha256 TEXT NOT NULL,
+    raw_artifact_id TEXT NOT NULL,
+    group_fingerprint TEXT NOT NULL,
+    status TEXT NOT NULL,
+    duplicate_of TEXT,
+    data TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(job_id, raw_artifact_id)
+);
+
+CREATE INDEX IF NOT EXISTS binary_fuzz_crashes_job_group
+ON binary_fuzz_crashes(job_id, group_fingerprint, created_at, id);
+
+CREATE INDEX IF NOT EXISTS binary_fuzz_crashes_operation_status
+ON binary_fuzz_crashes(operation_id, status, created_at, id);
+"""
+
+
+_MIGRATION_44 = """
+CREATE TABLE IF NOT EXISTS telemetry_plans (
+    id TEXT PRIMARY KEY,
+    operation_id TEXT NOT NULL REFERENCES operations(id) ON DELETE CASCADE,
+    step_id TEXT NOT NULL REFERENCES attack_steps(id) ON DELETE CASCADE,
+    attack_run_id TEXT NOT NULL,
+    data TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS telemetry_plans_operation_step
+ON telemetry_plans(operation_id, step_id, created_at, id);
+
+CREATE TRIGGER IF NOT EXISTS telemetry_plans_no_update
+BEFORE UPDATE ON telemetry_plans
+BEGIN
+    SELECT RAISE(ABORT, 'telemetry plans are immutable');
+END;
+
+CREATE TRIGGER IF NOT EXISTS telemetry_plans_no_delete
+BEFORE DELETE ON telemetry_plans
+BEGIN
+    SELECT RAISE(ABORT, 'telemetry plans are immutable');
+END;
+
+CREATE TABLE IF NOT EXISTS telemetry_imports (
+    id TEXT PRIMARY KEY,
+    operation_id TEXT NOT NULL REFERENCES operations(id) ON DELETE CASCADE,
+    plan_id TEXT NOT NULL REFERENCES telemetry_plans(id) ON DELETE CASCADE,
+    source_artifact_id TEXT NOT NULL,
+    source_sha256 TEXT NOT NULL,
+    event_set_sha256 TEXT NOT NULL,
+    parser_version TEXT NOT NULL,
+    data TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(plan_id, event_set_sha256, parser_version)
+);
+
+CREATE INDEX IF NOT EXISTS telemetry_imports_operation_plan
+ON telemetry_imports(operation_id, plan_id, created_at, id);
+
+CREATE TRIGGER IF NOT EXISTS telemetry_imports_no_update
+BEFORE UPDATE ON telemetry_imports
+BEGIN
+    SELECT RAISE(ABORT, 'telemetry imports are immutable');
+END;
+
+CREATE TRIGGER IF NOT EXISTS telemetry_imports_no_delete
+BEFORE DELETE ON telemetry_imports
+BEGIN
+    SELECT RAISE(ABORT, 'telemetry imports are immutable');
+END;
+
+CREATE TABLE IF NOT EXISTS telemetry_source_aliases (
+    id TEXT PRIMARY KEY,
+    operation_id TEXT NOT NULL REFERENCES operations(id) ON DELETE CASCADE,
+    plan_id TEXT NOT NULL REFERENCES telemetry_plans(id) ON DELETE CASCADE,
+    import_id TEXT NOT NULL REFERENCES telemetry_imports(id) ON DELETE CASCADE,
+    source_artifact_id TEXT NOT NULL,
+    source_sha256 TEXT NOT NULL,
+    event_set_sha256 TEXT NOT NULL,
+    parser_version TEXT NOT NULL,
+    data TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(plan_id, import_id, source_artifact_id)
+);
+
+CREATE INDEX IF NOT EXISTS telemetry_aliases_operation_import
+ON telemetry_source_aliases(operation_id, import_id, created_at, id);
+
+CREATE TRIGGER IF NOT EXISTS telemetry_aliases_no_update
+BEFORE UPDATE ON telemetry_source_aliases
+BEGIN
+    SELECT RAISE(ABORT, 'telemetry source aliases are immutable');
+END;
+
+CREATE TRIGGER IF NOT EXISTS telemetry_aliases_no_delete
+BEFORE DELETE ON telemetry_source_aliases
+BEGIN
+    SELECT RAISE(ABORT, 'telemetry source aliases are immutable');
+END;
+
+CREATE TABLE IF NOT EXISTS telemetry_outcomes (
+    id TEXT PRIMARY KEY,
+    operation_id TEXT NOT NULL REFERENCES operations(id) ON DELETE CASCADE,
+    plan_id TEXT NOT NULL REFERENCES telemetry_plans(id) ON DELETE CASCADE,
+    import_id TEXT NOT NULL REFERENCES telemetry_imports(id) ON DELETE CASCADE,
+    step_id TEXT NOT NULL REFERENCES attack_steps(id) ON DELETE CASCADE,
+    attack_run_id TEXT NOT NULL,
+    verdict TEXT NOT NULL,
+    result_artifact_id TEXT NOT NULL,
+    data TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(plan_id, import_id)
+);
+
+CREATE INDEX IF NOT EXISTS telemetry_outcomes_operation_step
+ON telemetry_outcomes(operation_id, step_id, created_at, id);
+
+CREATE TRIGGER IF NOT EXISTS telemetry_outcomes_no_update
+BEFORE UPDATE ON telemetry_outcomes
+BEGIN
+    SELECT RAISE(ABORT, 'telemetry outcomes are immutable');
+END;
+
+CREATE TRIGGER IF NOT EXISTS telemetry_outcomes_no_delete
+BEFORE DELETE ON telemetry_outcomes
+BEGIN
+    SELECT RAISE(ABORT, 'telemetry outcomes are immutable');
+END;
+"""
+
+
+_MIGRATION_45 = """
+ALTER TABLE finding_retests
+ADD COLUMN cleanup_verification_refs TEXT NOT NULL DEFAULT '[]';
+
+CREATE TABLE IF NOT EXISTS vault_redaction_history (
+    id TEXT PRIMARY KEY,
+    operation_id TEXT REFERENCES operations(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    ciphertext BLOB NOT NULL,
+    nonce BLOB NOT NULL,
+    data TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    created_by TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS report_documents (
+    id TEXT PRIMARY KEY,
+    operation_id TEXT NOT NULL REFERENCES operations(id) ON DELETE CASCADE,
+    sha256 TEXT NOT NULL UNIQUE,
+    evidence_fingerprint TEXT NOT NULL,
+    scope_fingerprint TEXT NOT NULL,
+    redaction_fingerprint TEXT NOT NULL,
+    data TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS report_documents_operation
+ON report_documents(operation_id, created_at, id);
+
+CREATE TABLE IF NOT EXISTS report_signoffs (
+    id TEXT PRIMARY KEY,
+    operation_id TEXT NOT NULL REFERENCES operations(id) ON DELETE CASCADE,
+    document_id TEXT NOT NULL REFERENCES report_documents(id) ON DELETE CASCADE,
+    document_sha256 TEXT NOT NULL,
+    evidence_fingerprint TEXT NOT NULL,
+    scope_fingerprint TEXT NOT NULL,
+    redaction_fingerprint TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    data TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(document_id, document_sha256, actor)
+);
+CREATE INDEX IF NOT EXISTS report_signoffs_document
+ON report_signoffs(document_id, created_at, id);
+
+CREATE TABLE IF NOT EXISTS report_exports (
+    id TEXT PRIMARY KEY,
+    operation_id TEXT NOT NULL REFERENCES operations(id) ON DELETE CASCADE,
+    document_id TEXT NOT NULL REFERENCES report_documents(id) ON DELETE CASCADE,
+    manifest_sha256 TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    data TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(document_id, manifest_sha256)
+);
+
+CREATE TABLE IF NOT EXISTS report_request_templates (
+    operation_id TEXT NOT NULL REFERENCES operations(id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL,
+    source_run_id TEXT NOT NULL REFERENCES tool_runs(id) ON DELETE CASCADE,
+    template_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    data TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(operation_id, source_run_id, template_id, version)
+);
+CREATE INDEX IF NOT EXISTS report_templates_lookup
+ON report_request_templates(operation_id, session_id, template_id, version);
+
+CREATE TABLE IF NOT EXISTS report_verification_plans (
+    operation_id TEXT NOT NULL REFERENCES operations(id) ON DELETE CASCADE,
+    plan_fingerprint TEXT NOT NULL,
+    verification_id TEXT NOT NULL,
+    data TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(operation_id, plan_fingerprint)
+);
+
+CREATE TRIGGER IF NOT EXISTS report_documents_no_update
+BEFORE UPDATE ON report_documents BEGIN SELECT RAISE(ABORT, 'report documents are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS report_documents_no_delete
+BEFORE DELETE ON report_documents BEGIN SELECT RAISE(ABORT, 'report documents are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS report_signoffs_no_update
+BEFORE UPDATE ON report_signoffs BEGIN SELECT RAISE(ABORT, 'report signoffs are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS report_signoffs_no_delete
+BEFORE DELETE ON report_signoffs BEGIN SELECT RAISE(ABORT, 'report signoffs are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS report_exports_no_update
+BEFORE UPDATE ON report_exports BEGIN SELECT RAISE(ABORT, 'report exports are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS report_exports_no_delete
+BEFORE DELETE ON report_exports BEGIN SELECT RAISE(ABORT, 'report exports are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS report_templates_no_update
+BEFORE UPDATE ON report_request_templates
+BEGIN SELECT RAISE(ABORT, 'request templates are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS report_templates_no_delete
+BEFORE DELETE ON report_request_templates
+BEGIN SELECT RAISE(ABORT, 'request templates are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS report_plans_no_update
+BEFORE UPDATE ON report_verification_plans
+BEGIN SELECT RAISE(ABORT, 'verification plans are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS report_plans_no_delete
+BEFORE DELETE ON report_verification_plans
+BEGIN SELECT RAISE(ABORT, 'verification plans are immutable'); END;
+"""
+
 
 _MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, _MIGRATION_1),
@@ -1047,6 +1553,16 @@ _MIGRATIONS: tuple[tuple[int, str], ...] = (
     (33, _MIGRATION_33),
     (34, _MIGRATION_34),
     (35, _MIGRATION_35),
+    (36, _MIGRATION_36),
+    (37, _MIGRATION_37),
+    (38, _MIGRATION_38),
+    (39, _MIGRATION_39),
+    (40, _MIGRATION_40),
+    (41, _MIGRATION_41),
+    (42, _MIGRATION_42),
+    (43, _MIGRATION_43),
+    (44, _MIGRATION_44),
+    (45, _MIGRATION_45),
 )
 
 
@@ -1074,9 +1590,7 @@ class Database:
         The copy is written beside the database (not into the data directory)
         so a restore is a plain file rename by the operator.
         """
-        destination = self.path.with_name(
-            f"{self.path.name}.pre-v{target_version}.bak"
-        )
+        destination = self.path.with_name(f"{self.path.name}.pre-v{target_version}.bak")
         return self.backup(destination)
 
     def initialize(self) -> None:
@@ -1096,9 +1610,7 @@ class Database:
                 for row in connection.execute("SELECT version FROM schema_migrations")
             }
             pending = [
-                (version, script)
-                for version, script in _MIGRATIONS
-                if version not in applied
+                (version, script) for version, script in _MIGRATIONS if version not in applied
             ]
             if not pending:
                 return
@@ -1108,9 +1620,7 @@ class Database:
                 self._apply_migration(connection, version, script)
 
     @staticmethod
-    def _apply_migration(
-        connection: sqlite3.Connection, version: int, script: str
-    ) -> None:
+    def _apply_migration(connection: sqlite3.Connection, version: int, script: str) -> None:
         """Run one migration and record it in the same transaction.
 
         ``executescript`` implicitly commits a pending transaction, so the
