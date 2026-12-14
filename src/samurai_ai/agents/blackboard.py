@@ -8,9 +8,10 @@ own ``run.<run_id>.*`` namespace and never other runs' namespaces.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 
 from samurai_ai.domain.execution import SecretRedactor
+from samurai_ai.domain.observations import Observation
 from samurai_ai.domain.operations import OperationEvent
 
 SHARED_PREFIX = "shared."
@@ -29,11 +30,20 @@ def validate_note_key(key: str) -> str:
 
 
 class Blackboard:
-    def __init__(self, notes: dict[str, str] | None = None) -> None:
+    def __init__(
+        self,
+        notes: dict[str, str] | None = None,
+        observations: Sequence[Observation] = (),
+    ) -> None:
         self._notes = notes or {}
+        self._observations = tuple(observations)
 
     @classmethod
-    def from_events(cls, events: Iterable[OperationEvent]) -> Blackboard:
+    def from_events(
+        cls,
+        events: Iterable[OperationEvent],
+        observations: Sequence[Observation] = (),
+    ) -> Blackboard:
         notes: dict[str, str] = {}
         for event in events:
             if event.event_type != "agent.note":
@@ -42,15 +52,18 @@ class Blackboard:
             value = event.payload.get("value")
             if isinstance(key, str) and isinstance(value, str):
                 notes[key] = value
-        return cls(notes)
+        return cls(notes, observations)
 
     def visible_for(self, run_id: str) -> dict[str, str]:
         prefix = f"{RUN_PREFIX}{run_id}."
-        return {
+        visible = {
             key: value
             for key, value in sorted(self._notes.items())
             if key.startswith(SHARED_PREFIX) or key.startswith(prefix)
         }
+        for observation in self._observations:
+            visible[f"shared.observation.{observation.id}"] = observation.value
+        return visible
 
     def get(self, key: str, run_id: str) -> str | None:
         return self.visible_for(run_id).get(key)
