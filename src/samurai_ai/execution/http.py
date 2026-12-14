@@ -24,7 +24,14 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from email.message import Message
 
-from samurai_ai.domain.execution import ToolExecutionError, ToolScopeError, ToolValidationError
+from samurai_ai.domain.execution import (
+    ExternalOutcome,
+    FailureClass,
+    ToolExecutionError,
+    ToolScopeError,
+    ToolValidationError,
+    failure_class_for_exception,
+)
 from samurai_ai.domain.scope import ScopeContract, ScopeDecisionReason
 
 
@@ -36,7 +43,19 @@ class ProviderStreamError(ToolExecutionError):
         self.body = body
         #: the raw Retry-After header, when the server sent one
         self.retry_after = retry_after
-        super().__init__(f"streamed request answered HTTP {status}")
+        super().__init__(
+            f"streamed request answered HTTP {status}",
+            failure_class=(
+                FailureClass.AUTH
+                if status in (401, 407)
+                else FailureClass.RATE_LIMIT
+                if status == 429
+                else FailureClass.WAF
+                if status == 403
+                else FailureClass.PROVIDER
+            ),
+            external_outcome=ExternalOutcome.OBSERVED,
+        )
 
 
 MAX_REDIRECTS = 3
@@ -51,11 +70,33 @@ def default_resolver(hostname: str) -> list[str]:
     try:
         infos = socket.getaddrinfo(hostname, None)
     except socket.gaierror as exc:
-        raise ToolExecutionError(f"DNS resolution failed for {hostname}: {exc}") from exc
+        raise ToolExecutionError(
+            f"DNS resolution failed for {hostname}: {exc}",
+            failure_class=FailureClass.DNS,
+            external_outcome=ExternalOutcome.NOT_ATTEMPTED,
+        ) from exc
     addresses = sorted({str(info[4][0]) for info in infos})
     if not addresses:
-        raise ToolExecutionError(f"DNS resolution returned no addresses for {hostname}")
+        raise ToolExecutionError(
+            f"DNS resolution returned no addresses for {hostname}",
+            failure_class=FailureClass.DNS,
+            external_outcome=ExternalOutcome.NOT_ATTEMPTED,
+        )
     return addresses
+
+
+@dataclass(frozen=True)
+class HttpObservedResponse:
+    """One redirect/final response observed by a governed consumer."""
+
+    method: str
+    url: str
+    request_body: bytes
+    status: int
+    reason: str
+    headers: tuple[tuple[str, str], ...]
+    body: bytes
+    truncated: bool
 
 
 @dataclass(frozen=True)
@@ -68,6 +109,7 @@ class HttpResponse:
     redirects: tuple[str, ...]
     #: the raw Retry-After header (a rate limit says when to come back)
     retry_after: str = ""
+    headers: tuple[tuple[str, str], ...] = ()
 
 
 class _PinnedHTTPConnection(http.client.HTTPConnection):
@@ -110,8 +152,38 @@ def _dial_pinned(addresses: list[str], port: int, timeout: float) -> socket.sock
             return socket.create_connection((address, port), timeout=timeout)
         except OSError as exc:
             last_error = exc
+    failure_class = (
+        failure_class_for_exception(last_error)
+        if last_error is not None
+        else FailureClass.TARGET_UNREACHABLE
+    )
+    if failure_class is FailureClass.INTERNAL:
+        failure_class = FailureClass.TARGET_UNREACHABLE
     raise ToolExecutionError(
-        f"connect failed for all pinned addresses {addresses}: {last_error}"
+        f"connect failed for all pinned addresses {addresses}: {last_error}",
+        failure_class=failure_class,
+        external_outcome=ExternalOutcome.NOT_ATTEMPTED,
+    )
+
+
+def _http_request_failure(
+    url: str, error: OSError | http.client.HTTPException
+) -> ToolExecutionError:
+    failure_class = (
+        FailureClass.PARSER
+        if isinstance(error, http.client.HTTPException)
+        else failure_class_for_exception(error)
+    )
+    if failure_class is FailureClass.INTERNAL:
+        failure_class = FailureClass.TRANSPORT_UNKNOWN
+    return ToolExecutionError(
+        f"http request failed for {url}: {error}",
+        failure_class=failure_class,
+        external_outcome=(
+            ExternalOutcome.NOT_ATTEMPTED
+            if failure_class is FailureClass.TARGET_UNREACHABLE
+            else ExternalOutcome.UNOBSERVED
+        ),
     )
 
 
@@ -129,7 +201,11 @@ class HttpEgressBroker:
     def resolve_and_check(self, hostname: str) -> list[str]:
         addresses = self.resolver(hostname)
         if not addresses:
-            raise ToolExecutionError(f"DNS resolution returned no addresses for {hostname}")
+            raise ToolExecutionError(
+                f"DNS resolution returned no addresses for {hostname}",
+                failure_class=FailureClass.DNS,
+                external_outcome=ExternalOutcome.NOT_ATTEMPTED,
+            )
         for address in sorted(addresses):
             decision = self.scope.evaluate(address)
             if decision.reason == ScopeDecisionReason.EXCLUDED:
@@ -148,6 +224,7 @@ class HttpEgressBroker:
         timeout: float = 10.0,
         max_bytes: int = 65536,
         max_redirects: int = MAX_REDIRECTS,
+        on_response: Callable[[HttpObservedResponse], None] | None = None,
     ) -> HttpResponse:
         verb = method.upper()
         if verb not in _ALLOWED_METHODS:
@@ -167,6 +244,19 @@ class HttpEgressBroker:
             response = self._pinned_request(
                 current, current_verb, current_body, headers, timeout, max_bytes
             )
+            if on_response is not None:
+                on_response(
+                    HttpObservedResponse(
+                        method=current_verb,
+                        url=current,
+                        request_body=current_body or b"",
+                        status=response.status,
+                        reason=response.reason,
+                        headers=tuple(response.headers.items()),
+                        body=response.body,
+                        truncated=response.truncated,
+                    )
+                )
             if response.status in (301, 302, 303, 307, 308):
                 if len(redirects) >= max_redirects:
                     raise ToolExecutionError(
@@ -189,6 +279,7 @@ class HttpEgressBroker:
                 truncated=response.truncated,
                 redirects=tuple(redirects),
                 retry_after=response.headers.get("Retry-After") or "",
+                headers=tuple(response.headers.items()),
             )
 
     def _validate_url(self, url: str) -> None:
@@ -253,7 +344,7 @@ class HttpEgressBroker:
                 truncated=truncated,
             )
         except (OSError, http.client.HTTPException) as exc:
-            raise ToolExecutionError(f"http request failed for {url}: {exc}") from exc
+            raise _http_request_failure(url, exc) from exc
         finally:
             connection.close()
 
@@ -311,7 +402,7 @@ class HttpEgressBroker:
                     break
                 yield chunk
         except (OSError, http.client.HTTPException) as exc:
-            raise ToolExecutionError(f"http request failed for {url}: {exc}") from exc
+            raise _http_request_failure(url, exc) from exc
         finally:
             connection.close()
 
