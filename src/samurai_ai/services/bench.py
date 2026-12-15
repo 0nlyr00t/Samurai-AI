@@ -75,6 +75,10 @@ def _load_suite(path: Path) -> BenchSuite:
         raise BenchError(f"invalid suite {path}: {exc}") from exc
 
 
+#: block codes that only mean «the operator would say continue»
+_BENCH_CONTINUE_CODES = frozenset({"judge_continue", "checkpoint"})
+
+
 class BenchRunner:
     """Drive one suite; every scenario gets a fresh operation and a temp dir."""
 
@@ -179,12 +183,19 @@ class BenchRunner:
             ScopeContract(includes=includes),
             objective=scenario.objective,
         )
-        self.goals.create(
+        goal = self.goals.create(
             operation.id,
             scenario.objective[:200],
             finish_line=(scenario.finish_line or scenario.objective)[:200],
             budget_steps=scenario.limits.steps,
             budget_seconds=scenario.limits.seconds,
+        )
+        # a spent tranche only buys another one, so without a declared ceiling a
+        # productive attempt runs until the wall clock and reports no metrics at
+        # all (175 steps against a 20-step budget in the first live attempt);
+        # the suite's own limits are the ceiling here
+        self.goals.set_ceiling(
+            goal.id, steps=scenario.limits.steps, seconds=scenario.limits.seconds
         )
         started = time.monotonic()
         self._harness_continuations = 0
@@ -270,7 +281,12 @@ class BenchRunner:
                 # the turn already ran its own goal judge (FR-112); a stretch is
                 # only for a goal that is still open and not blocked
                 goal = self.goals.current(operation_id)
-                if goal is None or goal.state.value == "done" or goal.block_reason:
+                if goal is None or goal.state.value == "done":
+                    break
+                # `judge_continue` parks the goal waiting for the operator, and
+                # the bench is the operator here: without this the run ended with
+                # the proof already satisfied and every hypothesis closed
+                if goal.block_reason and goal.block_code not in _BENCH_CONTINUE_CODES:
                     break
                 self.progress(f"{scenario.id}: stretch {attempt + 1}")
                 await self._send(app, pilot, input_widget, "continue")

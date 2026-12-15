@@ -123,17 +123,30 @@ _SHELL_PARAMETER = re.compile(r"\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-
 
 
 def _strip_url_shell_parameters(value: str) -> str:
-    """Remove suffix expansions only when the literal host stays unchanged."""
+    """Drop ``$var`` suffixes from a URL, keeping the literal host it leaves.
+
+    ``"http://10.0.0.5$path"`` is a loop over one host: the expansion sits in the
+    authority, so urlsplit reads the whole ``10.0.0.5$path`` as the host and the
+    scope check calls it an invalid domain (four refusals in one live attempt).
+    A parameter is stripped only when what remains is still that same host.
+    """
     if "$" not in value:
         return value
-    original = urlsplit(value)
-    host = original.hostname
-    if not host or "$" in host:
+    host = urlsplit(value).hostname
+    if not host:
         return value
     cleaned = _SHELL_PARAMETER.sub("", value)
-    if urlsplit(cleaned).hostname != host:
+    candidate = urlsplit(cleaned).hostname
+    if candidate is None:
         return value
-    return cleaned
+    if candidate == host:
+        # the literal host is untouched, so the expansion sat in the port or path
+        return cleaned
+    # a parameter that *ends* the literal host only ever starts the path; one
+    # that replaces the whole host («http://$HOST/p») leaves nothing to judge
+    if host.startswith(candidate) and host[len(candidate) :].startswith("$"):
+        return cleaned
+    return value
 
 
 def _expand_shell_token(value: str, environment: dict[str, str]) -> str:
@@ -282,6 +295,7 @@ def _literals(
     tokens = _tokens(text)
     variables = _variable_environment(tokens, environment)
     executables = _executables(tokens)
+    loop_paths = _loop_path_tokens(tokens, text)
     nested: set[int] = set()
     code: set[int] = set()
     data_only: set[int] = set()
@@ -310,6 +324,8 @@ def _literals(
         elif index in code:
             results.extend(_scan_text(token, variables))
         elif index not in data_only:
+            if index in loop_paths and not ipaddress_ok(_trim_shell_token(token)):
+                continue
             results.extend(_words(token, variables))
     return results
 
@@ -327,6 +343,39 @@ def _words(token: str, environment: dict[str, str]) -> list[tuple[str, str]]:
     if not kv_value and _looks_like_file(_trim_shell_token(token)):
         return []
     return _scan_text(kv_value or token, environment)
+
+
+_LOOP_VARIABLE = re.compile(r"\bfor\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\b")
+
+
+def _loop_path_tokens(tokens: list[str], text: str) -> set[int]:
+    """Indices of ``for f in …`` list items a URL only uses as a path piece.
+
+    ``for f in legal.md eastere.gg; do curl "http://10.0.0.5/ftp/$f"; done`` names
+    one file that reads exactly like a domain. Refusing it costs the run a round
+    and a scope failure, so a host-shaped list item is skipped when the loop
+    variable is expanded after a URL's host — but an IP or CIDR item still counts,
+    because that is a host whatever the path suggests.
+    """
+    positions: set[int] = set()
+    for match in _LOOP_VARIABLE.finditer(text):
+        name = match.group(1)
+        path_use = rf"https?://[^\s\"']*/[^\s\"']*\$\{{?{name}\b"
+        if not re.search(path_use, text):
+            continue
+        start = next(
+            (index for index, token in enumerate(tokens) if token == name), None
+        )
+        if start is None:
+            continue
+        for index in range(start + 1, len(tokens)):
+            token = tokens[index]
+            if token in {";", "do", "done"} or token.endswith((";", "do")):
+                break
+            if token.startswith("-"):
+                continue
+            positions.add(index)
+    return positions
 
 
 def _is_local_path(value: str) -> bool:

@@ -447,8 +447,10 @@ _LONG_COMMANDS = frozenset(
         "subfinder", "amass", "testssl.sh", "enum4linux",
     }
 )
-#: Short leash for quick families, long for sweeps.
+#: Short leash for quick families, long for sweeps. No command family earns
+#: more than the hard cap, so one wedged run cannot outlive its attempt.
 DEFAULT_WINDOW_SECONDS = 120.0
+HARD_WINDOW_SECONDS = 900.0
 QUICK_WINDOW_SECONDS = 25.0
 LONG_WINDOW_SECONDS = 900.0
 #: A single network probe's own transport timeout (nxc/ssh get 10 s injected)
@@ -663,4 +665,4 @@ def command_window(command: str) -> float:
         window = QUICK_WINDOW_SECONDS
     else:
         window = DEFAULT_WINDOW_SECONDS
-    return window
+    return min(window, HARD_WINDOW_SECONDS)
