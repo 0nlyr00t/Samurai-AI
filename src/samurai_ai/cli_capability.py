@@ -56,6 +56,17 @@ def register_capability_commands(
     achieve.add_argument("--before-privilege", default=None)
     achieve.add_argument("--after-privilege", default=None)
 
+    observe = commands.add_parser(
+        "observe",
+        help="Journal an observed service response (the first chain step; no session yet)",
+    )
+    observe.add_argument("operation_id")
+    observe.add_argument("phase", nargs="?", default="recon")
+    observe.add_argument("--source-run", required=True)
+    observe.add_argument("--source-artifact", default=None)
+    observe.add_argument("--subject", default="")
+    observe.add_argument("--actor", default="operator")
+
     health = commands.add_parser("health", help="Record evidence-backed session health")
     health.add_argument("operation_id")
     health.add_argument("session_id")
@@ -108,6 +119,29 @@ def handle_capability_command(
             _refs(args),
             _PREDICATES[kind],
             access,
+            actor=args.actor,
+        )
+        _emit(capability.model_dump(mode="json"), args.json_output)
+        return 0
+    if args.capability_command == "observe":
+        # the typed kinds all need a session; a bare service response has none, so
+        # this is the legacy service_observed capability the easy chain step proves
+        refs = [EvidenceRef(kind=EvidenceKind.RUN, id=args.source_run, role=EvidenceRole.SOURCE)]
+        if args.source_artifact:
+            refs.append(
+                EvidenceRef(
+                    kind=EvidenceKind.ARTIFACT,
+                    id=args.source_artifact,
+                    role=EvidenceRole.REPRODUCTION,
+                )
+            )
+        capability = service.achieve(
+            args.operation_id,
+            CapabilityKind.SERVICE_OBSERVED,
+            args.phase,
+            tuple(refs),
+            CapabilityPredicate.SERVICE_RESPONSE,
+            subject=args.subject,
             actor=args.actor,
         )
         _emit(capability.model_dump(mode="json"), args.json_output)
