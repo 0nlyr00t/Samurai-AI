@@ -75,6 +75,12 @@ class _RunningProcess:
     stalled: bool = False
 
 
+#: how long a SIGKILLed process gets to be reaped before the waiter gives up
+_KILL_GRACE_SECONDS = 5.0
+#: the whole terminate escalation (SIGTERM, reap, SIGKILL, reap) is bounded too
+_TERMINATE_SECONDS = 10.0
+
+
 class ProcessManager:
     def __init__(
         self,
@@ -252,7 +258,12 @@ class ProcessManager:
         except TimeoutError:
             timed_out = True
             readers.cancel()
-            await self._terminate_group(entry.process)
+            try:
+                await asyncio.wait_for(
+                    self._terminate_group(entry.process), timeout=_TERMINATE_SECONDS
+                )
+            except TimeoutError:
+                pass
         finally:
             watchdog.cancel()
             self._running.pop(handle_id, None)
@@ -414,7 +425,13 @@ class ProcessManager:
                     process.kill()
             except (ProcessLookupError, PermissionError):
                 pass
-            await process.wait()
+            # a killed process whose pipes are still held by a surviving
+            # grandchild can park the waiter forever: one live attempt sat here
+            # 55 478 s and the attempt's own wall ceiling never fired
+            try:
+                await asyncio.wait_for(process.wait(), timeout=_KILL_GRACE_SECONDS)
+            except TimeoutError:
+                return
 
     def _remember(self, handle_id: str, result: ProcessResult) -> None:
         """Keep the final result bounded in count so attach stays cheap."""
