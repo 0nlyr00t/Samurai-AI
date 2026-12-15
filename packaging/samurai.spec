@@ -9,6 +9,11 @@ datas, binaries, hiddenimports = collect_all("textual")
 # checkout next to a standalone executable.
 datas += [("../src/samurai_ai/assets", "assets")]
 
+# `clang_taint.py` is executed as a subprocess script and read through
+# `importlib.resources` at import time, so the frozen binary must carry it as
+# a data file — hidden imports alone leave a missing file at startup.
+datas += [("../src/samurai_ai/analysis/clang_taint.py", "samurai_ai/analysis")]
+
 a = Analysis(
     ["../src/samurai_ai/__main__.py"],
     pathex=["../src"],
