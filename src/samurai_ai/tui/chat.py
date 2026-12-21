@@ -2211,14 +2211,30 @@ class ChatController:
         if truncated:
             self._write_dim(self.translator.t("chat.restored-cut"), process=False)
         journal.write(Text())
-        for message in messages:
+        index = 0
+        while index < len(messages):
+            message = messages[index]
             text = str(message.content)
             if message.role == "assistant":
                 journal.write(Text(text))
+                index += 1
             elif text.startswith(("[tool ", "[shell ")):
                 self._write_dim(text)
+                index += 1
             else:
-                self._write_user_message(text)
+                repeat = 1
+                while (
+                    index + repeat < len(messages)
+                    and messages[index + repeat].role != "assistant"
+                    and not str(messages[index + repeat].content).startswith(
+                        ("[tool ", "[shell ")
+                    )
+                    and str(messages[index + repeat].content) == text
+                ):
+                    repeat += 1
+                label = f"{text} ×{repeat}" if repeat > 1 else text
+                self._write_user_message(label)
+                index += repeat
         self._write_dim(self.translator.t("chat.restored-end"), process=False)
 
     def _clear_chat(self) -> None:
@@ -3159,6 +3175,7 @@ class ChatController:
             self._ensure_engine_plan(operation_id, text)
             self._queue_engine_followup(operation_id, text)
             self._fold_engine_steers(operation_id)
+            self._refresh_engine_progress_cache()
             route = [model_id]
             swarm = self._engine_swarm_service()
             approval = swarm.prepare_model_approval(operation_id, route)
@@ -3276,18 +3293,12 @@ class ChatController:
             self._remember(Message(role="user", content=item.text))
             self._ensure_engine_goal(operation_id, item.text)
             self._queue_engine_followup(operation_id, item.text)
-            writer = self.service.exploration_writer(operation_id)
-            try:
-                PlanningProgressRepository(
-                    self.service.repository.database
-                ).reopen_for_followup(operation_id, writer_epoch=writer.writer_epoch)
-            except PlanningConflictError:
-                pass
             folded = True
         if folded:
             wake = getattr(self, "_engine_wake_event", None)
             if wake is not None:
                 wake.set()
+            self._refresh_engine_progress_cache()
             self._refresh_queue_bar()
         return folded
 
@@ -3310,15 +3321,28 @@ class ChatController:
     def _normalized_engine_text(value: str) -> str:
         return " ".join(value.split()).strip()
 
+    def _reopen_engine_followup(self, operation_id: str) -> None:
+        writer = self.service.exploration_writer(operation_id)
+        try:
+            PlanningProgressRepository(
+                self.service.repository.database
+            ).reopen_for_followup(operation_id, writer_epoch=writer.writer_epoch)
+        except PlanningConflictError:
+            pass
+        self._refresh_engine_progress_cache()
+
     def _queue_engine_followup(self, operation_id: str, text: str) -> None:
         normalized = self._normalized_engine_text(text)
-        if not normalized or normalized.casefold() in {
+        if not normalized:
+            return
+        if normalized.casefold() in {
             "continue",
             "next",
             "go on",
             "продолжай",
             "дальше",
         }:
+            self._reopen_engine_followup(operation_id)
             return
         operation = self.service.get(operation_id)
         goal = self.goals.current(operation_id)
@@ -3333,6 +3357,7 @@ class ChatController:
             if value and value.strip()
         }
         if normalized.casefold() in known:
+            self._reopen_engine_followup(operation_id)
             return
         task_id = self._engine_task_id(operation_id)
         if task_id is None:
@@ -3348,11 +3373,8 @@ class ChatController:
             self.graph.open_operator_intent(
                 operation_id, task_id, normalized, created_by=self._actor()
             )
-            writer = self.service.exploration_writer(operation_id)
-            PlanningProgressRepository(
-                self.service.repository.database
-            ).reopen_for_followup(operation_id, writer_epoch=writer.writer_epoch)
-        except (GraphError, KernelError, PlanningConflictError) as exc:
+            self._reopen_engine_followup(operation_id)
+        except (GraphError, KernelError) as exc:
             self._write_dim(f"[engine] {exc}", process=False)
 
     def _engine_task_id(self, operation_id: str) -> str | None:
@@ -3423,7 +3445,7 @@ class ChatController:
     def _create_tui_engine(
         self, operation_id: str, route: Any, approval_id: str | None
     ) -> Any:
-        from samurai_ai.agents.exploration_planner import ExplorationPlanner
+        from samurai_ai.agents.master import Master
         from samurai_ai.services.coverage import CoverageService
         from samurai_ai.services.exploration_engine import ExplorationEngine
         from samurai_ai.services.planning_context import PlanningContextService
@@ -3447,8 +3469,9 @@ class ChatController:
             self.goals,
             coverage,
             self._completion_policy(),
+            ctf=self.ctf,
         )
-        planner = ExplorationPlanner.for_model(
+        master = Master.for_model(
             self.models,
             operation_id=operation_id,
             model_id=route[0],
@@ -3464,10 +3487,15 @@ class ChatController:
 
         return ExplorationEngine(
             context,
-            planner,
+            master,
             self.service,
             self.graph,
             PlanningProgressRepository(database),
+            available_capabilities=frozenset(
+                capability
+                for definition in self.execution.list_tools()
+                for capability in definition.capabilities
+            ),
             on_progress=progress_changed,
         )
 
@@ -4323,15 +4351,12 @@ class ChatController:
         return tool_id is not None and self._tool_is_read_only(tool_id)
 
     async def _preapprove(self, calls: list[ToolCall]) -> dict[str, bool]:
-        """One approval screen for the whole round, not one modal per command.
+        """One approval screen for the whole round, with a decision per call."""
+        from samurai_ai.tui.screens.access import BatchItem
 
-        The commands of a single model answer share risk and shape, so they are
-        approved together; a denied one is remembered as False and answers as
-        denied without stopping its siblings.
-        """
         self._round_approvals.clear()
-        asking: list[tuple[str, str]] = []
-        batched: list[str] = []
+        asking: list[BatchItem] = []
+        batched: list[tuple[str, str]] = []
         first: str = ""
         first_risk: str = ""
         first_call: tuple[str, CommandRisk] = ("", CommandRisk())
@@ -4367,11 +4392,18 @@ class ChatController:
                 allowed_by_id[call.id] = False
                 continue
             if decision.action == "ask":
-                asking.append((_short_tool(tool_id, command), f"r3 · {risk.label()}"))
-                batched.append(call.id)
+                target, scope_label = self._approval_context(command)
+                asking.append(
+                    BatchItem(
+                        command=command,
+                        risk=risk.label() or "r3",
+                        target=target,
+                        scope=scope_label,
+                        tool_id=tool_id,
+                    )
+                )
+                batched.append((call.id, tool_id))
                 if first == "":
-                    # the screen shows this command in full; the batch list is
-                    # the tail of the same round, not a different decision
                     first, first_risk = command, risk.label() or "r3"
                     first_call = (tool_id, risk)
                 continue
@@ -4379,21 +4411,48 @@ class ChatController:
         if not asking:
             self._round_approvals.update(allowed_by_id)
             return allowed_by_id
-        allowed = bool(
-            await self.push_screen_wait(
-                AccessPromptScreen(
-                    self.translator,
+        decisions = await self.push_screen_wait(
+            AccessPromptScreen(
+                self.translator,
+                first,
+                first_risk,
+                meta=self._approval_meta(
+                    first_call[0],
                     first,
-                    first_risk,
-                    meta=self._approval_meta(first_call[0], first, first_call[1], batch=asking),
-                    batch_items=asking,
-                )
+                    first_call[1],
+                    batch=[(item.command, item.risk) for item in asking],
+                ),
+                batch_items=asking,
             )
         )
-        for call_id in batched:
+        if isinstance(decisions, tuple):
+            per_call: list[object] = list(decisions) + [""] * max(
+                0, len(batched) - len(decisions)
+            )
+        else:
+            per_call = [decisions] * len(batched)
+        for (call_id, tool_id), selected in zip(batched, per_call, strict=True):
+            allowed = selected in {"once", "session"} or selected is True
             allowed_by_id[call_id] = allowed
+            if selected == "session":
+                self._session_allowed_tools.add(tool_id)
         self._round_approvals.update(allowed_by_id)
         return allowed_by_id
+
+    def _approval_context(self, command: str) -> tuple[str, str]:
+        """Concrete target and scope verdict shown for one approval item."""
+        from samurai_ai.domain.scope_guard import text_hosts
+
+        hosts = text_hosts(command)[:4]
+        if not hosts:
+            return self.translator.t("access.path-native"), ""
+        if self.operation is None:
+            return ", ".join(hosts), ""
+        decisions = [
+            f"{host}: {self.operation.scope.evaluate(host).reason.value}"
+            for host in hosts
+        ]
+        return ", ".join(hosts), "; ".join(decisions)
 
     async def _run_round(self, calls: list[ToolCall]) -> list[Message]:
         """Independent calls of one answer run together, capped and ordered.
@@ -4881,15 +4940,29 @@ class ChatController:
             reason="system package installation from the reviewed catalogue",
             requested_by="agent",
         )
-        allowed = await self.push_screen_wait(
+        from samurai_ai.tui.screens.access import BatchItem
+
+        decision = await self.push_screen_wait(
             AccessPromptScreen(
                 self.translator,
                 f"provision {plan.tool_id}: {' '.join(plan.commands[0]) if plan.commands else ''}",
                 f"r3 · {plan.platform}",
-                batch_items=[(" ".join(argv), "r3") for argv in plan.commands],
+                batch_items=[
+                    BatchItem(
+                        command=" ".join(argv),
+                        risk=f"r3 · {plan.platform}",
+                        tool_id=plan.tool_id,
+                    )
+                    for argv in plan.commands
+                ],
             )
         )
-        self.kernel.approve(approval.id, decided_by=("operator" if allowed else "operator"))
+        allowed = (
+            all(bool(item) for item in decision)
+            if isinstance(decision, tuple)
+            else bool(decision)
+        )
+        self.kernel.approve(approval.id, decided_by="operator")
         if not allowed:
             return Message(role="user", content=f"[tool provision_tool] {tool_id} declined")
         try:
@@ -4941,6 +5014,7 @@ class ChatController:
         self.kernel.create_plan(
             self.operation.id, self.translator.t("graph.plan-title"), [task], []
         )
+        self.kernel.approve_plan(self.operation.id)
         return task.id
 
     def _graph_root(self, task_id: str, title: str) -> GraphNode:

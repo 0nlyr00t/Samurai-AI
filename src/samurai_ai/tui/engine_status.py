@@ -1,7 +1,7 @@
 """Read-only presentation of persisted exploration-engine status.
 
 The values come from ``operation_exploration`` and ``planning_progress``; this
-module only formats them for the Status views and never calls a planner,
+module only formats them for the Status views and never calls a master,
 provider or heartbeat.
 """
 
@@ -21,6 +21,23 @@ def _utc_text(value: datetime | None) -> str:
     if value.tzinfo is None:
         value = value.replace(tzinfo=UTC)
     return value.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%SZ")
+
+
+_REASON_KEYS = {
+    "master proposed or admitted work": "engine.reason.dispatched",
+    "waiting for blocking prerequisites": "engine.reason.waiting",
+    "no actionable master decision": "engine.reason.no-action",
+    "master returned no actionable work": "engine.reason.empty",
+}
+
+
+def _localized_reason(translator: Translator, reason: str) -> str:
+    text = " ".join(reason.split())
+    key = _REASON_KEYS.get(text)
+    if key is None:
+        return text
+    translated = translator.t(key)
+    return translated if translated != key else text
 
 
 def _compact_reason(reason: str) -> str:
@@ -49,7 +66,10 @@ def engine_status_lines(
         return lines
     lines.append(translator.t("engine.state", state=progress.state.value))
     lines.append(
-        translator.t("engine.reason", reason=progress.reason.strip() or "—")
+        translator.t(
+            "engine.reason",
+            reason=_localized_reason(translator, progress.reason.strip()) or "—",
+        )
     )
     lines.append(
         translator.t("engine.next-wake", when=_utc_text(progress.next_wake_at))
@@ -111,7 +131,7 @@ def engine_bar_text(translator: Translator, progress: PlanningProgress | None) -
             stamp = utc_when.strftime("%Y-%m-%d %H:%MZ")
         wake = translator.t("engine.bar-wake", when=stamp)
     reason = ""
-    compact = _compact_reason(progress.reason)
+    compact = _compact_reason(_localized_reason(translator, progress.reason))
     if compact:
         reason = translator.t("engine.bar-reason", reason=compact)
     return translator.t(

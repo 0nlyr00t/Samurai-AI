@@ -363,13 +363,13 @@ def _scoped_negative(fact: GraphNode, intent: GraphNode) -> bool:
     except ValueError:
         return False
     raw_intent = intent.payload.get("observation_scope")
-    if isinstance(raw_intent, dict) and raw_intent:
-        try:
-            intended = ObservationScope.model_validate(raw_intent)
-        except ValueError:
-            return False
-        return scope.same_boundaries(intended)
-    return True
+    if not isinstance(raw_intent, dict) or not raw_intent:
+        return False
+    try:
+        intended = ObservationScope.model_validate(raw_intent)
+    except ValueError:
+        return False
+    return scope.same_boundaries(intended)
 
 
 def _scope_target(node: SurfaceNode) -> str:

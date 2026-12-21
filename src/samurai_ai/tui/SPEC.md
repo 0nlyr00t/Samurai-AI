@@ -231,7 +231,7 @@ F2 Status/Usage Inspector и `/status` показывают engine mode/schedule
 state, reason, next wake, ready/running/failures/round, goals/gaps, round owner/lease,
 last result и updated/version/fingerprint из одного bounded чтения
 `operation_exploration` + `planning_progress`; status bar несёт компактный cached
-сегмент `engine state · wake · reason`. Planner/provider/heartbeat для этого не
+сегмент `engine state · wake · reason`. Master/provider/heartbeat для этого не
 вызываются, strip не делает snapshot-запросов, а 60 active ticks и 100 strip
 refresh используют cache и дают 0 SQLite. Новые строки — RU/EN; SQLite observer
 классифицирует `planning_progress` чтения как `engine_status`.
@@ -785,7 +785,7 @@ counts, open goals/gaps/prerequisites, round owner/lease, last result и
 updated/version/fingerprint. F2 Status/Usage Inspector добавляет секцию Engine,
 `/status` печатает те же `[engine]` строки, а status bar показывает компактный
 сегмент по cached progress. Явное открытие F2 или `/status` делает одно
-`planning_progress` чтение (`engine_status` category) и не вызывает planner,
+`planning_progress` чтение (`engine_status` category) и не вызывает master,
 provider, heartbeat или новые domain events. Operations strip остаётся на keyed
 summary cache: 100 refresh и 60 активных ticks с engine progress дают 0 SQLite;
 runtime-owned handles не растут. T5 gate tests — `tests/tui/test_engine_status.py`

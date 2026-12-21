@@ -8,7 +8,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from samurai_ai import __version__
-from samurai_ai.agents.exploration_planner import ExplorationPlanner
+from samurai_ai.agents.master import Master
 from samurai_ai.agents.orchestrator import AgentOrchestrator
 from samurai_ai.agents.registry import ModelRegistry
 from samurai_ai.cli_agents import handle_agent_command, register_agent_commands
@@ -255,6 +255,11 @@ def build_parser() -> argparse.ArgumentParser:
     show = operation_commands.add_parser("show", help="Show an operation")
     show.add_argument("operation_id")
     show.add_argument("--events", action="store_true")
+
+    stats = operation_commands.add_parser(
+        "stats", help="Show efficiency counters for an operation"
+    )
+    stats.add_argument("operation_id")
 
     explore = operation_commands.add_parser(
         "explore", help="Change exploration writer after stopping and draining work"
@@ -804,6 +809,19 @@ def _handle_operation(
                     )
         return 0
 
+    if args.operation_command == "stats":
+        from samurai_ai.services.efficiency import (
+            EfficiencyService,
+            format_efficiency_report,
+        )
+
+        report = EfficiencyService(service).report(args.operation_id)
+        if args.json_output:
+            _print_json(report)
+        else:
+            print(format_efficiency_report(report))
+        return 0
+
     if args.operation_command == "explore":
         target_mode = ExplorationMode(args.to)
         if (
@@ -1136,7 +1154,7 @@ def _make_services(
         plan = kernel.get_current_plan(operation_id)
         if plan is None:
             raise SwarmError(f"operation {operation_id} has no current plan")
-        # Planner drafts can only hang on persisted origins. This is deliberately
+        # Master drafts can only hang on persisted origins. This is deliberately
         # idempotent so a daemon restart does not fork the graph lineage.
         for task in plan.tasks:
             graph.origin(operation_id, task.id, task.title)
@@ -1146,8 +1164,9 @@ def _make_services(
             goals,
             coverage,
             agents.completion,
+            ctf=ctf,
         )
-        planner = ExplorationPlanner.for_model(
+        master = Master.for_model(
             models,
             operation_id=operation_id,
             model_id=route[0],
@@ -1156,10 +1175,15 @@ def _make_services(
         )
         return ExplorationEngine(
             context,
-            planner,
+            master,
             operations,
             graph,
             planning_progress,
+            available_capabilities=frozenset(
+                capability
+                for definition in execution.list_tools()
+                for capability in definition.capabilities
+            ),
         )
 
     swarm.engine_factory = engine_factory

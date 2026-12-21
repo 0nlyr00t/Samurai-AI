@@ -898,7 +898,7 @@ class ModelService:
                     return approval
             raise ApprovalRequiredError(
                 action,
-                f"planner requires an existing approved model call: {model.id}",
+                f"master requires an existing approved model call: {model.id}",
             )
         if approval_id is None:
             approval = self.kernel.request_approval(

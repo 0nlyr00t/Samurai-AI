@@ -73,6 +73,7 @@ COMMANDS: tuple[CommandSpec, ...] = (
     _spec("/open", GROUP_OPERATION, "_open_latest_operation"),
     _spec("/close", GROUP_OPERATION, "_close_operation", operation=True),
     _spec("/status", GROUP_OPERATION, "_show_status"),
+    _spec("/metrics", GROUP_OPERATION, "_show_metrics", operation=True),
     _spec(
         "/scope",
         GROUP_OPERATION,

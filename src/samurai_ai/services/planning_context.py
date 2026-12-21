@@ -1,4 +1,4 @@
-"""Bounded, read-only snapshots for the structured exploration planner."""
+"""Bounded, read-only snapshots for the structured exploration master."""
 
 from __future__ import annotations
 
@@ -24,12 +24,14 @@ from samurai_ai.domain.graph import MAX_OPEN_INTENTS, GraphNode, NodeKind, NodeS
 from samurai_ai.domain.operations import OperationStatus
 from samurai_ai.services.completion import CompletionPolicy
 from samurai_ai.services.coverage import CoverageService
+from samurai_ai.services.ctf import CtfService
 from samurai_ai.services.goals import GoalService
 from samurai_ai.services.graph import GraphService
 from samurai_ai.services.operations import OperationService
 
 MAX_CONTEXT_ITEMS = 32
 MAX_COVERAGE_DRAFTS = 16
+MAX_HYPOTHESES = 16
 
 ShortText = Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)]
 ObjectiveText = Annotated[
@@ -80,6 +82,7 @@ class IntentContextItem(StrictModel):
     observation_scope: ObservationScope | None = None
     checkpoint: str = Field(default="", max_length=4000)
     attempt: int = Field(default=0, ge=0)
+    prerequisite_without_fact: ReferenceIds = ()
     updated_at: AwareDatetime
 
     @classmethod
@@ -133,6 +136,17 @@ class FindingContextItem(StrictModel):
     created_at: AwareDatetime
 
 
+class HypothesisContextItem(StrictModel):
+    id: BoundedId
+    title: BoundedLabel
+    status: ShortText
+    category: ShortText = ""
+    intent_id: BoundedId | None = None
+    notes: ShortText = ""
+    version: int = Field(ge=1)
+    updated_at: AwareDatetime
+
+
 class CoverageContextItem(StrictModel):
     coverage_id: BoundedId
     surface_node_id: BoundedId
@@ -167,11 +181,15 @@ class PlanningSnapshot(StrictModel):
     open_intent_capacity: int = Field(default=0, ge=0)
     facts: Annotated[tuple[FactContextItem, ...], Field(max_length=MAX_CONTEXT_ITEMS)] = ()
     findings: Annotated[tuple[FindingContextItem, ...], Field(max_length=MAX_CONTEXT_ITEMS)] = ()
+    hypotheses: Annotated[
+        tuple[HypothesisContextItem, ...], Field(max_length=MAX_HYPOTHESES)
+    ] = ()
     coverage_drafts: Annotated[
         tuple[CoverageContextItem, ...], Field(max_length=MAX_COVERAGE_DRAFTS)
     ] = ()
     coverage_gap_ids: ReferenceIds = ()
     prerequisite_ids: ReferenceIds = ()
+    available_capabilities: tuple[ShortText, ...] = ()
     max_observation_id: BoundedId | None = None
     max_fact_id: BoundedId | None = None
     max_finding_id: BoundedId | None = None
@@ -202,12 +220,14 @@ class PlanningContextService:
         goals: GoalService,
         coverage: CoverageService,
         completion: CompletionPolicy,
+        ctf: CtfService | None = None,
     ) -> None:
         self.operations = operations
         self.graph = graph
         self.goals = goals
         self.coverage = coverage
         self.completion = completion
+        self.ctf = ctf
 
     def load(
         self,
@@ -225,6 +245,9 @@ class PlanningContextService:
         intents = [node for node in nodes if node.kind is NodeKind.INTENT]
         facts = [node for node in nodes if node.kind is NodeKind.FACT]
         findings = [node for node in nodes if node.kind is NodeKind.FINDING]
+        raw_hypotheses = (
+            self.ctf.list_hypotheses(operation_id) if self.ctf is not None else []
+        )
         by_id = {node.id: node for node in nodes}
         if writer.exploration_mode is ExplorationMode.ENGINE:
             ready_ids = tuple(
@@ -264,6 +287,22 @@ class PlanningContextService:
                 for prerequisite in _strings(node.payload.get("prerequisite_ids"))
             )
         )[:64]
+        soft_prerequisite_cache: dict[str, bool] = {}
+
+        def is_soft_prerequisite(prerequisite_id: str) -> bool:
+            if prerequisite_id not in soft_prerequisite_cache:
+                prerequisite = by_id.get(prerequisite_id)
+                soft_prerequisite_cache[prerequisite_id] = bool(
+                    prerequisite is not None
+                    and prerequisite.kind is NodeKind.INTENT
+                    and prerequisite.state
+                    in (NodeState.DONE, NodeState.EXHAUSTED)
+                    and not any(
+                        fact.state is NodeState.CONFIRMED
+                        for fact in self.graph.facts_of(prerequisite_id)
+                    )
+                )
+            return soft_prerequisite_cache[prerequisite_id]
         completion = self.completion.snapshot(
             operation_id, coverage_snapshot=coverage_snapshot
         )
@@ -279,6 +318,10 @@ class PlanningContextService:
                 "observation": latest_observation,
                 "fact": facts[-1].id if facts else None,
                 "finding": findings[-1].id if findings else None,
+                "hypotheses": [
+                    [item.id, item.status.value, item.version, item.intent_id]
+                    for item in raw_hypotheses
+                ],
                 "coverage": coverage_revisions,
                 "coverage_states": [
                     [item.id, item.state.value] for item in coverage_snapshot.items
@@ -318,12 +361,24 @@ class PlanningContextService:
             open_goal_ids=open_goal_ids[:64],
             open_goal_count=len(open_goal_ids),
             open_intent_capacity=open_capacity,
+            available_capabilities=tuple(sorted(available_capabilities)),
             origin_ids=tuple(
                 node.id for node in nodes if node.kind is NodeKind.ORIGIN
             )[:64],
             task_ids=tuple(dict.fromkeys(node.task_id for node in nodes))[:64],
             intents=tuple(
-                IntentContextItem.from_node(node) for node in intents[-MAX_CONTEXT_ITEMS:]
+                IntentContextItem.from_node(node).model_copy(
+                    update={
+                        "prerequisite_without_fact": tuple(
+                            prerequisite
+                            for prerequisite in _strings(
+                                node.payload.get("prerequisite_ids")
+                            )
+                            if is_soft_prerequisite(prerequisite)
+                        )
+                    }
+                )
+                for node in intents[-MAX_CONTEXT_ITEMS:]
             ),
             ready_intent_ids=ready_ids[:64],
             running_intent_ids=running_ids[:64],
@@ -331,6 +386,19 @@ class PlanningContextService:
             running_count=len(running_ids),
             facts=fact_items,
             findings=finding_items,
+            hypotheses=tuple(
+                HypothesisContextItem(
+                    id=item.id,
+                    title=item.title,
+                    status=item.status.value,
+                    category=item.category.value if item.category is not None else "",
+                    intent_id=item.intent_id,
+                    notes=item.notes[:500],
+                    version=item.version,
+                    updated_at=item.updated_at,
+                )
+                for item in raw_hypotheses[-MAX_HYPOTHESES:]
+            ),
             coverage_drafts=tuple(
                 CoverageContextItem(
                     coverage_id=draft.coverage_id,

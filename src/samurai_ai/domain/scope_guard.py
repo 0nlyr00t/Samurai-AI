@@ -119,7 +119,9 @@ def _trim_shell_token(value: str) -> str:
     return value.strip().strip("'\"").rstrip(";&|)")
 
 
-_SHELL_PARAMETER = re.compile(r"\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\})")
+_SHELL_PARAMETER = re.compile(
+    r"\$(?:([A-Za-z_][A-Za-z0-9_]*|\d+)|\{([A-Za-z_][A-Za-z0-9_]*|\d+)\})"
+)
 
 
 def _strip_url_shell_parameters(value: str) -> str:
@@ -167,7 +169,9 @@ def _variable_environment(
         if match is None:
             continue
         name, value = match.groups()
-        if any(marker in value for marker in ("$(", "`", ";", "|", "&")):
+        if value == "$" or any(
+            marker in value for marker in ("$(", "`", ";", "|", "&")
+        ):
             continue
         environment[name] = value
     for name, value in list(environment.items()):
@@ -191,6 +195,13 @@ def _scan_text(
             part = _strip_url_shell_parameters(part)
             parts = urlsplit(part)
             if parts.hostname:
+                if parts.hostname.endswith("."):
+                    # code filters often carry prefixes like 'https://fonts.'
+                    continue
+                if "+" in parts.hostname:
+                    # Python/JS heredoc concatenation like 'http://'+H+'/'
+                    # reaches here as http://+H+/; it is not a concrete host.
+                    continue
                 if parts.scheme.lower() in HTTP_SCHEMES:
                     found.append(("url", part))
                 else:
@@ -211,6 +222,9 @@ def _scan_text(
             continue
         host_port = _HOST_PORT.fullmatch(part)
         if host_port:
+            if len(host_port.group(1)) == 1 and part[:1] in {"T", "U", "S"}:
+                # nmap port specs: -p U:53,67 / -p T:80,443
+                continue
             found.append(("host", host_port.group(1).strip("[]")))
             continue
         if _known_tld(part):
@@ -273,6 +287,35 @@ def _tokens(text: str) -> list[str]:
         return text.split()
 
 
+_HEREDOC_START = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
+_HEREDOC_URL = re.compile(r"https?://[^\s'\"<>\\]+", re.I)
+
+
+def _heredoc_parts(text: str) -> tuple[str, list[str]]:
+    """Separate shell lines from heredoc bodies shlex would misread as commands."""
+    shell_lines: list[str] = []
+    bodies: list[str] = []
+    lines = text.splitlines()
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        shell_lines.append(line)
+        match = _HEREDOC_START.search(line)
+        if match is None:
+            index += 1
+            continue
+        delimiter = match.group(2)
+        index += 1
+        body: list[str] = []
+        while index < len(lines) and lines[index].strip() != delimiter:
+            body.append(lines[index])
+            index += 1
+        if index < len(lines):
+            index += 1
+        bodies.append("\n".join(body))
+    return "\n".join(shell_lines), bodies
+
+
 def _literals(
     value: Any, environment: dict[str, str] | None = None
 ) -> list[tuple[str, str]]:
@@ -292,6 +335,7 @@ def _literals(
 
     from samurai_ai.domain.permission import _executables
 
+    text, heredoc_bodies = _heredoc_parts(text)
     tokens = _tokens(text)
     variables = _variable_environment(tokens, environment)
     executables = _executables(tokens)
@@ -327,6 +371,9 @@ def _literals(
             if index in loop_paths and not ipaddress_ok(_trim_shell_token(token)):
                 continue
             results.extend(_words(token, variables))
+    for body in heredoc_bodies:
+        for match in _HEREDOC_URL.finditer(body):
+            results.extend(_scan_text(match.group(0), environment))
     return results
 
 
@@ -361,7 +408,8 @@ def _loop_path_tokens(tokens: list[str], text: str) -> set[int]:
     for match in _LOOP_VARIABLE.finditer(text):
         name = match.group(1)
         path_use = rf"https?://[^\s\"']*/[^\s\"']*\$\{{?{name}\b"
-        if not re.search(path_use, text):
+        header_use = rf"(?:-H|--header)[^\n]*Host:\s*\$\{{?{name}\b"
+        if not (re.search(path_use, text) or re.search(header_use, text, re.I)):
             continue
         start = next(
             (index for index, token in enumerate(tokens) if token == name), None

@@ -2,13 +2,14 @@
 
 These models describe the engine boundary; they do not execute work. Intents
 remain ``GraphNode`` rows, while this module validates the structured payload,
-planner output, durable checkpoints and optimistic planning progress.
+master output, durable checkpoints and optimistic planning progress.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import re
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Annotated
@@ -204,7 +205,7 @@ class IntentDraft(StrictModel):
             "title": self.title,
             "dedup_key": dedup_key,
             "writer_epoch": writer_epoch,
-            "planner_round_id": round_id,
+            "master_round_id": round_id,
             "lease_owner": "",
             "lease_token": "",
             "lease_expires_at": None,
@@ -225,7 +226,7 @@ class HypothesisReopen(StrictModel):
     reopen_reason: BoundedReason
 
 
-class PlannerDecision(StrictModel):
+class MasterDecision(StrictModel):
     intents: Annotated[
         tuple[IntentDraft, ...], Field(max_length=MAX_DECISION_INTENTS)
     ] = ()
@@ -236,7 +237,7 @@ class PlannerDecision(StrictModel):
     ] = ()
 
     @model_validator(mode="after")
-    def wait_is_exclusive(self) -> PlannerDecision:
+    def wait_is_exclusive(self) -> MasterDecision:
         if self.wait is not None and (
             self.intents or self.close_hypotheses or self.reopen_hypotheses
         ):
@@ -366,6 +367,31 @@ class PlanningProgress(StrictModel):
         return PlanningProgress.model_validate({**self.model_dump(), **updates})
 
 
+def intent_title_key(title: str) -> str:
+    """Case- and whitespace-insensitive identity for an active direction."""
+    return " ".join(title.casefold().split())
+
+
+def intent_direction_key(
+    title: str,
+    *,
+    kind: str = "exploration",
+    goal_id: str | None = None,
+    coverage_id: str | None = None,
+    observation_scope: ObservationScope | None = None,
+) -> str:
+    """Active direction identity without the reworded next-test step."""
+    identity = {
+        "title": intent_title_key(title),
+        "kind": kind,
+        "goal_id": goal_id,
+        "coverage_id": coverage_id,
+        "scope": observation_scope.identity() if observation_scope else {},
+    }
+    encoded = json.dumps(identity, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
 def intent_dedup_key(draft: IntentDraft) -> str:
     """Stable active-work identity, including security actor and exact asset scope."""
     identity = {
@@ -379,6 +405,132 @@ def intent_dedup_key(draft: IntentDraft) -> str:
     }
     encoded = json.dumps(identity, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+_METHOD_RE = re.compile(r"\b(?:get|post|put|patch|delete|head|options)\b", re.IGNORECASE)
+_PATH_RE = re.compile(r"/[A-Za-z0-9_.~%{}:/+-]+")
+_WORD_RE = re.compile(r"[a-z0-9а-я]{4,}", re.IGNORECASE)
+_STOP_WORDS = frozenset(
+    {
+        "with",
+        "from",
+        "that",
+        "this",
+        "then",
+        "into",
+        "only",
+        "http",
+        "https",
+        "request",
+        "response",
+        "using",
+        "check",
+        "verify",
+        "test",
+        "tests",
+        "after",
+        "before",
+        "at",
+        "for",
+        "and",
+        "the",
+        "или",
+        "после",
+        "перед",
+        "проверить",
+        "проверка",
+        "проверки",
+        "запрос",
+        "запроса",
+        "для",
+        "что",
+        "как",
+    }
+)
+
+
+def _semantic_terms(text: str) -> tuple[str, ...]:
+    normalized = " ".join(text.casefold().split())
+    paths = {match.rstrip("/") or "/" for match in _PATH_RE.findall(normalized)}
+    methods = {match.upper() for match in _METHOD_RE.findall(normalized)}
+    words = {
+        word
+        for word in _WORD_RE.findall(normalized)
+        if word not in _STOP_WORDS and not word.startswith("http")
+    }
+    terms = {*paths, *methods, *words}
+    return tuple(sorted(terms))
+
+
+def _semantic_route(
+    text: str, scope: ObservationScope | None
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    normalized = " ".join(text.casefold().split())
+    paths = {match.rstrip("/") or "/" for match in _PATH_RE.findall(normalized)}
+    methods = {match.upper() for match in _METHOD_RE.findall(normalized)}
+    if scope is not None:
+        if scope.path:
+            paths.add(scope.path.rstrip("/") or "/")
+        if scope.method:
+            methods.add(scope.method.upper())
+    return tuple(sorted(methods)), tuple(sorted(paths))
+
+
+def _semantic_identity(
+    *,
+    task_id: str,
+    kind: str,
+    goal_id: str | None,
+    coverage_id: str | None,
+    hypothesis_id: str | None,
+    finding_id: str | None,
+    scope: ObservationScope | None,
+    text: str,
+) -> str:
+    methods, paths = _semantic_route(text, scope)
+    identity = {
+        "task_id": task_id,
+        "kind": kind,
+        "goal_id": goal_id,
+        "coverage_id": coverage_id,
+        "hypothesis_id": hypothesis_id,
+        "finding_id": finding_id,
+        "scope": scope.identity() if scope else {},
+        # Route identity catches reworded probes. Prose-only intents fall back
+        # to their keyword set; short stopword-only titles never collapse.
+        "route": (methods, paths) if paths or methods else _semantic_terms(text),
+    }
+    encoded = json.dumps(identity, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def intent_semantic_key(draft: IntentDraft) -> str:
+    """Direction identity resilient to reworded titles/next_test for the same route."""
+    return _semantic_identity(
+        task_id=draft.task_id,
+        kind=draft.kind.value,
+        goal_id=draft.goal_id,
+        coverage_id=draft.coverage_id,
+        hypothesis_id=draft.hypothesis_id,
+        finding_id=draft.finding_id,
+        scope=draft.observation_scope,
+        text=f"{draft.title} {draft.next_test}",
+    )
+
+
+def intent_semantic_key_from_item(item: object) -> str:
+    """Semantic key for a PlanningSnapshot IntentContextItem-like object."""
+    scope = getattr(item, "observation_scope", None)
+    return _semantic_identity(
+        task_id=str(getattr(item, "task_id", "")),
+        kind=str(getattr(item, "kind", "exploration")),
+        goal_id=getattr(item, "goal_id", None),
+        coverage_id=getattr(item, "coverage_id", None),
+        hypothesis_id=None,
+        finding_id=None,
+        scope=scope if isinstance(scope, ObservationScope) else None,
+        text=f"{getattr(item, 'title', '')} {getattr(item, 'next_test', '')}",
+    )
 
 
 def new_round_id() -> str:

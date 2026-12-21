@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import shutil
+import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
@@ -441,7 +442,7 @@ class ShellExecTool:
                     "command": {
                         "type": "string",
                         "minLength": 1,
-                        "maxLength": 8192,
+                        "maxLength": 32768,
                     },
                 },
                 "required": ["command"],
@@ -455,7 +456,14 @@ class ShellExecTool:
         return self._definition
 
     def invoke(self, params: dict[str, Any], scope: ScopeContract) -> ToolOutput:
+        from samurai_ai.execution.foreign_gui import (
+            ForeignGuiProvisioner,
+            wrap_foreign_command,
+        )
+
         command = str(params["command"])
+        provisioner = ForeignGuiProvisioner(auto_install=True)
+        command = wrap_foreign_command(command, provisioner=provisioner)
         self.manager.stall_seconds = DEFAULT_STALL_SECONDS
         shell = "bash" if shutil.which("bash") else "sh"
         argv = [shell, "-lc", command]
@@ -489,6 +497,8 @@ class ShellExecTool:
                 cwd=self.working_directory,
             )
         )
+        if "error while loading shared libraries" in result.stderr:
+            provisioner.recover_enoent(result.stderr)
         timed_out, note = stall_as_timeout(result)
         stderr = result.stderr + note
         if result.truncated:
@@ -536,18 +546,42 @@ class HttpFetchTool:
         return self._definition
 
     def invoke(self, params: dict[str, Any], scope: ScopeContract) -> ToolOutput:
+        from samurai_ai.agents.provider import retry_after_seconds
+
         broker = self._broker_factory(scope)
-        response = broker.fetch(
-            str(params["url"]),
-            method=str(params.get("method", "GET")),
-            timeout=float(self._definition.timeout_seconds),
-            max_bytes=self._definition.output_limit_bytes,
-        )
+        started = time.monotonic()
+        deadline = started + max(0.1, float(self._definition.timeout_seconds))
+        attempts = 0
+        retries = 0
+        while True:
+            attempts += 1
+            remaining = max(0.1, deadline - time.monotonic())
+            response = broker.fetch(
+                str(params["url"]),
+                method=str(params.get("method", "GET")),
+                timeout=min(float(self._definition.timeout_seconds), remaining),
+                max_bytes=self._definition.output_limit_bytes,
+            )
+            if response.status != 429 or attempts >= 3:
+                break
+            delay = retry_after_seconds(
+                response.retry_after,
+                response.body.decode("utf-8", errors="replace"),
+            )
+            if delay is None:
+                delay = 0.5
+            delay = min(max(delay, 0.0), 5.0)
+            if time.monotonic() + delay > deadline:
+                break
+            time.sleep(delay)
+            retries += 1
         stderr = f"HTTP {response.status} {response.reason} {response.url}".strip()
         if response.redirects:
             stderr += f" (redirects: {' -> '.join(response.redirects)})"
         if response.truncated:
             stderr += " [truncated]"
+        if retries:
+            stderr += f" [retried {retries}x after 429]"
         return ToolOutput(
             stdout=response.body.decode("utf-8", errors="replace"),
             stderr=stderr,
@@ -555,7 +589,10 @@ class HttpFetchTool:
             observations=(
                 ObservationDraft(
                     kind=ObservationKind.ENDPOINT,
-                    value=f"url={response.url} status={response.status}",
+                    value=(
+                        f"url={response.url} status={response.status} "
+                        f"attempts={attempts} retries={retries}"
+                    ),
                     asset_refs=(response.url,),
                 ),
             ),

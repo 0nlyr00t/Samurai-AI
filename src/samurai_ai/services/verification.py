@@ -212,6 +212,33 @@ class VerificationService:
             contexts=tuple(contexts[:MAX_EVIDENCE_ITEMS]),
         )
 
+    @staticmethod
+    def preflight(evidence: VerificationEvidence) -> str | None:
+        """Reject obviously unreplayable evidence before paying for an LLM call."""
+        replayable = [
+            template
+            for template in evidence.templates
+            if template.method.upper() in {"GET", "HEAD"}
+            and not template.has_body
+            and not template.redacted
+        ]
+        if not replayable:
+            return (
+                "no saved read-only GET/HEAD request template is available; "
+                "operator handoff required"
+            )
+        identities = {
+            context.identity_id
+            for context in evidence.contexts
+            if context.identity_id
+        }
+        if not identities:
+            return (
+                "no saved role identity is available for replay; "
+                "operator handoff required"
+            )
+        return None
+
     def apply(
         self,
         operation_id: str,

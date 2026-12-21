@@ -6,7 +6,7 @@ from collections.abc import Callable
 
 from pydantic import ValidationError
 
-from samurai_ai.agents.exploration_planner import openai_strict_schema
+from samurai_ai.agents.master import openai_strict_schema
 from samurai_ai.agents.provider import ChatRequest, ChatResponse, Message
 from samurai_ai.domain.verification import VerificationEvidence, VerificationProposal
 
@@ -19,7 +19,7 @@ class VerificationRefusalError(VerificationProposalError):
     """Explicit provider refusal/content filtering."""
 
 
-class VerificationPlanner:
+class VerificationMaster:
     def __init__(self, complete: Callable[[ChatRequest], ChatResponse]) -> None:
         self._complete = complete
 
@@ -38,7 +38,6 @@ class VerificationPlanner:
                     "schema": openai_strict_schema(VerificationProposal),
                 },
             },
-            max_tokens=2000,
         )
         response = self._complete(request)
         if response.stop_reason in {"content_filter", "refusal"}:
@@ -48,7 +47,7 @@ class VerificationPlanner:
         if response.stop_reason == "length":
             raise VerificationProposalError("verification proposal was truncated")
         if response.tool_calls:
-            raise VerificationProposalError("verification planner cannot request tools")
+            raise VerificationProposalError("verification master cannot request tools")
         try:
             return VerificationProposal.model_validate_json(response.text)
         except (ValidationError, ValueError) as exc:
@@ -80,7 +79,7 @@ Return only VerificationProposal JSON.
 
 
 __all__ = [
-    "VerificationPlanner",
+    "VerificationMaster",
     "VerificationProposalError",
     "VerificationRefusalError",
 ]

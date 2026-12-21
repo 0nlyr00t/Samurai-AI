@@ -56,7 +56,7 @@
 7. Задачу нельзя закрыть, пока есть интенты в `open`/`running`/`paused` — отказ называет их.
 8. Границы: ≤ 40 интентов и ≤ 8 открытых на задачу, текст интента ≤ 200, тело факта ≤ 2000,
    ≤ 8 ссылок на артефакты. Превышение — отказ, а не обрезка молча.
-9. Для явно созданной engine-операции PlannerDraft проходит кодовый admission: parent/origin
+9. Для явно созданной engine-операции MasterDraft проходит кодовый admission: parent/origin
    и prerequisites принадлежат задаче, active dedup учитывает asset/actor, terminal reopen
    требует новый confirmed fact. Negative действителен только в точном observation scope.
 10. Ready — это `open` с выполненными prerequisites и допустимыми not_before/budget/
@@ -78,7 +78,7 @@
    `no_finding` даже при positive artifact-backed fact. Legacy/shadow verification
    intents не создают.
 12. Coverage-linked intent привязывается к `coverage_id`, surface node и methodology
-   rule/version; Planner видит pending drafts в пределах `open_intent_capacity` и не
+   rule/version; Master видит pending drafts в пределах `open_intent_capacity` и не
    открывает весь checklist. Применимая клетка закрывается covered, exact scoped negative
    или explicit operator waiver; blocked/exhausted/stale/waiting остаются unresolved,
    `not-applicable` исключён из denominator. В engine mode непроверенная клетка,
@@ -123,7 +123,7 @@ intent'а и связанными артефактами/находками. П�
 - Миграция 47: `operation_exploration` (`legacy|shadow|engine`, writer epoch), dedicated
   dedup/lease/attempt columns, `intent_checkpoints` и versioned `planning_progress` с
   round fencing. Миграция 48 добавляет persisted `scheduler_mode` (`shadow|ranked`, default
-  shadow): ranked только переупорядочивает готовые существующие intents, Planner-only
+  shadow): ranked только переупорядочивает готовые существующие intents, Master-only
   использует shadow. Новые операции по умолчанию engine+shadow из `agent.exploration_mode`;
   rollback `agent.exploration_mode=legacy|shadow` меняет только default новых операций и
   блокирует новый engine dispatch, не переписывая существующий writer. Старые операции
@@ -161,7 +161,7 @@ intent'а и связанными артефактами/находками. П�
   gate, A8 — TUI/Bench на едином engine path, A9 — engine default для новых операций,
   короткие prompt doctrines и opt-in ranked scheduler A/B. A10 удалил production
   `_plan()` и вынес старый TUI goal loop в compatibility адаптеры
-  (`agents/legacy_planner.py`, `tui/legacy_chat.py`) с окном поддержки до 0.21.x.
+  (`agents/legacy_master.py`, `tui/legacy_chat.py`) с окном поддержки до 0.21.x.
 - Shadow telemetry `exploration.shadow.round` содержит would-dispatch decisions и
   shadow-private progress, но не создаёт узлы, goals, checkpoints или production
   PlanningProgress и никогда не запускает workers.

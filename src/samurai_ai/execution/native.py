@@ -150,7 +150,13 @@ class NativeTool:
     def _runner_manager(self) -> ProcessManager:
         if self._runner is None:
             allowed = {self.recipe.executable, "bwrap"}
-            self._runner = ProcessManager(allowed_executables=frozenset(allowed))
+            # Recipes carry their own timeout. A quiet XML/JSON scanner that
+            # buffers output until exit must not be killed at the generic
+            # 120-second silence threshold before its recipe timeout.
+            self._runner = ProcessManager(
+                allowed_executables=frozenset(allowed),
+                stall_seconds=0,
+            )
         return self._runner
 
     def _with_defaults(self, params: dict[str, Any]) -> dict[str, Any]:

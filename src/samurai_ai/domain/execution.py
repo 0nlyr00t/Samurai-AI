@@ -294,6 +294,26 @@ class ToolRun(BaseModel):
             injection_warnings=injection_warnings,
         )
 
+    def reconcile_interrupted(self) -> None:
+        """Settle a crash: a started call is unknown, a queued one never ran."""
+        if self.status is ToolRunStatus.QUEUED:
+            self.status = ToolRunStatus.FAILED
+            self.failure_class = FailureClass.INTERNAL
+            self.failure_detail_redacted = "interrupted before start"
+            self.external_outcome = ExternalOutcome.NOT_ATTEMPTED
+            self.finished_at = datetime.now(UTC)
+            self.version += 1
+            return
+        if self.status is ToolRunStatus.RUNNING:
+            self.mark_unknown(
+                failure_detail_redacted="interrupted while running",
+                failure_class=FailureClass.TRANSPORT_UNKNOWN,
+            )
+            return
+        raise ToolStateError(
+            f"tool run {self.id} cannot reconcile from {self.status.value}"
+        )
+
     def cancel(self) -> None:
         if self.status not in (ToolRunStatus.QUEUED, ToolRunStatus.RUNNING):
             raise ToolStateError(f"tool run {self.id} cannot cancel from {self.status.value}")
@@ -593,13 +613,17 @@ class SecretRedactor:
 
         def stash(match: re.Match[str]) -> str:
             stashed.append(match.group(0))
-            return f"\x00{len(stashed) - 1}\x00"
+            return f"\uf8f0{len(stashed) - 1}\uf8f1"
 
         protected = SECRET_PLACEHOLDER.sub(stash, result)
         for pattern in self._PATTERNS:
             protected, replacements = pattern.subn(self._pattern_replacement, protected)
             count += replacements
-        result = re.sub("\x00(\\d+)\x00", lambda match: stashed[int(match.group(1))], protected)
+        result = re.sub(
+            "\uf8f0(\\d+)\uf8f1",
+            lambda match: stashed[int(match.group(1))],
+            protected,
+        )
         for digest in self._sha256_digests:
             result, replacements = re.subn(
                 re.escape(digest), self.PLACEHOLDER, result, flags=re.IGNORECASE

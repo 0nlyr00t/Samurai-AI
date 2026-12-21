@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections import Counter
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from statistics import median
@@ -29,6 +28,7 @@ from samurai_ai.domain.scheduling import (
     ordinal_impact,
     risk_units,
     semantic_action,
+    semantic_repeat_kind,
 )
 from samurai_ai.execution.registry import ToolRegistry
 from samurai_ai.services.coverage import CoverageService
@@ -121,10 +121,18 @@ class ActionScheduler:
             and fact.payload.get("result") == _NEGATIVE
             for fact in facts
         )
-        fingerprints = Counter(
-            semantic_action(run.tool_id, run.parameters).fingerprint for run in runs
-        )
-        equivalent_repeats = sum(count - 1 for count in fingerprints.values())
+        actions = [semantic_action(run.tool_id, run.parameters) for run in runs]
+        exact_repeats = 0
+        cosmetic_retries = 0
+        same_site_variants = 0
+        for index, current in enumerate(actions):
+            kinds = {semantic_repeat_kind(previous, current) for previous in actions[:index]}
+            if "exact_repeat" in kinds:
+                exact_repeats += 1
+            elif "cosmetic_retry" in kinds:
+                cosmetic_retries += 1
+            elif "same_site_different_payload" in kinds:
+                same_site_variants += 1
         failures = sum(
             run.status.value in {"failed", "timeout", "unknown", "cancelled"} for run in runs
         )
@@ -141,7 +149,13 @@ class ActionScheduler:
         information = max(
             0.0, 2.0 * rule_priority - min(1.5, negative * 0.75) - min(0.5, support * 0.1)
         )
-        repetition = min(4.0, equivalent_repeats * 0.75 + len(runs) * 0.1)
+        repetition = min(
+            4.0,
+            exact_repeats * 0.75
+            + cosmetic_retries * 0.5
+            + same_site_variants * 0.25
+            + len(runs) * 0.1,
+        )
         staleness = min(1.0, max(0.0, (now - intent.updated_at).total_seconds()) / 86400.0)
         score = ScoreComponents.calculate(
             impact=impact,
@@ -158,7 +172,10 @@ class ActionScheduler:
             f"supporting-facts={support}",
             f"negative-facts={negative}",
             f"attempts={len(runs)}",
-            f"equivalent-repeats={equivalent_repeats}",
+            f"equivalent-repeats={exact_repeats + cosmetic_retries}",
+            f"exact-repeats={exact_repeats}",
+            f"cosmetic-retries={cosmetic_retries}",
+            f"same-site-different-payload={same_site_variants}",
         ]
         eligible = intent.state in _LIVE_STATES
         if not eligible:
@@ -371,7 +388,20 @@ class ActionScheduler:
             else [run for run in runs if run.intent_id == intent.id]
         )
         attempts = len(selected)
-        elapsed = max(0.0, (moment - intent.created_at).total_seconds())
+        # Queue wait is not work: an intent planned during an outage must not
+        # land already past its seconds budget when a worker finally claims it.
+        raw_started = intent.payload.get("budget_started_at")
+        started_at = moment if intent.state is NodeState.OPEN else intent.created_at
+        if isinstance(raw_started, str):
+            try:
+                parsed = datetime.fromisoformat(raw_started)
+            except ValueError:
+                parsed = None
+            if parsed is not None:
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=UTC)
+                started_at = parsed.astimezone(UTC)
+        elapsed = max(0.0, (moment - started_at).total_seconds())
         requests = sum(self._is_network_request(run.tool_id) for run in selected)
         cost = sum(risk_units(self._risk(run.tool_id)) for run in selected)
         reasons: list[str] = []
@@ -402,6 +432,20 @@ class ActionScheduler:
         intent = self.intent(operation_id, task_id, intent_id)
         action = semantic_action(tool_id, params)
         usage = self.budget_usage(intent)
+        if (
+            usage.exhausted_reasons == ("seconds",)
+            and usage.attempts == 0
+            and intent.state is NodeState.RUNNING
+        ):
+            # A high-effort model call can take longer than the intent's
+            # seconds budget before any tool executes. Exclude that latency by
+            # restarting the wall timer when the first tool is admitted.
+            moment = datetime.now(UTC)
+            payload = dict(intent.payload)
+            payload["budget_started_at"] = moment.isoformat()
+            self.graph.set_payload(intent.id, payload, now=moment.isoformat())
+            intent = intent.model_copy(update={"payload": payload})
+            usage = self.budget_usage(intent, now=moment)
         if usage.exhausted:
             budget = HypothesisBudget.from_payload(intent.payload)
             raise ActionBudgetExceeded(

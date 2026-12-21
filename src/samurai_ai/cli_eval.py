@@ -100,7 +100,7 @@ def register_eval_commands(
         "--scheduler-mode",
         choices=("shadow", "ranked"),
         default=None,
-        help="scheduler mode for engine A/B (shadow is Planner-only)",
+        help="scheduler mode for engine A/B (shadow is Master-only)",
     )
     bench.add_argument(
         "--only", action="append", default=[], help="run only this scenario id (repeatable)"

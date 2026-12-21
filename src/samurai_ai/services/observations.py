@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+import urllib.parse
 from collections import defaultdict
 from collections.abc import Callable, Sequence
 
@@ -94,6 +96,16 @@ class ObservationService:
             ):
                 raise ObservationError("raw artifact must be bound to the observed source run")
         selected = tuple(drafts) or (self._generic(result),)
+        extracted = extract_entities(f"{result.stdout}\n{result.stderr}")
+        if extracted and not drafts and run.tool_id in {"shell.exec", "process.exec"}:
+            selected = (
+                *selected,
+                ObservationDraft(
+                    kind=ObservationKind.GENERIC,
+                    value=_render_entities(extracted, run),
+                    parser_version=f"entities@{run.tool_version}",
+                ),
+            )
         recorded: list[Observation] = []
         database = self.operations.repository.database
         with database.transaction():
@@ -256,3 +268,94 @@ class ObservationService:
 
 
 __all__ = ["ObservationError", "ObservationService"]
+
+
+_URL_RE = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
+_HOST_RE = re.compile(
+    r"\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}\b",
+    re.IGNORECASE,
+)
+_IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_PATH_RE = re.compile(r"(?<![\w])/[A-Za-z0-9_.~%{}/:-]{2,}")
+_COOKIE_HEADER_RE = re.compile(
+    r"(?:set-cookie|cookie)\s*:\s*([A-Za-z][A-Za-z0-9_.-]{1,63})=",
+    re.IGNORECASE,
+)
+_COOKIE_CONST_RE = re.compile(r"\b(?:FS|SESSION|AUTH|CSRF|XSRF)_[A-Z0-9_]{1,32}\b")
+_FILE_RE = re.compile(
+    r"(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\."
+    r"(?:prf|json|txt|conf|ini|db|sqlite|so|bin|elf|log|sh|py|lua|c|h|xml|yaml|yml|"
+    r"toml|md|js|ts|css|html)\b",
+    re.IGNORECASE,
+)
+_MAGIC_RE = re.compile(r"\b[A-Z]{4,10}\b")
+_COMMON_MAGIC = frozenset(
+    {
+        "HTTP", "HTTPS", "JSON", "HTML", "ASCII", "UTF", "ERROR", "WARN", "INFO",
+        "DEBUG", "TRUE", "FALSE", "NULL", "NONE", "GET", "POST", "PUT", "PATCH",
+        "DELETE", "HEAD", "OPTIONS", "HOST", "USER", "COOKIE", "CONTENT", "TYPE",
+        "SAVE", "SAVES", "CLOUD", "TOKEN", "API", "URL", "SSH", "OPENSSH", "DEBIAN",
+        "LINUX", "FAILSTATION", "HTB", "GZIP", "DEFLATE", "CHUNKED", "CLOSE",
+    }
+)
+_EXTENSIONS = frozenset(
+    "py so json txt html css js rs go c h md log sh elf exe bin pdf png "
+    "xml yaml yml toml prf db".split()
+)
+
+
+def extract_entities(text: str) -> dict[str, tuple[str, ...]]:
+    """Extract normalized hosts, URLs, routes, cookies, files and magic strings."""
+    if not text or not text.strip():
+        return {}
+    urls = tuple(sorted({match.rstrip(".,;:)]}") for match in _URL_RE.findall(text)}))
+    hosts: set[str] = set()
+    for match in _HOST_RE.findall(text):
+        host = match.casefold().rstrip(".")
+        if host.rsplit(".", 1)[-1] not in _EXTENSIONS:
+            hosts.add(host)
+    hosts.update(_IPV4_RE.findall(text))
+    path_text = text
+    url_paths: set[str] = set()
+    for url in urls:
+        path_text = path_text.replace(url, " ")
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.path:
+            url_paths.add(parsed.path)
+    paths = tuple(
+        sorted(
+            {
+                match.rstrip(".,;:)]")
+                for match in _PATH_RE.findall(path_text)
+                if match.rstrip(".,;:)]") not in {"/", "//"}
+            }
+            | url_paths
+        )
+    )
+    cookies = set(_COOKIE_HEADER_RE.findall(text))
+    cookies.update(_COOKIE_CONST_RE.findall(text))
+    files = tuple(sorted({match for match in _FILE_RE.findall(text)}))
+    magic = tuple(
+        sorted({match for match in _MAGIC_RE.findall(text) if match not in _COMMON_MAGIC})
+    )[:16]
+    result = {
+        "hosts": tuple(sorted(hosts)),
+        "urls": urls,
+        "paths": paths,
+        "cookies": tuple(sorted(cookies)),
+        "files": files,
+        "magic": magic,
+    }
+    return {key: values for key, values in result.items() if values}
+
+
+def _render_entities(
+    entities: dict[str, tuple[str, ...]], run: object
+) -> str:
+    source = f"{getattr(run, 'tool_id', 'tool')}@{getattr(run, 'tool_version', 1)}"
+    lines = [f"extracted entities source={source} run={getattr(run, 'id', '')}"]
+    for key in ("hosts", "urls", "paths", "cookies", "files", "magic"):
+        values = entities.get(key)
+        if values:
+            lines.append(f"{key}: {', '.join(values)}")
+    return "\n".join(lines)[:4000]

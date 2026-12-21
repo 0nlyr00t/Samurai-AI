@@ -70,6 +70,7 @@ VERDICT_DENIED_AUTH = "denied-auth"
 VERDICT_DENIED_SCOPE = "denied-scope"
 VERDICT_DENIED_PORT = "denied-port"
 VERDICT_DENIED_PROTOCOL = "denied-protocol"
+VERDICT_UNREACHABLE = "unreachable"
 
 _SOCKS5_VERSION = 5
 _SOCKS5_AUTH_VERSION = 1
@@ -155,6 +156,13 @@ class _Counters:
     received: int = 0
 
 
+@dataclass(frozen=True)
+class _Authorization:
+    verdict: str
+    target: str = ""
+    addresses: tuple[str, ...] = ()
+
+
 class EgressProxy:
     def __init__(
         self,
@@ -223,29 +231,40 @@ class EgressProxy:
                 return True
         return False
 
-    def _verdict(self, host: str, port: int, scheme: str) -> str:
+    def _authorize(self, host: str, port: int, scheme: str) -> _Authorization:
+        """Resolve once, validate every address and connect only to that answer."""
         if port not in self.allowed_ports:
-            return VERDICT_DENIED_PORT
-        if self._in_extra_hosts(host):
-            # Third-party sources of a passive tool: allowed by the signed
-            # profile, still resolved through the pinned resolver and audited.
-            try:
-                self.resolver(host)
-            except ToolExecutionError:
-                return VERDICT_DENIED_SCOPE
-            return VERDICT_ALLOWED
-        target = self.scope.resolve_host(host)
-        decision = self.scope.evaluate(_scope_url(target, scheme, port))
-        if not decision.allowed:
-            return VERDICT_DENIED_SCOPE
+            return _Authorization(VERDICT_DENIED_PORT)
+        extra = self._in_extra_hosts(host)
+        target = host if extra else self.scope.resolve_host(host)
+        if not extra:
+            decision = self.scope.evaluate(_scope_url(target, scheme, port))
+            if not decision.allowed:
+                return _Authorization(VERDICT_DENIED_SCOPE)
         try:
-            addresses = self.resolver(target)
+            addresses = tuple(self.resolver(target))
         except ToolExecutionError:
-            return VERDICT_DENIED_SCOPE
+            return _Authorization(VERDICT_DENIED_SCOPE)
+        if not addresses:
+            return _Authorization(VERDICT_DENIED_SCOPE)
         for address in addresses:
             if self.scope.evaluate(address).reason == ScopeDecisionReason.EXCLUDED:
-                return VERDICT_DENIED_SCOPE
-        return VERDICT_ALLOWED
+                return _Authorization(VERDICT_DENIED_SCOPE)
+        return _Authorization(VERDICT_ALLOWED, target=target, addresses=addresses)
+
+    def _verdict(self, host: str, port: int, scheme: str) -> str:
+        return self._authorize(host, port, scheme).verdict
+
+    async def _connect(
+        self, addresses: tuple[str, ...], port: int
+    ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        last_error: OSError | None = None
+        for address in addresses:
+            try:
+                return await asyncio.open_connection(address, port)
+            except OSError as exc:
+                last_error = exc
+        raise last_error or OSError("no validated upstream address")
 
     async def _handle(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -308,17 +327,16 @@ class EgressProxy:
             await _respond(writer, 400, b"unsupported proxy request\n")
             return
 
-        verdict = self._verdict(host, port, scheme)
-        if verdict != VERDICT_ALLOWED:
-            self._emit(EgressEvent(host=host, port=port, verdict=verdict))
+        authorized = self._authorize(host, port, scheme)
+        if authorized.verdict != VERDICT_ALLOWED:
+            self._emit(EgressEvent(host=host, port=port, verdict=authorized.verdict))
             await _respond(writer, 403, b"denied by operation scope\n")
             return
 
         counters = _Counters()
         try:
-            addresses = self.resolver(self.scope.resolve_host(host))
-            upstream_reader, upstream_writer = await asyncio.open_connection(
-                addresses[0], port
+            upstream_reader, upstream_writer = await self._connect(
+                authorized.addresses, port
             )
         except (ToolExecutionError, OSError) as exc:
             self._emit(EgressEvent(host=host, port=port, verdict=VERDICT_DENIED_SCOPE))
@@ -396,17 +414,16 @@ class EgressProxy:
             )
             return
 
-        verdict = self._verdict(host, port, "https")
-        if verdict != VERDICT_ALLOWED:
-            self._emit(EgressEvent(host=host, port=port, verdict=verdict))
+        authorized = self._authorize(host, port, "https")
+        if authorized.verdict != VERDICT_ALLOWED:
+            self._emit(EgressEvent(host=host, port=port, verdict=authorized.verdict))
             await _socks5_reply(writer, _SOCKS5_REP_NOT_ALLOWED)
             return
 
         counters = _Counters()
         try:
-            addresses = self.resolver(self.scope.resolve_host(host))
-            upstream_reader, upstream_writer = await asyncio.open_connection(
-                addresses[0], port
+            upstream_reader, upstream_writer = await self._connect(
+                authorized.addresses, port
             )
         except (ToolExecutionError, OSError):
             self._emit(EgressEvent(host=host, port=port, verdict=VERDICT_DENIED_SCOPE))

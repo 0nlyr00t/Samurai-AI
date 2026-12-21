@@ -21,6 +21,7 @@ from samurai_ai.execution.egress import (
     VERDICT_ALLOWED,
     VERDICT_DENIED_PORT,
     VERDICT_DENIED_SCOPE,
+    VERDICT_UNREACHABLE,
     EgressEvent,
 )
 from samurai_ai.execution.http import Resolver, default_resolver
@@ -59,6 +60,7 @@ class ScopedTunnel:
         resolver: Resolver = default_resolver,
         bind_host: str = "127.0.0.1",
         idle_timeout: float = _IDLE_TIMEOUT,
+        connect_timeout: float = 5.0,
         max_connections: int = _MAX_CONNECTIONS,
         on_event: Callable[[EgressEvent], None] | None = None,
     ) -> None:
@@ -69,6 +71,7 @@ class ScopedTunnel:
         self.resolver = resolver
         self.bind_host = bind_host
         self.idle_timeout = idle_timeout
+        self.connect_timeout = connect_timeout
         self.on_event = on_event
         self.events: list[EgressEvent] = []
         self.bytes_sent = 0
@@ -145,11 +148,14 @@ class ScopedTunnel:
             upstream: tuple[asyncio.StreamReader, asyncio.StreamWriter] | None = None
             try:
                 addresses = self.resolver(self.target_host)
-                upstream = await asyncio.open_connection(
-                    addresses[0], self.target_port
+                upstream = await asyncio.wait_for(
+                    asyncio.open_connection(addresses[0], self.target_port),
+                    timeout=self.connect_timeout,
                 )
-            except (ToolExecutionError, OSError):
-                self._emit(VERDICT_DENIED_SCOPE)
+            except (ToolExecutionError, OSError, TimeoutError):
+                # Reachability is not a scope verdict: a filtered port must not
+                # be reported as an out-of-scope target.
+                self._emit(VERDICT_UNREACHABLE)
                 writer.close()
                 return
             # the connection is up: audit it now, volume follows on the totals

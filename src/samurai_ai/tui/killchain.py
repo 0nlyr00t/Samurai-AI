@@ -422,17 +422,15 @@ def hosts_mentioned(text: str) -> list[str]:
 
 
 def available_targets(scope: ScopeContract, touched: Iterable[str]) -> list[str]:
-    """Return sorted in-scope domain names from successfully reached hosts."""
+    """Return sorted in-scope reached hosts, including reached concrete IPs."""
     targets: list[str] = []
     for host in sorted({item.lower() for item in touched}):
+        if "*" in host or not scope.evaluate(host).allowed:
+            continue
         try:
             ip_address(host)
         except ValueError:
             pass
-        else:
-            continue
-        if "*" in host or not scope.evaluate(host).allowed:
-            continue
         targets.append(host)
     return targets
 

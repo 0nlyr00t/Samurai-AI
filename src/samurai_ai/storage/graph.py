@@ -24,7 +24,7 @@ from samurai_ai.storage.database import Database
 _PROTECTED_PAYLOAD = (
     "dedup_key",
     "writer_epoch",
-    "planner_round_id",
+    "master_round_id",
     "lease_owner",
     "lease_token",
     "lease_expires_at",
@@ -56,7 +56,7 @@ class GraphRepository:
             INSERT INTO exploration_nodes(
                 id, operation_id, task_id, kind, state, payload, priority,
                 blocked_reason, delete_reason, created_by, created_at, updated_at,
-                completed_at, dedup_key, writer_epoch, planner_round_id,
+                completed_at, dedup_key, writer_epoch, master_round_id,
                 lease_owner, lease_token, lease_expires_at, attempt
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
@@ -76,7 +76,7 @@ class GraphRepository:
                 node.completed_at.isoformat() if node.completed_at else None,
                 str(node.payload.get("dedup_key", "")),
                 _payload_int(node.payload, "writer_epoch"),
-                str(node.payload.get("planner_round_id", "")),
+                str(node.payload.get("master_round_id", "")),
                 str(node.payload.get("lease_owner", "")),
                 str(node.payload.get("lease_token", "")),
                 node.payload.get("lease_expires_at"),
@@ -186,7 +186,7 @@ class GraphRepository:
                     "reopened_at": now.isoformat(),
                     "recovery_required": False,
                     "writer_epoch": writer_epoch,
-                    "planner_round_id": round_id,
+                    "master_round_id": round_id,
                     "lease_owner": "",
                     "lease_token": "",
                     "lease_expires_at": None,
@@ -196,7 +196,7 @@ class GraphRepository:
             cursor = connection.execute(
                 """
                 UPDATE exploration_nodes
-                SET state = 'open', payload = ?, writer_epoch = ?, planner_round_id = ?,
+                SET state = 'open', payload = ?, writer_epoch = ?, master_round_id = ?,
                     lease_owner = '', lease_token = '', lease_expires_at = NULL,
                     attempt = 0, blocked_reason = NULL, delete_reason = NULL,
                     completed_at = NULL, updated_at = ?
@@ -420,6 +420,7 @@ class GraphRepository:
                     "lease_expires_at": expires.isoformat(),
                     "attempt": attempt,
                     "recovery_required": False,
+                    "budget_started_at": now.isoformat(),
                 }
             )
             cursor = connection.execute(
@@ -860,20 +861,16 @@ class GraphRepository:
             return False
         if row["kind"] == NodeKind.FACT.value:
             return bool(row["state"] == NodeState.CONFIRMED.value)
-        if row["kind"] != NodeKind.INTENT.value or row["state"] != NodeState.DONE.value:
+        if row["kind"] != NodeKind.INTENT.value or row["state"] not in {
+            NodeState.DONE.value,
+            NodeState.EXHAUSTED.value,
+        }:
             return False
-        return bool(
-            connection.execute(
-                """
-                SELECT 1 FROM exploration_edges e
-                JOIN exploration_nodes f ON f.id = e.dst_id
-                WHERE e.src_id = ? AND e.rel = 'yields' AND f.state = 'confirmed'
-                LIMIT 1
-                """,
-                (prerequisite_id,),
-            ).fetchone()
-            is not None
-        )
+        # A terminal prerequisite without a confirmed yielded fact is a soft
+        # dependency: waiting forever would deadlock every child of an
+        # exhausted analysis intent. The graph still records whether a proof
+        # fact existed; Master sees prerequisite_without_fact in the snapshot.
+        return True
 
     @staticmethod
     def _require_engine_writer(

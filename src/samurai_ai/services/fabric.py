@@ -51,7 +51,7 @@ class CapabilityLine(BaseModel):
 
 
 class CapabilitySummary(BaseModel):
-    """Short facts for the planner: not the whole catalogue."""
+    """Short facts for the master: not the whole catalogue."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -67,7 +67,7 @@ class CapabilitySummary(BaseModel):
 
 
 def profile_summary(profile: EnvironmentProfile) -> CapabilitySummary:
-    """Turn a detected profile into the few facts a planner needs."""
+    """Turn a detected profile into the few facts a master needs."""
     notes: list[str] = []
     if profile.offline:
         notes.append("offline: nothing can be installed, only present tools run")

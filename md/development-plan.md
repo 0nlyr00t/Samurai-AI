@@ -14,7 +14,7 @@
 - Governed operation playbooks for bug bounty, CTF/HTB, red team and operation planning.
 - Evidence ledger, immutable artifacts, findings, flags, hypotheses and readiness reports.
 - TUI with kill chain, context hints, notices, scope rationale and operator rollback.
-- Agent planner/executor with recovery, context compaction, guarded tool calls,
+- Agent master/executor with recovery, context compaction, guarded tool calls,
   execution modes and honest terminal verdicts.
 - Governed tool draft → operator review → trusted install → provision → healthcheck.
 - Linux production isolation with fail-closed unattended execution.
@@ -42,15 +42,15 @@
   proposing/verification ToolRuns, canonical finding dedup and idempotent
   learning outcomes driven only by independent verified findings. SQLite
   migration 46 persists dedup identity and per-finding/skill outcome uniqueness.
-- Persistent exploration domain/storage foundation: strict planner/intent contracts,
+- Persistent exploration domain/storage foundation: strict master/intent contracts,
   code-enforced admission and scoped negatives, serial prerequisites, atomic fenced
   leases, resumable checkpoints, paginated context and CAS planning progress. Migrations
   47–48 persist per-operation legacy/shadow/engine writers and scheduler mode; A9 resolves
   new operations to the engine writer from `agent.exploration_mode` (default engine).
-- Structured exploration planner and single-flight shadow engine: bounded snapshots,
+- Structured exploration master and single-flight shadow engine: bounded snapshots,
   strict JSON decisions, coalesced wakes, trailing replans, post-round state validation,
   bounded recovery and read-only shadow telemetry. Isolated engine tests additionally
-  verify round/fingerprint fencing and checkpoint restart. Planner calls maintain bounded
+  verify round/fingerprint fencing and checkpoint restart. Master calls maintain bounded
   round heartbeats, reuse operator approval and fail fast on unsupported structured-output
   routes before provider I/O. Production engine dispatch is explicit per operation; A8
   connects goal-driven TUI and Bench engine adapters to the same persisted driver.
@@ -71,7 +71,7 @@
   verified learning outcome application stays idempotent.
 - Coverage and completion gate: methodology cells distinguish covered, exact scoped
   negative, reasoned not-applicable, waiting, operator-waived and unresolved blocked/
-  stale states; explicit `coverage.waived` events persist operator decisions. Planner
+  stale states; explicit `coverage.waived` events persist operator decisions. Master
   selects falsifiable drafts within `MAX_OPEN_INTENTS`, while engine completion accounts
   for applicable coverage, open intents, unvalidated candidates, pending execution/
   approvals, missing proof and projection issues without changing legacy completion.
@@ -84,10 +84,10 @@
   measures the chosen CLI/TUI adapter and scripted CLI/TUI engine scenarios produce the
   same domain-event sequence.
 - A8T/A9 rollout: the tooling decision gate defers all five conditional tooling
-  additions until paired tool-specific evidence exists. Short Planner/Worker/Verifier
+  additions until paired tool-specific evidence exists. Short Master/Worker/Verifier
   doctrines cover distinct mechanisms, evidence deepening, checkpoints, falsify-before-
   finding and budget wrap-up while critical rules stay code-enforced. Paired A/B supports
-  `legacy`, `Planner-only` (engine+shadow scheduler) and `Planner + scheduler`
+  `legacy`, `Master-only` (engine+shadow scheduler) and `Master + scheduler`
   (engine+ranked scheduler); ranked only reorders existing ready intents. New operations
   default to engine+shadow from `agent.exploration_mode`/`agent.scheduler_mode`, with
   persisted writer/scheduler and rollback through `samurai settings set
@@ -128,7 +128,7 @@ events/chat_tail`, switch/token latency, runtime handles and retained ToolBlock 
 
 - TUI engine status integration (T5): passive `ExplorationEngine.on_progress` updates a
   per-runtime progress cache and invalidates hidden/active views without tab polling,
-  planner calls or a second heartbeat. F2 Status/Usage Inspector, `/status` and the
+  master calls or a second heartbeat. F2 Status/Usage Inspector, `/status` and the
   status bar show engine state, reason and next wake from one bounded persisted read;
   operations strip and ticks stay on cached values (zero SQLite). Hidden and active tabs
   materialize the same planning progress at activation time; T5 gates live in
@@ -136,7 +136,7 @@ events/chat_tail`, switch/token latency, runtime handles and retained ToolBlock 
 
 - A10 legacy planning cleanup: production `AgentOrchestrator._plan()` was removed and
   the old goal-driven TUI loop body moved out of `tui/chat.py`. Compatibility adapters
-  `agents/legacy_planner.py` and `tui/legacy_chat.py` keep `run_task`, `resume`,
+  `agents/legacy_master.py` and `tui/legacy_chat.py` keep `run_task`, `resume`,
   `repair_interrupted` and `_chat_loop` working for persisted legacy operations and
   rollout rollback through `0.21.x` (`md/compatibility.md`); engine production paths
   do not call them. Recovery drill gate and cleanup report are in

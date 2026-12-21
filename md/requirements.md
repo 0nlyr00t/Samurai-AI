@@ -121,7 +121,7 @@ Samurai AI объединяет дисциплину DSH, инструмента
 
 ### Модели, агенты и инструменты
 
-- **FR-06 — Model Router [MVP].** Несколько провайдеров и отдельные модели для planner, executor, parser, verifier. Отображаются стоимость, контекст и маршрут данных. Provider layer должен поддерживать расширяемый реестр моделей и capability negotiation: OpenAI, Anthropic, Google Gemini, Azure OpenAI, AWS Bedrock, DeepSeek, xAI, Qwen, Moonshot/Kimi, Mistral, OpenRouter и OpenAI-compatible endpoints. Локальные модели через Ollama поддерживаются как first-class provider с health check, model discovery и явным индикатором локального маршрута данных; LM Studio/vLLM подключаются через OpenAI-compatible интерфейс.
+- **FR-06 — Model Router [MVP].** Несколько провайдеров и отдельные модели для master, executor, parser, verifier. Отображаются стоимость, контекст и маршрут данных. Provider layer должен поддерживать расширяемый реестр моделей и capability negotiation: OpenAI, Anthropic, Google Gemini, Azure OpenAI, AWS Bedrock, DeepSeek, xAI, Qwen, Moonshot/Kimi, Mistral, OpenRouter и OpenAI-compatible endpoints. Локальные модели через Ollama поддерживаются как first-class provider с health check, model discovery и явным индикатором локального маршрута данных; LM Studio/vLLM подключаются через OpenAI-compatible интерфейс.
 - **FR-07 — Tool Registry [MVP].** Каждый инструмент имеет capabilities, схемы ввода/вывода, версию, risk class, timeout, resource limits и требования к окружению.
 - **FR-08 — Native Adapters и MCP [MVP].** Локальные адаптеры и MCP stdio/HTTP, allowlist, health check, диагностика и отложенная загрузка описаний инструментов.
 - **FR-09 — Sandbox и Process Manager [MVP].** Изолированное выполнение с ограничениями CPU/RAM/диска/сети, background tasks, pause, stop, timeout и логи без блокировки TUI.
@@ -745,7 +745,7 @@ PLAN | ASK | R1 PASSIVE | TASKS:2 | COST:0.84 | /help
 - ограниченный качественный набор адаптеров плюс MCP;
 - sandbox, background tasks и аварийная остановка;
 - assets, evidence, findings и отчеты;
-- базовый ATT&CK planner;
+- базовый ATT&CK master;
 - восстановление операций;
 - начальный regression/evaluation suite.
 

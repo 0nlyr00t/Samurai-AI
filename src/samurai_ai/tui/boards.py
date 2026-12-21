@@ -233,6 +233,7 @@ class BoardController:
             check_rows,
             domain_rows,
             domain_snapshot,
+            summarise,
             surface_rows,
         )
         from samurai_ai.tui.killchain import hosts_in, scope_rows
@@ -241,10 +242,12 @@ class BoardController:
             return []
         snapshot = domain_snapshot(self)
         if snapshot is not None:
-            rows = [
-                ("group", self.translator.t("board.group.checks"), "")
-            ]
-            for row in domain_rows(snapshot):
+            projected = domain_rows(snapshot)
+            rows = self._coverage_summary_rows(
+                projected, snapshot.covered, snapshot.total
+            )
+            rows.append(("group", self.translator.t("board.group.checks"), ""))
+            for row in projected:
                 label = f"{MARKERS[row.state]} [{self.translator.t('cov.' + row.state.value)}] "
                 label += row.target
                 if row.reason:
@@ -263,10 +266,14 @@ class BoardController:
         ]
         # coverage keeps its own reason list even though TARGETS hides exclusions
         excluded = list(self.operation.scope.excludes)
-        rows = []
+        surface = surface_rows(targets, touched, excluded)
+        checks = check_rows(self._hunt_tasks())
+        all_rows = [*surface, *checks]
+        covered, total = summarise(all_rows)
+        rows = self._coverage_summary_rows(all_rows, covered, total)
         for group_key, group in (
-            ("board.group.surface", surface_rows(targets, touched, excluded)),
-            ("board.group.checks", check_rows(self._hunt_tasks())),
+            ("board.group.surface", surface),
+            ("board.group.checks", checks),
         ):
             rows.append(("group", self.translator.t(group_key), ""))
             for row in group:
@@ -276,6 +283,34 @@ class BoardController:
                     label += f" — {row.reason}"
                 rows.append(("item", f"{row.kind}:{row.target}", label))
         return rows
+
+    def _coverage_summary_rows(
+        self, rows: list[Any], covered: int, total: int
+    ) -> list[Row]:
+        from samurai_ai.tui.coverage import CoverageState
+
+        pending = sum(row.state is CoverageState.PENDING for row in rows)
+        blocked = sum(
+            row.state
+            in {CoverageState.BLOCKED_SCOPE, CoverageState.BLOCKED_POLICY}
+            for row in rows
+        )
+        na = sum(row.state is CoverageState.NOT_APPLICABLE for row in rows)
+        return [
+            (
+                "group",
+                self.translator.t("cov.summary", covered=covered, total=total),
+                "",
+            ),
+            (
+                "group",
+                self.translator.t(
+                    "cov.counts", pending=pending, blocked=blocked, na=na
+                ),
+                "",
+            ),
+            ("group", self.translator.t("cov.hint"), ""),
+        ]
 
     def _coverage_open(self, item_id: str) -> None:
         """Enter on a coverage row goes to the thing still to be checked."""

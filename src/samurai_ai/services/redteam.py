@@ -25,6 +25,7 @@ from samurai_ai.domain.operations import (
     OperationStatus,
 )
 from samurai_ai.domain.redteam import (
+    ROE_APPROVAL_ACTION,
     AttackPathError,
     AttackStep,
     AttackStepNotFoundError,
@@ -174,7 +175,7 @@ class RedTeamService:
         )
         self.kernel.request_approval(
             operation_id,
-            "Approve ROE and attack path",
+            ROE_APPROVAL_ACTION,
             RiskClass.R3,
             reason=f"threat profile: {roe.threat_profile}",
             requested_by="operator",

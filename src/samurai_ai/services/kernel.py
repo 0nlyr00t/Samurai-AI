@@ -48,7 +48,8 @@ from samurai_ai.domain.kernel import (
     TaskStateError,
     TaskStatus,
 )
-from samurai_ai.domain.operations import Operation, OperationEvent, OperationStatus
+from samurai_ai.domain.operations import Operation, OperationEvent, OperationMode, OperationStatus
+from samurai_ai.domain.redteam import ROE_APPROVAL_ACTION
 from samurai_ai.services.operations import OperationService
 from samurai_ai.storage.execution import ToolRunRepository
 from samurai_ai.storage.graph import GraphRepository
@@ -168,6 +169,44 @@ class KernelService:
     def get_current_plan(self, operation_id: str) -> OperationPlan | None:
         self.operations.get(operation_id)
         return self.kernel.get_current_plan(operation_id)
+
+    def require_executable_plan(
+        self, operation_id: str, *, required: bool = True
+    ) -> OperationPlan | None:
+        """Central execution gate: live operation, approved plan, role-played ROE."""
+        operation = self.operations.get(operation_id)
+        if operation.status in (
+            OperationStatus.COMPLETE,
+            OperationStatus.PAUSED,
+            OperationStatus.BLOCKED,
+        ):
+            raise KernelPreconditionError(
+                f"operation {operation_id} is {operation.status.value}; execution is closed"
+            )
+        plan = self.get_current_plan(operation_id)
+        if plan is None:
+            if required:
+                raise KernelPreconditionError(
+                    f"operation {operation_id} has no current plan"
+                )
+            return None
+        if not plan.approved:
+            raise KernelPreconditionError(
+                f"current plan {plan.id} is not approved"
+            )
+        if operation.mode is OperationMode.RED_TEAM:
+            pending = [
+                approval
+                for approval in self.kernel.list_approvals(
+                    operation_id, status=ApprovalStatus.PENDING
+                )
+                if approval.action == ROE_APPROVAL_ACTION
+            ]
+            if pending:
+                raise KernelPreconditionError(
+                    f"operation {operation_id} is waiting for ROE approval {pending[0].id}"
+                )
+        return plan
 
     def start_task(self, operation_id: str, task_id: str) -> OperationPlan:
         def mutate(plan: OperationPlan) -> tuple[str, dict[str, Any]]:

@@ -93,7 +93,9 @@ class SemanticAction(BaseModel):
     technique: str
     auth_context_hash: str
     payload_class: str
-    parameter_keys: tuple[str, ...]
+    payload_hash: str = ""
+    parameter_hash: str = ""
+    parameter_keys: tuple[str, ...] = ()
     fingerprint: str
 
     @property
@@ -105,6 +107,8 @@ class SemanticAction(BaseModel):
             "technique": self.technique[:120],
             "auth_context_hash": self.auth_context_hash,
             "payload_class": self.payload_class,
+            "payload_hash": self.payload_hash,
+            "parameter_hash": self.parameter_hash,
             "parameter_keys": self.parameter_keys,
         }
 
@@ -137,7 +141,19 @@ def semantic_action(tool_id: str, params: dict[str, Any]) -> SemanticAction:
     )
     payload_keys = tuple(key for key in _PAYLOAD_KEYS if key in relevant)
     payload_class = "+".join(payload_keys) or "none"
+    payload_values = {
+        key: (
+            command_signature(relevant[key])
+            if key == "command"
+            and tool_id == "shell.exec"
+            and isinstance(relevant[key], str)
+            else relevant[key]
+        )
+        for key in payload_keys
+    }
+    payload_hash = _digest(payload_values) if payload_values else "none"
     parameter_keys = tuple(sorted(relevant))
+    parameter_hash = _digest(relevant)
     references = {key: relevant[key] for key in _REFERENCE_KEYS if key in relevant}
     material = {
         "tool_id": tool_id,
@@ -146,6 +162,7 @@ def semantic_action(tool_id: str, params: dict[str, Any]) -> SemanticAction:
         "technique": technique,
         "auth": auth,
         "payload_class": payload_class,
+        "payload_hash": payload_hash,
         "parameter_keys": parameter_keys,
     }
     return SemanticAction(
@@ -154,9 +171,28 @@ def semantic_action(tool_id: str, params: dict[str, Any]) -> SemanticAction:
         technique=technique,
         auth_context_hash=_digest(auth),
         payload_class=payload_class,
+        payload_hash=payload_hash,
+        parameter_hash=parameter_hash,
         parameter_keys=parameter_keys,
         fingerprint=_digest(material),
     )
+
+
+def semantic_repeat_kind(previous: SemanticAction, current: SemanticAction) -> str:
+    """Classify a repeated call without ever exposing raw payload values."""
+    if previous.fingerprint == current.fingerprint:
+        if previous.parameter_hash == current.parameter_hash:
+            return "exact_repeat"
+        return "cosmetic_retry"
+    if (
+        previous.tool_id == current.tool_id
+        and previous.target_hash == current.target_hash
+        and previous.technique == current.technique
+        and previous.auth_context_hash == current.auth_context_hash
+        and previous.payload_hash != current.payload_hash
+    ):
+        return "same_site_different_payload"
+    return "new"
 
 
 class ScheduledJob(BaseModel):
@@ -465,4 +501,5 @@ __all__ = [
     "resource_key",
     "risk_units",
     "semantic_action",
+    "semantic_repeat_kind",
 ]

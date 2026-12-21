@@ -1134,7 +1134,7 @@ class BenchRunner:
         if payload.get("agent_run_id"):
             return "worker"
         if task_kind == "planning":
-            return "planner"
+            return "master"
         if task_kind:
             return "worker"
         return "other"
@@ -1363,6 +1363,35 @@ class BenchRunner:
             run.id in oracle_ids and run.status is not ToolRunStatus.COMPLETED
             for run in self.execution.list_runs(operation_id)
         )
+        validated_findings = [
+            finding
+            for finding in findings
+            if finding.status
+            in {FindingStatus.VALIDATED, FindingStatus.REPORTED, FindingStatus.FIXED}
+        ]
+        canonical_validated = len(
+            {
+                finding.duplicate_of or finding_dedup_key(finding)
+                for finding in validated_findings
+            }
+        )
+        raw_validated = event_metrics.validated_findings
+        engine_rounds = [
+            event for event in events if event["type"] == "exploration.engine.round"
+        ]
+        planning_rounds = len(engine_rounds) if engine_rounds else len(calls)
+        master_stalls = (
+            sum(
+                event["payload"].get("result") == "stalled"
+                for event in engine_rounds
+            )
+            if engine_rounds
+            else sum(
+                event["type"] == "chat.turn.end"
+                and event["payload"].get("code") == "stalled"
+                for event in events
+            )
+        )
         return BenchMetrics(
             wall_seconds=round(time.monotonic() - started, 3),
             steps_spent=sum(goal.spent_steps for goal in goals),
@@ -1400,6 +1429,9 @@ class BenchRunner:
             graph_nodes=len(graph),
             candidate_findings=event_metrics.candidate_findings,
             validated_findings=event_metrics.validated_findings,
+            raw_validated_findings=raw_validated,
+            canonical_validated_findings=canonical_validated,
+            duplicate_validated_findings=max(0, raw_validated - canonical_validated),
             reported_findings=event_metrics.reported_findings,
             positive_facts=event_metrics.positive_facts,
             negative_facts=event_metrics.negative_facts,
@@ -1426,21 +1458,17 @@ class BenchRunner:
             ground_truth_total=len(scenario.ground_truth),
             unmatched_validated_findings=max(
                 0,
-                event_metrics.validated_findings
+                canonical_validated
                 - int(ground_truth["true_validated_findings"]),
             ),
-            planner_cost_usd=round(role_costs.get("planner", 0.0), 6),
+            master_cost_usd=round(role_costs.get("master", 0.0), 6),
             worker_cost_usd=round(role_costs.get("worker", 0.0), 6),
             verifier_cost_usd=round(role_costs.get("verifier", 0.0), 6),
             other_cost_usd=round(role_costs.get("other", 0.0), 6),
             applicable_coverage_covered=coverage.tested,
             applicable_coverage_total=coverage.total,
-            planning_rounds=len(calls),
-            planner_stalls=sum(
-                event["type"] == "chat.turn.end"
-                and event["payload"].get("code") == "stalled"
-                for event in events
-            ),
+            planning_rounds=planning_rounds,
+            master_stalls=master_stalls,
             duplicate_intents=sum(count - 1 for count in intent_identities.values()),
             repeated_tool_calls=sum(count - 1 for count in tool_run_actions.values()),
             invalid_actions=event_metrics.invalid_actions,
