@@ -46,7 +46,7 @@ class EvidenceBinder:
                 current = self.kernel.get_finding_by_id(finding.id)
                 if ref.id not in current.evidence_ids:
                     if current.status in (FindingStatus.CANDIDATE, FindingStatus.VALIDATING):
-                        self.kernel.attach_evidence(finding.id, ref.id)
+                        self.kernel.attach_evidence(finding.id, ref.id, proposal=False)
                     else:
                         self.kernel.attach_resolved_evidence(finding.id, ref.id)
             elif ref.kind in (EvidenceKind.TRAFFIC, EvidenceKind.CONTROL):

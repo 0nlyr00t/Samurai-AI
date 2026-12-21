@@ -27,6 +27,7 @@ from samurai_ai.domain.evidence import (
     run_is_proof,
 )
 from samurai_ai.domain.execution import SecretRedactor, ToolRunStatus
+from samurai_ai.domain.finding_identity import FindingIdentity, evidence_identity_hash
 from samurai_ai.domain.graph import GraphNode, NodeState
 from samurai_ai.domain.hypotheses import hypothesis_coverage
 from samurai_ai.domain.kernel import (
@@ -37,9 +38,10 @@ from samurai_ai.domain.kernel import (
     FindingSeverity,
     KernelError,
 )
+from samurai_ai.domain.operations import OperationEvent
 from samurai_ai.services.goals import GoalService
 from samurai_ai.services.graph import GraphService
-from samurai_ai.services.kernel import KernelService
+from samurai_ai.services.kernel import DuplicateFindingError, KernelService
 from samurai_ai.services.operations import OperationService
 
 if TYPE_CHECKING:
@@ -159,9 +161,12 @@ class FinalizationService:
     def evidence(self, operation_id: str) -> CompletionEvidence:
         """Proof recorded since the current goal began."""
         goal = self.goals.current(operation_id)
+        from samurai_ai.services.proof import ProofVerifier
+
+        verified = ProofVerifier(self.operations, self.kernel).verified_findings(operation_id)
         return CompletionEvidence.collect(
             self.graph.for_operation(operation_id),
-            self.kernel.kernel.list_findings(operation_id),
+            (proof.finding for proof in verified),
             self.kernel.kernel.list_artifacts(operation_id),
             since=self.goals.evidence_since(goal) if goal is not None else None,
         )
@@ -177,6 +182,11 @@ class FinalizationService:
         title: str,
         severity: FindingSeverity = FindingSeverity.INFO,
         summary: str = "",
+        proposed_by: str = "system",
+        actor: str = "system",
+        asset: str = "",
+        parameter: str = "",
+        root_cause: str = "",
     ) -> Finding:
         """Create and attach a finding atomically from an existing proven fact."""
         fact = self.graph.get(fact_id)
@@ -184,15 +194,57 @@ class FinalizationService:
             raise FinalizationError(
                 f"fact {fact_id} has no artifact or is not confirmed — evidence first"
             )
-        with self.database.transaction():
-            finding = self.kernel.create_finding(
-                operation_id,
-                title,
-                severity=severity,
-                summary=summary,
+        artifact_ids = tuple(
+            str(item) for item in cast("list[str]", fact.payload.get("artifact_ids") or [])
+        )
+        artifact_rows = tuple(
+            artifact
+            for artifact_id in artifact_ids
+            if (artifact := self.kernel.kernel.get_artifact(artifact_id)) is not None
+        )
+        identity = FindingIdentity(
+            asset=asset,
+            parameter=parameter,
+            root_cause=root_cause,
+            actor=actor,
+            title=title,
+            summary=summary,
+            evidence_hash=evidence_identity_hash(artifact_rows),
+        )
+        proposal_runs = tuple(
+            dict.fromkeys(
+                artifact.source_run_id
+                for artifact in artifact_rows
+                if artifact.source_run_id
             )
-            for artifact_id in cast("list[str]", fact.payload.get("artifact_ids") or []):
-                finding = self.kernel.attach_evidence(finding.id, str(artifact_id))
+        )
+        with self.database.transaction():
+            try:
+                finding = self.kernel.create_finding(
+                    operation_id,
+                    title,
+                    severity=severity,
+                    summary=summary,
+                    proposed_by=proposed_by,
+                    proposing_run_ids=proposal_runs,
+                    identity=identity,
+                    verification_task_id=fact.task_id,
+                    verification_parent_fact_id=fact.id,
+                )
+            except DuplicateFindingError as exc:
+                finding = self.kernel.get_finding_by_id(exc.existing_finding_id)
+                self.operations.repository.append_event(
+                    OperationEvent(
+                        operation_id=operation_id,
+                        event_type="finding.duplicate-candidate",
+                        payload={
+                            "dedup_key": identity.key,
+                            "existing_finding_id": finding.id,
+                            "title": title,
+                        },
+                    )
+                )
+            finding = self.kernel.merge_finding_evidence(finding.id, artifact_ids)
             self.graph.attach_finding(fact.id, finding.id)
         return finding
 

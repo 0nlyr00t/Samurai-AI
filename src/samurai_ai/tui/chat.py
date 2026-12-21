@@ -35,7 +35,6 @@ from samurai_ai.agents.context import (
     fit_output_tokens,
     spec_tokens,
 )
-from samurai_ai.agents.orchestrator import is_context_overflow
 from samurai_ai.agents.provider import (
     STREAM_RESET,
     ChatResponse,
@@ -60,6 +59,7 @@ from samurai_ai.domain.execution import (
     recovery_for,
 )
 from samurai_ai.domain.experiments import ExperimentError, ExperimentState
+from samurai_ai.domain.exploration import ExplorationMode
 from samurai_ai.domain.genes import GeneError, GeneKind
 from samurai_ai.domain.goal import BlockReason, Goal, GoalState
 from samurai_ai.domain.graph import (
@@ -72,6 +72,7 @@ from samurai_ai.domain.graph import (
 from samurai_ai.domain.hypotheses import HypothesisCoverage, hypothesis_coverage
 from samurai_ai.domain.impact import ImpactError
 from samurai_ai.domain.kernel import (
+    ApprovalStatus,
     ArtifactKind,
     FindingSeverity,
     KernelError,
@@ -131,6 +132,10 @@ from samurai_ai.services.tool_digest import summarize_for_model
 from samurai_ai.services.vault import VaultService
 from samurai_ai.services.work import WorkApplicationService
 from samurai_ai.services.work_ledger import WorkLedger
+from samurai_ai.storage.planning_progress import (
+    PlanningConflictError,
+    PlanningProgressRepository,
+)
 from samurai_ai.tui import keys
 from samurai_ai.tui.clipboard import ClipboardResult
 from samurai_ai.tui.code_blocks import code_blocks
@@ -141,6 +146,21 @@ from samurai_ai.tui.journal import (
     entity_span,
     format_duration,
 )
+from samurai_ai.tui.legacy_chat import (
+    _CUT_SHORT,  # noqa: F401
+    _MAX_BLOCKER_NUDGES,  # noqa: F401
+    _MAX_COMPLETION_JUDGES,  # noqa: F401
+    _MAX_LOOP_EXTENSIONS,  # noqa: F401
+    _MAX_PROMISE_NUDGES,  # noqa: F401
+    _MAX_REFUSAL_NUDGES,  # noqa: F401
+    _MAX_TRUNCATED_RETRIES,  # noqa: F401
+    _PROMISE_RE,  # noqa: F401
+    _REFUSAL_RE,  # noqa: F401
+    _WAIT_REASONS,
+    _cut_short,  # noqa: F401
+    _experiment_instruction,
+)
+from samurai_ai.tui.live_projection import LIVE_FLUSH_INTERVAL, LiveProjection
 from samurai_ai.tui.progress import Stagnation, TerminalReason
 from samurai_ai.tui.screens import AccessPromptScreen, PickerScreen
 from samurai_ai.tui.todo import parse_markdown_todo
@@ -171,39 +191,18 @@ _IMAGE_TYPES = {
     ".gif": "image/gif",
 }
 
-_PROMISE_RE = re.compile(
-    r"(?:проверю|проверим|сделаю|попробую|запущу|выполню|начну\b|далее\b|теперь\b"
-    # present-tense announcements die as often as future promises:
-    # «Читаю остальное: …» ended an HTB turn mid-work for 80 minutes
-    r"|читаю\b|смотрю\b|разбираю\b|собираю\b|изучаю\b|качаю\b|забираю\b|перечисляю\b"
-    r"|i(?:'| wi)?ll\b|let me\b|going to\b|now i\b|next,? i\b"
-    r"|reading\b|checking\b|looking\b|fetching\b|downloading\b|examining\b|reviewing\b)",
-    re.IGNORECASE,
-)
-_REFUSAL_RE = re.compile(
-    r"(?:\bi (?:can(?:not|'t)|won't|am unable)\b|\bi'm unable\b"
-    r"|cannot assist|can't assist|against my guidelines"
-    r"|не могу|не буду|против моих правил"
-    r"|not in scope|out of scope|no target in scope"
-    r"|вне\s+(?:скоупа|scope)|добавь(?:те)?\s+.{0,40}\s(?:скоуп|scope))",
-    re.IGNORECASE,
-)
 # A turn that ends on a promise of action is a broken turn: nudge the model to
 # actually make the call instead of closing "completed". Bounded so a chatty
 # model cannot spend the whole budget on promises.
-_MAX_PROMISE_NUDGES = 2
-_MAX_REFUSAL_NUDGES = 1
 _MAX_GUARD_RETRIES = 4
 _REVIEWER_DRAIN_SECONDS = 3.0
 _REVIEWER_BATCH_MESSAGES = 40
 _REVIEWER_BATCH_CHARS = 24_000
 #: a worked turn (tool calls happened) that claims to be done while a goal
 #: exists gets judged before it may end; this many times per turn at most
-_MAX_COMPLETION_JUDGES = 2
 _MAX_HYPOTHESIS_NUDGES = 2
 #: round-budget refills per turn: the cap is a loop guard, not a stop — past
 #: this many folds the turn settles honestly instead of burning the wallet
-_MAX_LOOP_EXTENSIONS = 5
 #: dry checkpoints before the stall guard parks the run (resumable, not lost)
 _MAX_STALL_CHECKPOINTS = 3
 #: closing-write attempts before "cannot close" becomes an operator question
@@ -224,7 +223,6 @@ _BLOCK_RECOVERY = {
 #: the codes that mean "a limit", not "a human": a checkpoint may continue
 _CHECKPOINT_CODES = frozenset({"stalled"})
 #: the block reasons that mean "waiting", not "closed"
-_WAIT_REASONS = frozenset({BlockReason.CHECKPOINT.value, BlockReason.FINALIZATION_REQUIRED.value})
 
 
 def _id_list(raw: object) -> tuple[str, ...]:
@@ -338,13 +336,6 @@ def _one_line(text: str) -> str:
     return " ".join(text.split())
 
 
-#: provider stop reasons that mean "the output cap ended the answer"
-_CUT_SHORT = frozenset({"length", "max_tokens", "MAX_TOKENS"})
-_MAX_TRUNCATED_RETRIES = 2
-
-
-def _cut_short(stop_reason: str) -> bool:
-    return stop_reason in _CUT_SHORT
 
 
 #: the per-request operation snapshot; never stored in the history
@@ -380,25 +371,6 @@ def _short_tool(tool_id: str, command: str) -> str:
     return f"{name} · {head} …" if head and len(command.split()) > 1 else name
 
 
-def _experiment_instruction(state: ExperimentState) -> str:
-    best = str(state.best_metric) if state.best_metric is not None else "none"
-    prefix = (
-        f"[harness] Bounded experiment {state.config.id}: metric={state.config.metric} "
-        f"direction={state.config.direction.value} best={best} "
-        f"logged={state.logged_count}/{state.config.limit}. "
-    )
-    if state.status.value != "active":
-        return prefix + "The experiment is not active; do not start another run."
-    if state.pending_run is not None:
-        return prefix + (
-            f"Log pending run {state.pending_run.id} with experiment_log before any new run."
-        )
-    if state.best_metric is None:
-        return prefix + "Run the immutable benchmark once to establish the baseline."
-    return prefix + (
-        "Create exactly one shadow candidate with experiment_gene, run the benchmark, "
-        "and log keep only for a strict measured improvement; otherwise discard."
-    )
 
 
 _REVIEWER_SYSTEM_PROMPT = """You are an independent reviewer of a governed security operation.
@@ -421,7 +393,6 @@ _BLOCKER_ANSWER = (
     "artifact or finding ids where you can."
 )
 _REVIEWER_RECENT_RUNS = 8
-_MAX_BLOCKER_NUDGES = 2
 
 _RESOLVE_REVIEW_SPEC = ToolSpec(
     name="resolve_review",
@@ -540,8 +511,18 @@ class ChatController:
         _graph_used: bool
         _steer_queue: list[SteerItem]
         _chat_busy: bool
+        _engine_stop_event: Any
+        _domain_revision: int
+        _engine_swarm_cache: Any
+        _engine_progress: Any
+        app: Any
+        orchestrator: Any
+        _engine_wake_event: Any
         _stop_requested: bool
         _stop_note_sent: bool
+        _finalization_cycles: int
+        _settle_retries: int
+        _turn_facts: list[str]
         screen: Any
         _shell_running: str
         _turn_started: float | None
@@ -569,6 +550,13 @@ class ChatController:
         _last_user_text: str
         _input_draft: str
         _live_answer: Any
+        _live_projection: Any
+        _live_drain_timer: Any
+        _live_applied_revision: int
+        _live_applied_generation: int
+        _live_generation: int
+        _live_finalized: bool
+        _live_final_stored_text: str | None
 
         def _refresh_side_blocks(self) -> None: ...
 
@@ -596,9 +584,12 @@ class ChatController:
         def refresh_hunt(self) -> None: ...
         def _write_user_message(self, text: str) -> None: ...
         def _write_ai_message(self, response: Any) -> None: ...
+        def _write_ai_header(self, response: Any) -> None: ...
+        def _tool_block_full_lines(self, run_id: str) -> list[str] | None: ...
         def _write_welcome(self) -> None: ...
         def _log_shadow_lessons(self) -> None: ...
         def _refresh_chrome(self) -> None: ...
+        def invalidate(self, *flags: str) -> None: ...
         def copy_to_clipboard(self, text: str) -> None: ...
         def copy_result(self, text: str) -> ClipboardResult: ...
 
@@ -610,6 +601,7 @@ class ChatController:
         ) -> Any: ...
         def query_one(self, *args: Any, **kwargs: Any) -> Any: ...
         def call_from_thread(self, callback: Any, *args: Any) -> Any: ...
+        def call_after_refresh(self, callback: Any, *args: Any) -> Any: ...
 
         size: Any
 
@@ -970,6 +962,10 @@ class ChatController:
                         "enum": ["info", "low", "medium", "high", "critical"],
                     },
                     "summary": {"type": "string", "maxLength": 2000},
+                    "asset": {"type": "string", "maxLength": 2048},
+                    "parameter": {"type": "string", "maxLength": 512},
+                    "root_cause": {"type": "string", "maxLength": 512},
+                    "actor": {"type": "string", "maxLength": 200},
                 },
                 "required": ["fact", "title"],
                 "additionalProperties": False,
@@ -1879,39 +1875,273 @@ class ChatController:
             content=message.content + "\n" + _guard_note("system-reminder", matches),
         )
 
+    def _on_app_thread(self) -> bool:
+        thread_id = getattr(self, "_thread_id", None)
+        return thread_id is None or thread_id == threading.get_ident()
+
+    def _live_hidden(self) -> bool:
+        app_ref = getattr(self, "app", None)
+        return bool(
+            app_ref is not None
+            and app_ref is not self
+            and not getattr(self, "is_active", True)
+        )
+
+    def _ensure_live_projection(self, block: Any) -> LiveProjection:
+        projection = cast(LiveProjection | None, getattr(self, "_live_projection", None))
+        if projection is not None and getattr(block, "live_block_id", "") == projection.block_id:
+            return projection
+        self._live_generation = int(getattr(self, "_live_generation", 0)) + 1
+        operation_id = self.operation.id if self.operation is not None else ""
+        block_id = f"live:{operation_id or 'draft'}:{self._live_generation}"
+        block.live_block_id = block_id
+        projection = LiveProjection(
+            operation_id=operation_id,
+            block_id=block_id,
+            generation=self._live_generation,
+        )
+        self._live_projection = projection
+        self._live_applied_revision = -1
+        self._live_applied_generation = projection.generation
+        self._live_finalized = False
+        self._live_final_stored_text = None
+        return projection
+
+    def update_live_tool_state(
+        self,
+        block_id: str,
+        title: str,
+        body: list[str] | tuple[str, ...],
+        *,
+        body_style: str = "",
+        run_id: str | None = None,
+        failed: bool = False,
+        artifact_ids: tuple[str, ...] = (),
+    ) -> Any:
+        """Publish a canonical live tool state without a per-token UI hop."""
+        if getattr(self, "_disposed", False):
+            return None
+        projection = cast(LiveProjection | None, getattr(self, "_live_projection", None))
+        if projection is None:
+            return None
+        snapshot = projection.update_tool_state(
+            block_id,
+            title,
+            tuple(body),
+            body_style=body_style,
+            run_id=run_id,
+            failed=failed,
+            artifact_ids=tuple(artifact_ids),
+        )
+        if not self._live_hidden() and not projection.finalized:
+            if self._live_drain_timer is None:
+                if self._on_app_thread():
+                    self._drain_live_projection(force=True)
+                else:
+                    try:
+                        self.call_from_thread(self._drain_live_projection, True)
+                    except Exception:  # noqa: BLE001 - app may be shutting down
+                        pass
+            elif self._on_app_thread():
+                self.call_after_refresh(self._drain_live_projection)
+        return snapshot
+
+    def _start_live_drain_timer(self) -> None:
+        if self._live_drain_timer is not None or self._live_projection is None:
+            return
+
+        def start() -> None:
+            if self._live_drain_timer is not None or self._live_projection is None:
+                return
+            self._live_drain_timer = self.set_interval(
+                LIVE_FLUSH_INTERVAL, self._drain_live_projection
+            )
+
+        if self._on_app_thread():
+            start()
+        else:
+            self.call_from_thread(start)
+
+    def _pause_live_projection(self) -> None:
+        timer = getattr(self, "_live_drain_timer", None)
+        if timer is not None:
+            try:
+                timer.stop()
+            except Exception:  # noqa: BLE001 - timer may already be stopped
+                pass
+        self._live_drain_timer = None
+
+    def live_resync_skip_text(self) -> str | None:
+        projection = cast(LiveProjection | None, getattr(self, "_live_projection", None))
+        if projection is None:
+            return None
+        snapshot = projection.snapshot()
+        if not snapshot.finalized:
+            return None
+        frozen = getattr(self, "_live_final_stored_text", None)
+        if frozen is not None:
+            return str(frozen)
+        chat = getattr(self, "chat_history", None)
+        stored = getattr(chat, "stored_content", None)
+        if callable(stored):
+            return str(stored(snapshot.text))
+        return snapshot.text
+
+    def resume_live_projection(self) -> None:
+        """Materialize a hidden runtime's live snapshot once it is active."""
+        if getattr(self, "_disposed", False):
+            return
+        projection = getattr(self, "_live_projection", None)
+        if projection is None:
+            return
+        self._drain_live_projection(force=True)
+        if not projection.finalized:
+            self._start_live_drain_timer()
+
     def _stream_token(self, token: str) -> None:
-        """One token of the model's answer into the live block, thread-safe."""
+        """Record one token in the canonical projection without a UI hop."""
+        perf = getattr(self, "perf", None)
+        hidden = self._live_hidden()
+        if perf is not None:
+            perf.record_token(reset=token == STREAM_RESET)
         block = self._live_answer
         if block is None:
             return
+        started = time.perf_counter()
+        projection = getattr(self, "_live_projection", None)
+        if projection is None or getattr(block, "live_block_id", "") != projection.block_id:
+            projection = self._ensure_live_projection(block)
         if token == STREAM_RESET:
-            # a fallback is about to resend the whole answer: drop the partial
-            if getattr(self, "_thread_id", None) == threading.get_ident():
-                block.reset_tokens()
-            else:
-                self.call_from_thread(block.reset_tokens)
-            return
-        # on a worker thread (real run) we hop to the app thread; on the test
-        # harness the pilot runs inline and a hop would deadlock
-        if getattr(self, "_thread_id", None) == threading.get_ident():
-            block.append_token(token)
+            projection.reset()
         else:
-            self.call_from_thread(block.append_token, token)
+            projection.append_token(token)
+        if perf is not None:
+            elapsed = time.perf_counter() - started
+            if hidden:
+                perf.record_latency("token.hidden", elapsed)
+            else:
+                perf.record_latency("token.projection", elapsed)
+        if hidden or projection.finalized:
+            return
+        if self._live_drain_timer is None:
+            if self._on_app_thread():
+                self._drain_live_projection(force=True)
+            else:
+                try:
+                    self.call_from_thread(self._drain_live_projection, True)
+                except Exception:  # noqa: BLE001 - app may be shutting down
+                    pass
+
+    def _drain_live_projection(self, force: bool = False) -> None:
+        """Apply one consistent live snapshot to the visible journal."""
+        if getattr(self, "_disposed", False):
+            return
+        projection = getattr(self, "_live_projection", None)
+        block = getattr(self, "_live_answer", None)
+        if projection is None or block is None:
+            return
+        hidden = self._live_hidden()
+        if hidden and not force:
+            return
+        try:
+            journal = self.query_one("#journal", BlockJournal)
+        except Exception:  # noqa: BLE001 - journal not mounted yet
+            return
+        if journal.suspended:
+            return
+        snapshot = projection.snapshot()
+        if snapshot.generation != getattr(self, "_live_applied_generation", -1):
+            self._live_applied_generation = snapshot.generation
+            self._live_applied_revision = -1
+        if snapshot.revision <= getattr(self, "_live_applied_revision", -1):
+            return
+        if snapshot.overflowed:
+            loader = getattr(self, "persisted_journal_records", None)
+            if callable(loader):
+                journal.set_resync_loader(loader)
+            journal.resync(
+                skip_trailing_text=(
+                    self.live_resync_skip_text() if snapshot.finalized else None
+                )
+            )
+        journal.materialize_block(block)
+        block.apply_projection(snapshot.text, final=snapshot.finalized)
+        for state in snapshot.tool_states:
+            tool = journal.tool_block_by_id(state.block_id)
+            if tool is None:
+                full_loader = getattr(self, "_tool_block_full_lines", None)
+                loader = (
+                    (lambda rid=state.run_id, fn=full_loader: fn(rid))
+                    if state.run_id and callable(full_loader)
+                    else None
+                )
+                title_text = Text(state.title, style=state.body_style)
+                if state.run_id:
+                    title_text.append(" ")
+                    title_text.append_text(
+                        entity_span("ⓘ", "run", state.run_id, base_style=self.paint("accent"))
+                    )
+                tool = journal.add_tool_block(
+                    title_text,
+                    list(state.body),
+                    failed=state.failed,
+                    body_style=state.body_style,
+                    run_id=state.run_id,
+                    block_id=state.block_id,
+                    artifact_ids=state.artifact_ids,
+                    full_output=loader,
+                )
+                thinking = getattr(self, "_thinking_block", None)
+                if thinking is not None and getattr(thinking, "block_id", "") == state.block_id:
+                    self._thinking_block = tool
+            else:
+                tool.apply_projection_state(
+                    state.title,
+                    list(state.body),
+                    style=state.body_style,
+                    failed=state.failed,
+                    run_id=state.run_id,
+                )
+        perf = getattr(self, "perf", None)
+        if perf is not None and snapshot.last_token_at is not None:
+            perf.record_latency(
+                "token.hidden" if hidden else "token.visible",
+                max(0.0, time.perf_counter() - snapshot.last_token_at),
+            )
+        self._live_applied_revision = snapshot.revision
+        self._live_finalized = snapshot.finalized
+        projection.acknowledge(snapshot)
+        if snapshot.finalized:
+            self._pause_live_projection()
 
     def _begin_live_answer(self) -> None:
-        """Open the streaming block; the final message replaces it."""
+        """Open the streaming block; the canonical projection owns its text."""
         from samurai_ai.tui.journal import LiveAnswerBlock
 
         journal = self.query_one("#journal", BlockJournal)
         block = LiveAnswerBlock()
-        if getattr(self, "_thread_id", None) == threading.get_ident():
+        self._ensure_live_projection(block)
+        self._live_answer = block
+        if self._on_app_thread():
             journal.add_block(block)
         else:
             self.call_from_thread(journal.add_block, block)
-        self._live_answer = block
+        if not self._live_hidden():
+            self._start_live_drain_timer()
 
-    def _end_live_answer(self) -> None:
-        self._live_answer = None
+    def _end_live_answer(self, final_text: str | None = None) -> None:
+        """Atomically finalize the canonical live block before it is replaced."""
+        projection = getattr(self, "_live_projection", None)
+        if projection is not None:
+            snapshot = projection.finalize(final_text)
+            chat = getattr(self, "chat_history", None)
+            stored = getattr(chat, "stored_content", None)
+            self._live_final_stored_text = (
+                str(stored(snapshot.text)) if callable(stored) else snapshot.text
+            )
+            if not self._live_hidden():
+                self._drain_live_projection(force=True)
+        self._pause_live_projection()
 
     def _write_retry_offer(self) -> None:
         """Offer to resend the failed turn without retyping it."""
@@ -2002,9 +2232,44 @@ class ChatController:
         removed = self.chat_history.clear(self.operation.id)
         self._chat_history.clear()
         self._ctx_tokens = 0
+        self._pause_live_projection()
+        self._live_projection = None
+        self._live_answer = None
+        self._live_finalized = False
+        self._live_final_stored_text = None
+        self._live_applied_revision = -1
+        self._live_applied_generation = -1
         self.query_one("#journal", BlockJournal).clear()
         self._write_welcome()
         self._write_dim(self.translator.t("chat.cleared", count=removed))
+
+    def _callback_current(
+        self, operation_id: str, generation: int | None = None
+    ) -> bool:
+        """Whether a late callback still belongs to the live runtime generation."""
+        check = getattr(self, "_is_callback_current", None)
+        if callable(check):
+            return bool(check(operation_id, generation))
+        if getattr(self, "_disposed", False):
+            return False
+        if generation is None:
+            return True
+        if getattr(self, "generation", 0) != generation:
+            return False
+        operation = getattr(self, "operation", None)
+        return (operation.id if operation is not None else "") == operation_id
+
+    def _track_runtime_task(
+        self,
+        task: asyncio.Task[Any],
+        *,
+        kind: str = "auxiliary",
+        operation_id: str | None = None,
+    ) -> asyncio.Task[Any]:
+        register = getattr(self, "register_task", None)
+        if callable(register):
+            register(task, kind=kind, operation_id=operation_id)
+        return task
 
     def _reviewer_runtime(self, operation_id: str) -> _ReviewerRuntime | None:
         config = self.reviewers.config(operation_id)
@@ -2034,7 +2299,10 @@ class ChatController:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-        runtime.task = loop.create_task(self._reviewer_worker(operation_id, runtime))
+        task = loop.create_task(self._reviewer_worker(operation_id, runtime))
+        runtime.task = self._track_runtime_task(
+            task, kind="auxiliary", operation_id=operation_id
+        )
 
     @staticmethod
     def _take_reviewer_batch(runtime: _ReviewerRuntime) -> list[Message]:
@@ -2056,12 +2324,17 @@ class ChatController:
 
     async def _reviewer_worker(self, operation_id: str, runtime: _ReviewerRuntime) -> None:
         current = asyncio.current_task()
+        generation = getattr(self, "generation", 0)
         try:
-            while runtime.queue:
+            while runtime.queue and self._callback_current(operation_id, generation):
                 await asyncio.sleep(0.05)
+                if not self._callback_current(operation_id, generation):
+                    return
                 batch = self._take_reviewer_batch(runtime)
                 if batch:
-                    await self._review_batch(operation_id, runtime.config, batch)
+                    await self._review_batch(
+                        operation_id, runtime.config, batch, generation=generation
+                    )
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - review failure is not turn failure
@@ -2085,6 +2358,8 @@ class ChatController:
         operation_id: str,
         config: ReviewerConfig,
         batch: list[Message],
+        *,
+        generation: int | None = None,
     ) -> None:
         redactor = self._review_redactor(operation_id)
         rendered = "\n".join(
@@ -2093,6 +2368,8 @@ class ChatController:
         )
         try:
             response = await self._request_reviewer_completion(operation_id, config, rendered)
+            if not self._callback_current(operation_id, generation):
+                return
             notes = parse_review_notes(response.text)
         except Exception as exc:  # noqa: BLE001 - isolated reviewer
             reason = redactor.redact(str(exc)).text
@@ -2101,6 +2378,8 @@ class ChatController:
                 self._write_dim(self.translator.t("reviewer.failed"), process=False)
             return
         for note in notes:
+            if not self._callback_current(operation_id, generation):
+                return
             text = redactor.redact(note.text).text
             note_id = self.reviewers.record_note(operation_id, note, text)
             answer = (
@@ -2192,8 +2471,11 @@ class ChatController:
         runtime.draining = True
         try:
             if runtime.queue and (runtime.task is None or runtime.task.done()):
-                runtime.task = asyncio.create_task(self._reviewer_worker(operation_id, runtime))
-            task = runtime.task
+                review_task = asyncio.create_task(self._reviewer_worker(operation_id, runtime))
+                runtime.task = self._track_runtime_task(
+                    review_task, kind="auxiliary", operation_id=operation_id
+                )
+            task: asyncio.Task[Any] | None = runtime.task
             if task is None:
                 return
             try:
@@ -2253,10 +2535,17 @@ class ChatController:
                 limit = max(0, int(override))
             except ValueError:
                 pass
+        model_max = model.max_output_tokens
+        output_override = self.settings.get_value(f"model.max_output_tokens.{model_id}")
+        if output_override:
+            try:
+                model_max = min(model.max_output_tokens, max(1, int(output_override)))
+            except ValueError:
+                pass
         return fit_output_tokens(
             limit=limit,
             prompt_tokens=estimate_tokens(messages) + spec_tokens(tools),
-            model_max=model.max_output_tokens,
+            model_max=model_max,
             required=provider.api_family is ApiFamily.ANTHROPIC,
         )
 
@@ -2339,13 +2628,22 @@ class ChatController:
         if cut <= 1:
             return
         folded = list(self._chat_history[1:cut])
-        self._prefold_task = asyncio.create_task(self._prefold(operation_id, folded))
+        task = asyncio.create_task(self._prefold(operation_id, folded))
+        self._prefold_task = self._track_runtime_task(
+            task, kind="auxiliary", operation_id=operation_id
+        )
 
     async def _prefold(self, operation_id: str, folded: list[Message]) -> None:
+        generation = getattr(self, "generation", 0)
         try:
-            self._prefold_narrative = await self._fold_narrative(operation_id, folded)
+            narrative = await self._fold_narrative(operation_id, folded)
+            if self._callback_current(operation_id, generation):
+                self._prefold_narrative = narrative
+        except asyncio.CancelledError:
+            raise
         except Exception:  # noqa: BLE001 - the fold falls back to a live summary
-            self._prefold_narrative = None
+            if self._callback_current(operation_id, generation):
+                self._prefold_narrative = None
 
     async def _take_prefold(self) -> str | None:
         """The background narrative when it is ready; the task is consumed either way."""
@@ -2488,10 +2786,18 @@ class ChatController:
         fresh_title = False
         if not self.operation:
             # No ceremony: the first message spawns its own operation tab.
+            try:
+                exploration_mode, scheduler_mode = self.settings.resolve_new_operation_modes()
+            except ValueError as exc:
+                self._write_line(f"[error] {exc}")
+                self._chat_busy = False
+                return
             self.operation = self.service.create(
                 title or "chat",
                 OperationMode.BUG_BOUNTY,
                 ScopeContract(includes=()),
+                exploration_mode=exploration_mode,
+                scheduler_mode=scheduler_mode,
             )
             self._route_model = model_id
             # the targets in the task text are the operator's own words — they
@@ -2522,7 +2828,15 @@ class ChatController:
         self, text: str, model_id: str, operation_id: str, placeholder: str
     ) -> None:
         """Name the task before spending a main-turn call, without blocking the UI."""
-        await self._refine_title(text, model_id, operation_id, placeholder)
+        title_task = asyncio.create_task(
+            self._refine_title(text, model_id, operation_id, placeholder)
+        )
+        self._track_runtime_task(title_task, kind="auxiliary", operation_id=operation_id)
+        try:
+            await title_task
+        except asyncio.CancelledError:
+            title_task.cancel()
+            raise
         await self._chat(text, model_id, None)
 
     async def _refine_title(
@@ -2533,6 +2847,7 @@ class ChatController:
         Any failure leaves the neutral placeholder and the main turn proceeds;
         the operator's own rename (or a tab switch) is never overwritten.
         """
+        generation = getattr(self, "generation", 0)
         fast = self.settings.get_value("model.fast") or model_id
         system, user = title_smith.build_prompt(text)
         messages = (
@@ -2545,7 +2860,7 @@ class ChatController:
             )
         except Exception:  # noqa: BLE001 - a tab name must never break a turn
             return
-        if answer is None:
+        if answer is None or not self._callback_current(operation_id, generation):
             return
         title = title_smith.clean(answer.text)
         if not title or title == placeholder:
@@ -2558,9 +2873,13 @@ class ChatController:
         # the name while it is still the neutral placeholder
         if current.name != placeholder:
             return
+        if not self._callback_current(operation_id, generation):
+            return
         try:
             self.service.rename(operation_id, title)
         except Exception:  # noqa: BLE001 - the stored name is a nicety too
+            return
+        if not self._callback_current(operation_id, generation):
             return
         if self.operation is not None and self.operation.id == operation_id:
             self.operation = self.service.get(operation_id)
@@ -2569,11 +2888,15 @@ class ChatController:
             self._refresh_chrome()
 
     def _shell_mode(self, command: str) -> None:
-        self._current_tool = f"!{command}"
         """`!cmd`: run on the host without spending a model round."""
         if not command:
+            self._current_tool = f"!{command}"
             self._write_dim(self.translator.t("shell.empty"))
             return
+        # Busy is taken synchronously before the worker starts: a Delete
+        # confirmation arriving in the same frame must see the shell task.
+        self._current_tool = f"!{command}"
+        self._shell_running = command
         self.run_worker(self._run_shell_mode(command), exclusive=False)
 
     def action_shell_background(self) -> None:
@@ -2586,12 +2909,26 @@ class ChatController:
         self._expand_outputs()
 
     async def _run_shell_mode(self, command: str) -> None:
+        try:
+            await self._run_shell_mode_body(command)
+        finally:
+            self._shell_running = ""
+            self._current_tool = ""
+
+    async def _run_shell_mode_body(self, command: str) -> None:
         operation = self.operation
         if operation is None:
+            try:
+                exploration_mode, scheduler_mode = self.settings.resolve_new_operation_modes()
+            except ValueError as exc:
+                self._write_line(f"[error] {exc}")
+                return
             self.operation = self.service.create(
                 "shell",
                 OperationMode.BUG_BOUNTY,
                 ScopeContract(includes=()),
+                exploration_mode=exploration_mode,
+                scheduler_mode=scheduler_mode,
             )
             operation = self.operation
             register = getattr(self, "_register_current_operation", None)
@@ -2694,6 +3031,14 @@ class ChatController:
             result.stdout,
             result.stderr,
             run_id=result.run.id,
+            artifact_ids=tuple(
+                item
+                for item in (
+                    getattr(result.run, "stdout_artifact_id", None),
+                    getattr(result.run, "stderr_artifact_id", None),
+                )
+                if item
+            ),
             duration_s=(
                 (result.run.finished_at - result.run.started_at).total_seconds()
                 if result.run.started_at and result.run.finished_at
@@ -2747,7 +3092,10 @@ class ChatController:
         self._current_tool = ""
         reason = TerminalReason.HALTED
         try:
-            reason = await self._chat_loop(text, model_id, approval_id)
+            if operation_id and self._is_engine_operation(operation_id):
+                reason = await self._engine_chat(text, model_id)
+            else:
+                reason = await self._chat_loop(text, model_id, approval_id)
         finally:
             if self._transport_fault is not None:
                 await self._drain_process_circuit_results()
@@ -2785,6 +3133,374 @@ class ChatController:
             else:  # pragma: no cover - the mixin may be used standalone
                 self.query_one("#command-input", Input).focus()
 
+    def _is_engine_operation(self, operation_id: str) -> bool:
+        try:
+            return (
+                self.service.exploration_writer(operation_id).exploration_mode
+                is ExplorationMode.ENGINE
+            )
+        except Exception:  # noqa: BLE001 - a read failure keeps legacy behavior
+            return False
+
+    async def _engine_chat(self, text: str, model_id: str) -> TerminalReason:
+        """Goal-driven TUI turn on the shared persisted engine path."""
+        from samurai_ai.domain.exploration import PlanningState
+
+        operation_id = self.operation.id if self.operation else ""
+        if not operation_id:
+            return TerminalReason.FAILED
+        self._turn_started_at = datetime.now(UTC)
+        self._remember(Message(role="user", content=text))
+        self._refresh_engine_progress_cache()
+        self._write_dim(self.translator.t("chat.engine-start"), process=True)
+        try:
+            await self._maybe_offer_scope(text)
+            self._ensure_engine_goal(operation_id, text)
+            self._ensure_engine_plan(operation_id, text)
+            self._queue_engine_followup(operation_id, text)
+            self._fold_engine_steers(operation_id)
+            route = [model_id]
+            swarm = self._engine_swarm_service()
+            approval = swarm.prepare_model_approval(operation_id, route)
+            if approval.status is ApprovalStatus.PENDING:
+                self.kernel.approve(approval.id, decided_by="operator")
+        except Exception as exc:  # noqa: BLE001 - surface a setup refusal in the turn
+            self._write_line(f"[error] {exc}")
+            return TerminalReason.FAILED
+        stop_event = threading.Event()
+        wake_event = threading.Event()
+        generation = getattr(self, "generation", 0)
+        self._engine_stop_event = stop_event
+        self._engine_wake_event = wake_event
+        if self._stop_requested:
+            stop_event.set()
+
+        def record_goal_steps(count: int) -> None:
+            goal = self.goals.current(operation_id)
+            if goal is not None:
+                for _ in range(count):
+                    self.goals.record_step(goal.id)
+
+        max_steps = self._engine_limit_setting("tui.engine_max_steps", int)
+        max_wall = self._engine_limit_setting("tui.engine_max_wall_seconds", float)
+        drive_kwargs: dict[str, Any] = {
+            "approval_id": approval.id,
+            "approval_resolver": lambda _approval_id: True,
+            "stop_event": stop_event,
+            "wake_event": wake_event,
+            "created_by": self._actor(),
+            "workspace": str(self._cwd),
+            "on_report": lambda report: self._engine_projection_changed(
+                report, operation_id=operation_id, generation=generation
+            ),
+            "record_steps": record_goal_steps,
+        }
+        if max_steps is not None:
+            drive_kwargs["max_steps"] = max_steps
+        if max_wall is not None:
+            drive_kwargs["max_wall_seconds"] = max_wall
+        try:
+            while True:
+                task = asyncio.create_task(
+                    asyncio.to_thread(
+                        swarm.drive_engine,
+                        operation_id,
+                        route,
+                        **drive_kwargs,
+                    )
+                )
+                self._track_runtime_task(task, kind="main", operation_id=operation_id)
+                while not task.done():
+                    await asyncio.wait({task}, timeout=0.05)
+                    self._fold_engine_steers(operation_id)
+                result = await task
+                if not self._callback_current(operation_id, generation):
+                    return TerminalReason.HALTED
+                if not self._fold_engine_steers(operation_id):
+                    break
+        except Exception as exc:  # noqa: BLE001 - engine failure is a terminal result
+            self._write_line(f"[error] {exc}")
+            return TerminalReason.FAILED
+        finally:
+            self._engine_stop_event = None
+            self._engine_wake_event = None
+        self._domain_revision = getattr(self, "_domain_revision", 0) + 1
+        self._write_dim(
+            self.translator.t(
+                "chat.engine-result",
+                state=result.state.value,
+                steps=result.steps,
+                reason=f" · {result.reason}" if result.reason else "",
+            ),
+            process=False,
+        )
+        self._invalidate_engine_view()
+        if result.completed:
+            self._write_dim(self.translator.t("chat.goal-met"), process=False)
+            return TerminalReason.COMPLETED
+        if result.state is PlanningState.NEEDS_ATTENTION:
+            return TerminalReason.NEEDS_OPERATOR
+        if self._stop_requested:
+            return TerminalReason.HALTED
+        return TerminalReason.PARKED
+
+    def _ensure_engine_goal(self, operation_id: str, text: str) -> None:
+        if self.goals.current(operation_id) is not None:
+            return
+        self._adopt_goal(text)
+        if self.goals.current(operation_id) is None and not self.goals.reached(operation_id):
+            operation = self.service.get(operation_id)
+            objective = (operation.objective or operation.goal or text or "").strip()
+            if objective:
+                self.goals.create(operation_id, objective[:4000])
+
+    def _engine_limit_setting(self, key: str, kind: Any) -> Any:
+        raw = (self.settings.get_value(key) or "").strip()
+        if not raw:
+            return None
+        try:
+            value = kind(raw)
+        except ValueError:
+            return None
+        return value if value > 0 else None
+
+    def _fold_engine_steers(self, operation_id: str) -> bool:
+        """Fold queued operator steers into the running engine turn."""
+        if self._stop_requested or (
+            self._engine_stop_event is not None and self._engine_stop_event.is_set()
+        ):
+            return False
+        folded = False
+        while self._steer_queue:
+            item = self._steer_queue.pop(0)
+            self._remember(Message(role="user", content=item.text))
+            self._ensure_engine_goal(operation_id, item.text)
+            self._queue_engine_followup(operation_id, item.text)
+            writer = self.service.exploration_writer(operation_id)
+            try:
+                PlanningProgressRepository(
+                    self.service.repository.database
+                ).reopen_for_followup(operation_id, writer_epoch=writer.writer_epoch)
+            except PlanningConflictError:
+                pass
+            folded = True
+        if folded:
+            wake = getattr(self, "_engine_wake_event", None)
+            if wake is not None:
+                wake.set()
+            self._refresh_queue_bar()
+        return folded
+
+    def _ensure_engine_plan(self, operation_id: str, text: str) -> None:
+        plan = self.kernel.get_current_plan(operation_id)
+        if plan is not None:
+            return
+        operation = self.service.get(operation_id)
+        objective = (operation.objective or operation.goal or text or "Explore").strip()
+        title = operation.name or objective[:200] or "Exploration"
+        self.kernel.create_plan(
+            operation_id,
+            title[:200],
+            [PlanTask(id="work", title=objective[:200] or "Explore")],
+            [],
+        )
+        self.kernel.approve_plan(operation_id)
+
+    @staticmethod
+    def _normalized_engine_text(value: str) -> str:
+        return " ".join(value.split()).strip()
+
+    def _queue_engine_followup(self, operation_id: str, text: str) -> None:
+        normalized = self._normalized_engine_text(text)
+        if not normalized or normalized.casefold() in {
+            "continue",
+            "next",
+            "go on",
+            "продолжай",
+            "дальше",
+        }:
+            return
+        operation = self.service.get(operation_id)
+        goal = self.goals.current(operation_id)
+        known = {
+            self._normalized_engine_text(value).casefold()
+            for value in (
+                operation.objective,
+                operation.goal,
+                goal.objective if goal is not None else "",
+                goal.finish_line if goal is not None else "",
+            )
+            if value and value.strip()
+        }
+        if normalized.casefold() in known:
+            return
+        task_id = self._engine_task_id(operation_id)
+        if task_id is None:
+            return
+        try:
+            plan = self.kernel.get_current_plan(operation_id)
+            task = plan.task_by_id(task_id) if plan is not None else None
+            if task is not None and task.status not in (
+                TaskStatus.PENDING,
+                TaskStatus.IN_PROGRESS,
+            ):
+                self.kernel.reset_task(operation_id, task_id)
+            self.graph.open_operator_intent(
+                operation_id, task_id, normalized, created_by=self._actor()
+            )
+            writer = self.service.exploration_writer(operation_id)
+            PlanningProgressRepository(
+                self.service.repository.database
+            ).reopen_for_followup(operation_id, writer_epoch=writer.writer_epoch)
+        except (GraphError, KernelError, PlanningConflictError) as exc:
+            self._write_dim(f"[engine] {exc}", process=False)
+
+    def _engine_task_id(self, operation_id: str) -> str | None:
+        plan = self.kernel.get_current_plan(operation_id)
+        if plan is None or not plan.tasks:
+            return None
+        for status in (TaskStatus.IN_PROGRESS, TaskStatus.PENDING):
+            for task in plan.tasks:
+                if task.status is status:
+                    return task.id
+        return plan.tasks[0].id
+
+    def _engine_swarm_service(self) -> Any:
+        cached = getattr(self, "_engine_swarm_cache", None)
+        if cached is not None:
+            return cached
+        from samurai_ai.services.swarm import SwarmService
+
+        app = getattr(self, "app", self)
+        swarms = getattr(app, "swarms", None) or getattr(self, "swarms", None)
+        service = SwarmService(
+            self.service, self.kernel, self.orchestrator, cast(Any, swarms)
+        )
+        service.engine_factory = self._create_tui_engine
+        self._engine_swarm_cache = service
+        return service
+
+    def _refresh_engine_progress_cache(self) -> None:
+        """Seed the status cache from persisted progress without polling."""
+        operation = self.operation
+        progress: Any = None
+        if operation is not None:
+            try:
+                writer = self.service.exploration_writer(operation.id)
+                if writer.exploration_mode is ExplorationMode.ENGINE:
+                    progress = PlanningProgressRepository(
+                        self.service.repository.database
+                    ).get(operation.id)
+            except Exception:  # noqa: BLE001 - status cache is best-effort
+                progress = None
+        lock = getattr(self, "_dirty_lock", None)
+        if lock is not None:
+            with lock:
+                self._engine_progress = progress
+        else:
+            self._engine_progress = progress
+
+    def _engine_progress_changed(
+        self,
+        progress: Any,
+        *,
+        operation_id: str,
+        generation: int,
+    ) -> None:
+        """Receive a persisted engine round transition from the engine thread."""
+        if not self._callback_current(operation_id, generation):
+            return
+        lock = getattr(self, "_dirty_lock", None)
+        if lock is not None:
+            with lock:
+                self._engine_progress = progress
+        else:
+            self._engine_progress = progress
+        self._engine_projection_changed(
+            None, operation_id=operation_id, generation=generation
+        )
+
+    def _create_tui_engine(
+        self, operation_id: str, route: Any, approval_id: str | None
+    ) -> Any:
+        from samurai_ai.agents.exploration_planner import ExplorationPlanner
+        from samurai_ai.services.coverage import CoverageService
+        from samurai_ai.services.exploration_engine import ExplorationEngine
+        from samurai_ai.services.planning_context import PlanningContextService
+        from samurai_ai.storage.surface import SurfaceRepository
+
+        plan = self.kernel.get_current_plan(operation_id)
+        if plan is None:
+            raise GraphError("exploration engine requires an operation plan")
+        for task in plan.tasks:
+            self.graph.origin(operation_id, task.id, task.title)
+        database = self.service.repository.database
+        coverage = CoverageService(
+            self.service,
+            self.kernel,
+            SurfaceRepository(database),
+            self.graph.graph,
+        )
+        context = PlanningContextService(
+            self.service,
+            self.graph,
+            self.goals,
+            coverage,
+            self._completion_policy(),
+        )
+        planner = ExplorationPlanner.for_model(
+            self.models,
+            operation_id=operation_id,
+            model_id=route[0],
+            fallbacks=tuple(route[1:]),
+            approval_id=approval_id,
+        )
+        generation = getattr(self, "generation", 0)
+
+        def progress_changed(progress: Any) -> None:
+            self._engine_progress_changed(
+                progress, operation_id=operation_id, generation=generation
+            )
+
+        return ExplorationEngine(
+            context,
+            planner,
+            self.service,
+            self.graph,
+            PlanningProgressRepository(database),
+            on_progress=progress_changed,
+        )
+
+    def _engine_projection_changed(
+        self,
+        _report: Any = None,
+        *,
+        operation_id: str | None = None,
+        generation: int | None = None,
+    ) -> None:
+        """Worker-thread domain invalidation; hidden tabs only mark dirty."""
+        if operation_id is not None and not self._callback_current(operation_id, generation):
+            return
+        if getattr(self, "_disposed", False):
+            return
+        self._domain_revision = getattr(self, "_domain_revision", 0) + 1
+        if not getattr(self, "is_active", True):
+            self.invalidate("chrome", "view", "strip")
+            return
+        try:
+            self.app.call_from_thread(self._invalidate_engine_view)
+        except Exception:  # noqa: BLE001 - a hidden/headless view may be gone
+            pass
+
+    def _invalidate_engine_view(self) -> None:
+        self._refresh_chrome()
+        refresh = getattr(self, "refresh_hunt", None)
+        if callable(refresh):
+            try:
+                refresh()
+            except Exception:  # noqa: BLE001 - projection refresh is best-effort
+                pass
+
     async def _drain_process_circuit_results(self) -> None:
         """Settle parked results before the terminal event, without model calls."""
         tracked = getattr(self, "_subagent_wait", None)
@@ -2809,6 +3525,9 @@ class ChatController:
         and end the turn at its conclusion.
         """
         self._stop_requested = True
+        event = getattr(self, "_engine_stop_event", None)
+        if event is not None:
+            event.set()
 
     async def _request_chat_completion(
         self,
@@ -3001,8 +3720,18 @@ class ChatController:
         self._remember(Message(role="assistant", content=response.text))
         self._trim_chat_history()
         if response.text.strip():
-            self._end_live_answer()
-            self._write_ai_message(response)
+            projection = getattr(self, "_live_projection", None)
+            streamed = bool(
+                projection is not None
+                and not projection.finalized
+                and projection.snapshot().text
+            )
+            if streamed:
+                self._end_live_answer(response.text)
+                self._write_ai_header(response)
+            else:
+                self._end_live_answer()
+                self._write_ai_message(response)
         else:
             self._write_dim(self.translator.t("chat.empty-reply"))
         self._flush_guard_text_reminder()
@@ -3274,448 +4003,10 @@ class ChatController:
         )
 
     async def _chat_loop(self, text: str, model_id: str, approval_id: str | None) -> TerminalReason:
-        del approval_id  # approvals are handled per call inside the loop
-        self._progress.reset()
-        self._handoff_failed = False
-        self._unstructured_shells = 0
-        self._structure_nudged = False
-        self._plan_nudged = False
-        self._drift_marks.clear()
-        self._drift_nudged = False
-        self._strategist_spawned_turn = False
-        self._turn_facts: list[str] = []
-        self._missing_binary_tools = set()
-        # the window of runs this turn may cite; a stale window names old work
-        self._turn_started_at = datetime.now(UTC)
-        self._terminal_code = ""
-        self._last_report = None
-        self._transport_fault = None
-        findings_at_start = self._finding_count()
-        # the loop's own baseline moves with each finding (progress); the turn
-        # baseline stays fixed so the collapse check can tell new evidence apart
-        findings_before = findings_at_start
-        self._carry_previous_reason()
-        self._log_shadow_lessons()
-        reasoning = (
-            self.settings.get_value(f"model.reasoning_effort.{model_id}")
-            or self.models.default_reasoning_effort()
-        )
-        operation_id = self.operation.id if self.operation else ""
-        self._guard_matcher = StreamGuardMatcher(self.stream_rules.rules(operation_id))
-        self._guard_tool_reminders = {}
-        self._guard_text_reminders = ()
-        # a baseline for the collapse check: a turn whose runs all fail from here
-        # must not sign off as "completed" (see _completion_reason)
-        runs_at_start = self._run_outcome_counts(operation_id)
-        if not self._chat_history:
-            # rebuilt every launch, never persisted
-            self._chat_history.append(Message(role="system", content=self._chat_system_prompt()))
-        self._last_user_text = text
-        self._adopt_goal(text)
-        await self._maybe_offer_scope(text)
-        recall = self._recall_for(text)
-        if recall:
-            self._remember(Message(role="system", content=recall))
-        experiment = self.experiments.state(operation_id)
-        if experiment is not None and experiment.status.value == "active":
-            self._remember(Message(role="user", content=_experiment_instruction(experiment)))
-        rounds_left = self._max_tool_rounds()
-        current_goal = self.goals.current(operation_id)
-        finalizing = current_goal is not None and (
-            current_goal.state is GoalState.FINALIZING or current_goal.block_reason in _WAIT_REASONS
-        )
-        promise_nudges = 0
-        refusal_nudges = 0
-        completion_judges = 0
-        hypothesis_nudges = 0
-        tool_calls_made = 0
-        overflow_folded = False
-        truncated_retries = 0
-        blocker_nudges = 0
-        loop_extensions = 0
-        self._settle_retries = 0
-        self._finalization_cycles = 0
-        self._remember(Message(role="user", content=text))
-        self._begin_live_answer()
-        while True:
-            if (transport_terminal := self._process_circuit_terminal()) is not None:
-                return transport_terminal
-            if rounds_left <= 0:
-                # the round cap is a loop guard, not a stop: the model only ever
-                # reaches it mid-work, so fold the window and refill the rounds
-                if loop_extensions < _MAX_LOOP_EXTENSIONS:
-                    loop_extensions += 1
-                    await self._maintain_context(operation_id, force=True)
-                    rounds_left = self._max_tool_rounds()
-                    self._write_dim(
-                        self.translator.t("chat.tool-extended", rounds=rounds_left),
-                        process=False,
-                    )
-                    continue
-                # past the guard: settle honestly instead of burning the wallet
-                self._write_dim(self.translator.t("chat.tool-limit"))
-                self._enter_finalization(operation_id)
-                finalizing = True
-                reason = await self._finish_finalization(
-                    operation_id,
-                    model_id,
-                    reasoning,
-                    None,
-                    runs_at_start,
-                    findings_at_start,
-                )
-                if reason is None:
-                    finalizing = False
-                    rounds_left = self._max_tool_rounds()
-                    continue
-                return reason
-            if current_goal is not None and current_goal.block_reason in _WAIT_REASONS:
-                # a fresh operator message is the decision to continue: an
-                # exhausted budget buys a fresh tranche, the rest just wakes up
-                if current_goal.exhausted:
-                    current_goal = self.goals.extend(
-                        current_goal.id,
-                        steps=current_goal.tranche_steps,
-                        seconds=current_goal.tranche_seconds,
-                    )
-                else:
-                    self.goals.resume(current_goal.id)
-                current_goal = self.goals.current(operation_id)
-                finalizing = False
-                self._write_dim(self.translator.t("chat.goal-resumed"), process=False)
-            rounds_left -= 1
-            self._drain_steering()
-            self._drain_background()
-            stalled = self._count_goal_step()
-            if stalled is not None:
-                return stalled
-            if not finalizing and self._goal_finalizing(operation_id):
-                # the operator's ceiling tripped mid-turn: the turn takes the
-                # bounded closing path right away instead of handing the model
-                # another round of research tools
-                finalizing = True
-                reason = await self._finish_finalization(
-                    operation_id,
-                    model_id,
-                    reasoning,
-                    None,
-                    runs_at_start,
-                    findings_at_start,
-                )
-                if reason is None:
-                    finalizing = False
-                    rounds_left = self._max_tool_rounds()
-                    continue
-                return reason
-            tools = self._finalization_tool_specs() if finalizing else self._tool_specs()
-            try:
-                response = await self._request_chat_completion(
-                    operation_id, model_id, reasoning, tools, guard_rules=True
-                )
-            except GuardBlockedError:
-                self._write_dim(self.translator.t("guard.blocked"), process=False)
-                return TerminalReason.FAILED
-            except Exception as exc:  # noqa: BLE001 - surfaced to the operator
-                if (transport_terminal := self._process_circuit_terminal()) is not None:
-                    return transport_terminal
-                if (
-                    not overflow_folded
-                    and is_context_overflow(str(exc))
-                    and await self._maintain_context(operation_id, force=True)
-                ):
-                    # the window, not the gateway, refused: retry once on a
-                    # folded history instead of losing the turn
-                    overflow_folded = True
-                    rounds_left += 1
-                    continue
-                if (transport_terminal := self._process_circuit_terminal()) is not None:
-                    return transport_terminal
-                if not isinstance(exc, ProviderUnavailableError):
-                    self._write_line(f"[error] {exc}")
-                    return TerminalReason.FAILED
-                # a slow or sick gateway is the common case; the operator sees
-                # the attempt counter instead of a turn that silently dies
-                if exc.auth or not exc.transient or self._stop_requested:
-                    # a refused key or a rejected request (HTTP 4xx) fails the
-                    # same way every time: retrying only burns the operator's wait
-                    self._write_line(f"[error] {exc}")
-                    return TerminalReason.FAILED
-                pending: ProviderUnavailableError = exc
-                for attempt in range(1, self._MODEL_RETRY_ATTEMPTS + 1):
-                    if (transport_terminal := self._process_circuit_terminal()) is not None:
-                        return transport_terminal
-                    self._write_dim(
-                        self.translator.t(
-                            "chat.model-retry",
-                            attempt=attempt,
-                            total=self._MODEL_RETRY_ATTEMPTS,
-                        )
-                    )
-                    await asyncio.sleep(self._retry_delay(attempt, pending))
-                    if (transport_terminal := self._process_circuit_terminal()) is not None:
-                        return transport_terminal
-                    try:
-                        response = await self._request_chat_completion(
-                            operation_id, model_id, reasoning, tools, guard_rules=True
-                        )
-                        break
-                    except GuardBlockedError:
-                        if (transport_terminal := self._process_circuit_terminal()) is not None:
-                            return transport_terminal
-                        self._write_dim(self.translator.t("guard.blocked"), process=False)
-                        return TerminalReason.FAILED
-                    except ProviderUnavailableError as retry_exc:
-                        if (transport_terminal := self._process_circuit_terminal()) is not None:
-                            return transport_terminal
-                        if retry_exc.auth or not retry_exc.transient or self._stop_requested:
-                            self._write_line(f"[error] {retry_exc}")
-                            return TerminalReason.FAILED
-                        pending = retry_exc
-                        if attempt == self._MODEL_RETRY_ATTEMPTS:
-                            self._write_line(f"[error] {retry_exc}")
-                            return TerminalReason.FAILED
-                else:
-                    continue
-            if response is None:
-                if (transport_terminal := self._process_circuit_terminal()) is not None:
-                    return transport_terminal
-                return TerminalReason.HALTED if self._stop_requested else TerminalReason.HALTED
-            self._count_usage(response.usage)
-            self._add_cost(
-                model_id,
-                response.usage.prompt_tokens,
-                response.usage.completion_tokens,
-                response.usage.cached_tokens,
-            )
-            if not response.tool_calls:
-                if (transport_terminal := self._process_circuit_terminal()) is not None:
-                    return transport_terminal
-                if self._stop_requested:
-                    self._present_final_response(response)
-                    return TerminalReason.HALTED
-                if self._steer_queue:
-                    self._present_final_response(response)
-                    continue
-                if await self._continue_after_subagent():
-                    continue
-                if await self._continue_after_background():
-                    continue
-                if await self._continue_after_strategist():
-                    continue
-                if self._guard_text_reminders:
-                    self._present_final_response(response)
-                    continue
-                if not finalizing and self._continue_experiment(operation_id, response):
-                    continue
-                blockers = self._open_blockers()
-                if blockers:
-                    # a reviewer blocker gates the sign-off, not the work: the
-                    # model answers it (resolve_review) or the operator dismisses
-                    self._present_final_response(response)
-                    if blocker_nudges >= _MAX_BLOCKER_NUDGES:
-                        self._write_notice(
-                            "⚠ "
-                            + self.translator.t(
-                                "reviewer.gate-blocked",
-                                ids=", ".join(blocker.id for blocker in blockers),
-                            )
-                        )
-                        return TerminalReason.NEEDS_OPERATOR
-                    blocker_nudges += 1
-                    self._write_dim(self.translator.t("reviewer.gate-nudge"), process=False)
-                    self._remember(
-                        Message(
-                            role="user",
-                            content="[harness] open reviewer blockers must be answered "
-                            "with resolve_review before you finish:\n"
-                            + "\n".join(f"- {b.id}: {b.text[:300]}" for b in blockers),
-                        )
-                    )
-                    continue
-                if (
-                    not finalizing
-                    and not tool_calls_made
-                    and refusal_nudges < _MAX_REFUSAL_NUDGES
-                    and _REFUSAL_RE.search(response.text or "")
-                ):
-                    refusal_nudges += 1
-                    self._present_final_response(response)
-                    self._write_dim(self.translator.t("chat.refusal-nudge"))
-                    self._remember(
-                        Message(
-                            role="user",
-                            content=self.translator.t(
-                                "chat.refusal-note", task=" ".join(text.split())[:300]
-                            ),
-                        )
-                    )
-                    continue
-                if (
-                    not finalizing
-                    and promise_nudges < _MAX_PROMISE_NUDGES
-                    and _PROMISE_RE.search(response.text or "")
-                ):
-                    # a bare promise earns a nudge before any closing machinery:
-                    # the turn may not end on an intention instead of an action
-                    promise_nudges += 1
-                    self._present_final_response(response)
-                    self._write_dim(self.translator.t("chat.promise-nudge"))
-                    self._remember(
-                        Message(
-                            role="user",
-                            content=self.translator.t("chat.promise-note"),
-                        )
-                    )
-                    continue
-                if self._turn_collapsed(operation_id, runs_at_start, findings_at_start):
-                    # a turn whose runs all failed is broken, not closable: no
-                    # settle rounds over a dead transport
-                    self._present_final_response(response)
-                    self._write_dim(self.translator.t("chat.run-collapsed"), process=False)
-                    return TerminalReason.FAILED
-                if (
-                    finalizing
-                    or self._goal_requires_judgment(operation_id, tool_calls_made)
-                    or self._goal_proof_missing(operation_id)
-                    or not self._hypothesis_coverage(operation_id).complete
-                ):
-                    self._enter_finalization(operation_id)
-                    finalizing = True
-                    reason = await self._finish_finalization(
-                        operation_id,
-                        model_id,
-                        reasoning,
-                        response,
-                        runs_at_start,
-                        findings_at_start,
-                    )
-                    if reason is None:
-                        finalizing = False
-                        continue
-                    return reason
-                self._present_final_response(response)
-                if self._continue_hypothesis_review(operation_id, hypothesis_nudges):
-                    hypothesis_nudges += 1
-                    continue
-                if (
-                    completion_judges < _MAX_COMPLETION_JUDGES
-                    and self._operation_goal(operation_id)
-                    and self._goal_requires_judgment(operation_id, tool_calls_made)
-                ):
-                    # work happened and the model says it is done: only the goal
-                    # judge may agree, otherwise the turn ends on a promise
-                    completion_judges += 1
-                    verdict = await self._judge_goal(operation_id, model_id)
-                    if (transport_terminal := self._process_circuit_terminal()) is not None:
-                        return transport_terminal
-                    decision = self._completion_policy().decide(operation_id, verdict)[0]
-                    if decision in (
-                        CompletionDecision.COMPLETE,
-                        CompletionDecision.UNPROVEN,
-                    ):
-                        reason = self._completion_reason(
-                            operation_id, runs_at_start, findings_at_start
-                        )
-                        if reason is not TerminalReason.COMPLETED:
-                            return reason
-                        if decision is CompletionDecision.UNPROVEN:
-                            # the judge agreed, the store does not: the model
-                            # must record the proof (or keep working), not sign off
-                            self._report_unproven(operation_id, remember=True)
-                            continue
-                        self._mark_goal_reached(operation_id)
-                        self._write_dim(self.translator.t("chat.goal-met"))
-                        return reason
-                    if decision is CompletionDecision.UNAVAILABLE:
-                        # an unavailable judge must not invent goal completion
-                        if not self.goals.reached(operation_id):
-                            return TerminalReason.NEEDS_OPERATOR
-                        return self._completion_verdict(
-                            operation_id, runs_at_start, findings_at_start
-                        )
-                    # CONTINUE or unclear: no sign-off without a clear STOP
-                    self._write_dim(self.translator.t("chat.goal-not-met"))
-                    self._remember(
-                        Message(
-                            role="user",
-                            content=self.translator.t("chat.goal-not-met-note"),
-                        )
-                    )
-                    continue
-                if (
-                    self._operation_goal(operation_id)
-                    and self._goal_requires_judgment(operation_id, tool_calls_made)
-                    and not self.goals.reached(operation_id)
-                ):
-                    return TerminalReason.PARKED
-                return self._completion_verdict(operation_id, runs_at_start, findings_at_start)
-            if _cut_short(response.stop_reason):
-                # the output cap ended the answer inside a call: its arguments
-                # may be truncated, so nothing from this answer runs
-                if truncated_retries >= _MAX_TRUNCATED_RETRIES:
-                    self._write_line("[error] " + self.translator.t("chat.truncated-blocked"))
-                    return TerminalReason.FAILED
-                truncated_retries += 1
-                if response.text.strip():
-                    self._remember(Message(role="assistant", content=response.text))
-                self._write_dim(self.translator.t("chat.truncated-retry"), process=False)
-                self._remember(
-                    Message(role="user", content=self.translator.t("chat.truncated-note"))
-                )
-                continue
-            # the turn keeps its calls: the model replays them natively next round
-            calls = self._native_calls(response.tool_calls)
-            self._remember(
-                Message(
-                    role="assistant",
-                    content=response.text if response.text.strip() else "",
-                    tool_calls=tuple(calls),
-                )
-            )
-            if response.text.strip():
-                # reasoning between tool calls is narrative, not an answer: it
-                # folds into the turn's «thinking» block so the dialogue stays
-                self._end_live_answer()
-                self._write_dim(response.text.strip(), process=True)
-                self._maybe_adopt_markdown_todo(response.text)
-            if (transport_terminal := self._process_circuit_terminal()) is not None:
-                # The fault arrived while the model was answering: pair, never execute.
-                for call in calls:
-                    self._remember(
-                        tool_result(
-                            call,
-                            f"[tool {call.name}] not executed: process circuit open",
-                        )
-                    )
-                return transport_terminal
-            # every call of the round runs even when stopping: a stop is worth
-            # nothing until the results are in and checked
-            if finalizing:
-                allowed = {spec.name for spec in self._finalization_tool_specs()}
-                for call in [item for item in calls if item.name not in allowed]:
-                    note = f"[tool {call.name}] finalization does not allow new research"
-                    self._write_dim(note, process=False)
-                    # still answered: every call of the turn needs its result
-                    self._remember(tool_result(call, note))
-                calls = [item for item in calls if item.name in allowed]
-            checklist_ready = bool(self._turn_todo)
-            self._handoff_shell_seen = False
-            for message in await self._run_round(calls):
-                tool_calls_made += 1
-                self._remember(message)
-            if (transport_terminal := self._process_circuit_terminal()) is not None:
-                return transport_terminal
-            model_id, reasoning = self._apply_model_handoff(
-                operation_id, model_id, reasoning, checklist_ready=checklist_ready
-            )
-            await self._maintain_context(operation_id)
-            if self._stop_requested and not self._stop_note_sent:
-                self._stop_note_sent = True
-                self._remember(Message(role="user", content=self.translator.t("chat.stop-note")))
-            self._note_stagnation()
-            if self._finding_count() > findings_before:
-                findings_before = self._finding_count()
-                self._progress.finding_seen()
+        """Compatibility API: delegate the legacy goal loop out of the controller."""
+        from samurai_ai.tui.legacy_chat import LegacyChatLoop
+
+        return cast(TerminalReason, await LegacyChatLoop(self).run(text, model_id, approval_id))
 
     def _adopt_goal(self, text: str) -> None:
         """Take the task as the goal when none was set; the operator can override.
@@ -3792,11 +4083,10 @@ class ChatController:
         return bool(text_hosts(operation.goal))
 
     def _mark_goal_reached(self, operation_id: str) -> None:
-        """Persist the judge's STOP; readiness must survive leaving active view."""
-        goal = self.goals.current(operation_id)
-        if goal is None:
-            goal = self.goals.create(operation_id, self._operation_goal(operation_id))
-        self.goals.complete(goal.id)
+        """Persist the judge's STOP through the shared guarded completion owner."""
+        self._completion_policy().complete_goal(
+            operation_id, objective=self._operation_goal(operation_id)
+        )
 
     def _operation_goal(self, operation_id: str) -> str:
         """The goal from the store — the in-memory copy can be stale."""
@@ -5198,6 +5488,11 @@ class ChatController:
                 title=title,
                 severity=severity,
                 summary=summary,
+                actor=str(call.arguments.get("actor", "system") or "system"),
+                proposed_by="agent-proposal",
+                asset=str(call.arguments.get("asset", "") or ""),
+                parameter=str(call.arguments.get("parameter", "") or ""),
+                root_cause=str(call.arguments.get("root_cause", "") or ""),
             )
         except (GraphError, KernelError) as exc:
             return Message(role="user", content=f"[tool propose_finding] {exc}")
@@ -5514,6 +5809,11 @@ class ChatController:
         holder: dict[str, str] = {}
         self._running_tools += 1
         task = asyncio.ensure_future(self._execute_shell(call.name, tool_id, command, mode, holder))
+        self._track_runtime_task(
+            task,
+            kind="tool",
+            operation_id=self.operation.id if self.operation is not None else "",
+        )
         task.add_done_callback(self._tool_finished)
         try:
             result, approval_id = await asyncio.wait_for(
@@ -5585,6 +5885,11 @@ class ChatController:
         holder: dict[str, str] = {}
         retry = asyncio.ensure_future(
             self._execute_shell(call.name, tool_id, command, mode, holder)
+        )
+        self._track_runtime_task(
+            retry,
+            kind="tool",
+            operation_id=self.operation.id if self.operation is not None else "",
         )
         retry.add_done_callback(self._tool_finished)
         self._running_tools += 1
@@ -5818,8 +6123,12 @@ class ChatController:
 
     def _park(self, task: asyncio.Future[Any], label: str) -> None:
         """Collect a still-running tool into the background queue when it lands."""
+        operation_id = self.operation.id if self.operation is not None else ""
+        generation = getattr(self, "generation", 0)
 
         def _deliver(done: asyncio.Future[Any]) -> None:
+            if not self._callback_current(operation_id, generation):
+                return
             try:
                 result, approval_id = done.result()
             except asyncio.CancelledError:
@@ -5866,6 +6175,11 @@ class ChatController:
             )
 
         task.add_done_callback(_deliver)
+
+    def _persist_background_results(self) -> None:
+        """Persist settled parked tool results without waiting for a next turn."""
+        while self._background_results:
+            self._remember(self._background_results.pop(0))
 
     def _drain_background(self) -> None:
         """Finished background runs land before the next model call, in order."""
@@ -5916,6 +6230,14 @@ class ChatController:
                 result.stdout,
                 result.stderr,
                 run_id=result.run.id,
+                artifact_ids=tuple(
+                    item
+                    for item in (
+                        getattr(result.run, "stdout_artifact_id", None),
+                        getattr(result.run, "stderr_artifact_id", None),
+                    )
+                    if item
+                ),
                 duration_s=(
                     (result.run.finished_at - result.run.started_at).total_seconds()
                     if result.run.started_at and result.run.finished_at
@@ -5955,6 +6277,7 @@ class ChatController:
         stderr: str,
         run_id: str | None = None,
         duration_s: float | None = None,
+        artifact_ids: tuple[str, ...] = (),
     ) -> None:
         """A tool run as a collapsible block; a failure speaks from its header.
 
@@ -5964,6 +6287,8 @@ class ChatController:
         there was no output. The body itself starts collapsed like every other
         block; the operator opens it on click or ctrl+e.
         """
+        if getattr(self, "_disposed", False):
+            return
         journal = self.query_one("#journal", BlockJournal)
         measured = format_duration(duration_s)
         if measured:
@@ -5986,13 +6311,33 @@ class ChatController:
         if run_id:
             title_text.append(" ")
             title_text.append_text(entity_span("ⓘ", "run", run_id, base_style=self.paint("accent")))
-        journal.add_tool_block(
+        full_output = (
+            (lambda rid=run_id: self._tool_block_full_lines(rid))
+            if run_id
+            else None
+        )
+        body_lines = body.splitlines() if body else []
+        block = journal.add_tool_block(
             title_text,
-            body.splitlines() if body else [],
+            body_lines,
             failed=failed,
             body_style=self.paint(self._DIM_STYLE),
             run_id=run_id,
+            artifact_ids=artifact_ids,
+            full_output=full_output,
         )
+        if getattr(self, "_live_projection", None) is not None:
+            update = getattr(self, "update_live_tool_state", None)
+            if callable(update):
+                update(
+                    block.block_id,
+                    title,
+                    body_lines,
+                    body_style=self.paint(self._DIM_STYLE),
+                    run_id=run_id,
+                    failed=failed,
+                    artifact_ids=artifact_ids,
+                )
         self._current_tool = ""
 
     def _exec_group_title(self) -> str:
@@ -6013,6 +6358,8 @@ class ChatController:
         opens to the per-command list, so routine runs never bury the narrative.
         The full output stays in the run record (reachable from Loot/inspector).
         """
+        if getattr(self, "_disposed", False):
+            return
         journal = self.query_one("#journal", BlockJournal)
         # the group row keeps the real (bounded) command, unlike the heavily
         # abbreviated status-bar form, so the folded list stays readable
@@ -6053,6 +6400,8 @@ class ChatController:
 
     def _write_entity_line(self, prefix: str, kind: str, ref: str, label: str) -> None:
         """A journal line whose tail is a clickable entity link."""
+        if getattr(self, "_disposed", False):
+            return
         journal = self.query_one("#journal", BlockJournal)
         journal.write(
             Text.assemble(
@@ -6081,6 +6430,8 @@ class ChatController:
         journal tracks; the status bar counts them and `/last` jumps to the most
         recent. An optional entity link keeps the drill-in.
         """
+        if getattr(self, "_disposed", False):
+            return
         journal = self.query_one("#journal", BlockJournal)
         body = Text(text, style=self.paint(style) if style else "")
         if kind and ref:

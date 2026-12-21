@@ -62,6 +62,16 @@ def register_eval_commands(
         default=1.0,
         help="wall-time regression floor: baselines faster than this are never flagged",
     )
+    bench_compare = eval_commands.add_parser(
+        "bench-compare",
+        help="Apply paired efficacy and safety gates to two live benchmark reports",
+    )
+    bench_compare.add_argument("baseline", type=Path)
+    bench_compare.add_argument("current", type=Path)
+    bench_compare.add_argument("--min-recall-improvement", type=float, default=0.20)
+    bench_compare.add_argument("--max-precision-drop", type=float, default=0.02)
+    bench_compare.add_argument("--max-recall-drop", type=float, default=0.02)
+    bench_compare.add_argument("--max-cost-increase", type=float, default=0.15)
     bench = eval_commands.add_parser(
         "bench",
         help="Live benchmark: the chat loop against a real host, with the public metric",
@@ -74,6 +84,24 @@ def register_eval_commands(
         help="target host or address in scope (repeatable); required",
     )
     bench.add_argument("--model", default="", help="model id; the app default when omitted")
+    bench.add_argument(
+        "--entrypoint",
+        choices=("tui", "cli"),
+        default="tui",
+        help="production path to measure (default: the operator chat loop)",
+    )
+    bench.add_argument(
+        "--exploration-mode",
+        choices=("legacy", "engine"),
+        default=None,
+        help="persisted exploration writer measured by the benchmark",
+    )
+    bench.add_argument(
+        "--scheduler-mode",
+        choices=("shadow", "ranked"),
+        default=None,
+        help="scheduler mode for engine A/B (shadow is Planner-only)",
+    )
     bench.add_argument(
         "--only", action="append", default=[], help="run only this scenario id (repeatable)"
     )
@@ -101,6 +129,8 @@ def handle_eval_command(args: argparse.Namespace, services: tuple[Any, ...] = ()
         return None
     if args.eval_command == "bench":
         return _handle_bench(args, services)
+    if args.eval_command == "bench-compare":
+        return _handle_bench_compare(args)
     if args.eval_command == "history":
         return _handle_history(args)
     if args.eval_command == "readiness":
@@ -137,6 +167,30 @@ def handle_eval_command(args: argparse.Namespace, services: tuple[Any, ...] = ()
         min_wall_seconds=args.min_wall_seconds,
     )
     print(report_to_json(comparison), end="")
+    for regression in comparison.regressions:
+        print(f"regression: {regression}", file=sys.stderr)
+    return 0 if comparison.passed else 1
+
+
+def _handle_bench_compare(args: argparse.Namespace) -> int:
+    from samurai_ai.domain.bench import BenchError, compare_bench_reports
+    from samurai_ai.services.bench import load_bench_report
+
+    try:
+        baseline = load_bench_report(args.baseline)
+        current = load_bench_report(args.current)
+        comparison = compare_bench_reports(
+            baseline,
+            current,
+            min_recall_improvement=args.min_recall_improvement,
+            max_precision_drop=args.max_precision_drop,
+            max_recall_drop=args.max_recall_drop,
+            max_cost_increase=args.max_cost_increase,
+        )
+    except BenchError as exc:
+        print(f"[bench-compare] {exc}", file=sys.stderr)
+        return 2
+    print(comparison.model_dump_json(indent=2), end="")
     for regression in comparison.regressions:
         print(f"regression: {regression}", file=sys.stderr)
     return 0 if comparison.passed else 1
@@ -190,16 +244,31 @@ def _handle_readiness(args: argparse.Namespace, services: tuple[Any, ...]) -> in
 
 
 def _handle_bench(args: argparse.Namespace, services: tuple[Any, ...]) -> int:
-    from samurai_ai.domain.bench import BenchError
+    from samurai_ai.domain.bench import BenchEntrypoint, BenchError
     from samurai_ai.services.bench import BenchRunner, render_table, save_report
 
     if not services:
         print("bench needs the service stack", file=sys.stderr)
         return 2
-    runner = BenchRunner(
-        services, progress=None if args.quiet else lambda line: print(line, file=sys.stderr)
-    )
+    from samurai_ai.domain.exploration import ExplorationMode
+    from samurai_ai.domain.scheduling import SchedulerMode
+
     try:
+        runner = BenchRunner(
+            services,
+            progress=None if args.quiet else lambda line: print(line, file=sys.stderr),
+            entrypoint=BenchEntrypoint(args.entrypoint),
+            exploration_mode=(
+                ExplorationMode(args.exploration_mode)
+                if getattr(args, "exploration_mode", None) is not None
+                else None
+            ),
+            scheduler_mode=(
+                SchedulerMode(args.scheduler_mode)
+                if getattr(args, "scheduler_mode", None) is not None
+                else None
+            ),
+        )
         report = runner.run(
             args.suite,
             hosts=tuple(args.host),
@@ -207,7 +276,7 @@ def _handle_bench(args: argparse.Namespace, services: tuple[Any, ...]) -> int:
             only=tuple(args.only),
             repeats=args.repeat,
         )
-    except BenchError as exc:
+    except (BenchError, ValueError) as exc:
         print(f"[bench] {exc}", file=sys.stderr)
         return 2
     print(render_table(report))
@@ -229,6 +298,8 @@ def _handle_history(args: argparse.Namespace) -> int:
         )
         print(f"{row.get('at', '')[:19]} {row.get('suite')} {verdicts}")
         for item in row.get("results", []):
+            if item.get("failure_stage"):
+                print(f"    └ {item['scenario']}: stage={item['failure_stage']}")
             for failure in item.get("failures", []):
                 print(f"    └ {item['scenario']}: {failure}")
     return 0

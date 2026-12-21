@@ -29,11 +29,18 @@ class MethodologyRule(BaseModel):
 
 class CoverageStatus(StrEnum):
     COVERED = "covered"
+    NEGATIVE = "negative"
+    WAITING = "waiting"
+    WAIVED = "waived"
     PENDING = "pending"
     STALE = "stale"
     BLOCKED = "blocked"
     NOT_APPLICABLE = "not-applicable"
 
+
+_CLOSED_STATES = frozenset(
+    {CoverageStatus.COVERED, CoverageStatus.NEGATIVE, CoverageStatus.WAIVED}
+)
 
 class CoverageItem(BaseModel):
     model_config = ConfigDict(frozen=True)
@@ -56,6 +63,14 @@ class CoverageItem(BaseModel):
     def evidence_refs(self) -> tuple[EvidenceRef, ...]:
         return self.node.evidence_refs
 
+    @property
+    def applicable(self) -> bool:
+        return self.state is not CoverageStatus.NOT_APPLICABLE
+
+    @property
+    def closed(self) -> bool:
+        return self.state in _CLOSED_STATES
+
 
 class CoverageSnapshot(BaseModel):
     model_config = ConfigDict(frozen=True)
@@ -65,11 +80,34 @@ class CoverageSnapshot(BaseModel):
 
     @property
     def covered(self) -> int:
-        return sum(item.state is CoverageStatus.COVERED for item in self.items)
+        """Applicable cells closed by evidence (coverage or scoped negative)."""
+        return sum(
+            item.state in {CoverageStatus.COVERED, CoverageStatus.NEGATIVE}
+            for item in self.items
+        )
+
+    @property
+    def waived(self) -> int:
+        return sum(item.state is CoverageStatus.WAIVED for item in self.items)
+
+    @property
+    def closed(self) -> int:
+        return sum(item.closed for item in self.items)
 
     @property
     def total(self) -> int:
-        return sum(item.state is not CoverageStatus.NOT_APPLICABLE for item in self.items)
+        return sum(item.applicable for item in self.items)
+
+    @property
+    def unresolved_ids(self) -> tuple[str, ...]:
+        """Applicable cells without closed evidence or an operator waiver."""
+        return tuple(
+            item.id for item in self.items if item.applicable and not item.closed
+        )
+
+    @property
+    def complete(self) -> bool:
+        return not self.unresolved_ids
 
     def get(self, coverage_id: str) -> CoverageItem | None:
         return next((item for item in self.items if item.id == coverage_id), None)

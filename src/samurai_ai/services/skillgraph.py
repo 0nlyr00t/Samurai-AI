@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from typing import Protocol
 
 from samurai_ai.domain.execution import ToolRunStatus
-from samurai_ai.domain.kernel import Finding
+from samurai_ai.domain.kernel import Finding, FindingStatus
 from samurai_ai.domain.learned_skills import (
     DIGEST_MAX_SKILLS,
     PROMPT_MAX_CHARS,
@@ -18,7 +18,8 @@ from samurai_ai.domain.learned_skills import (
 )
 from samurai_ai.domain.operations import OperationEvent
 from samurai_ai.domain.skillgraph import SkillEdgeKind, SkillOutcome, SkillRecommendation
-from samurai_ai.services.learned_skills import CONFIRMED, LearnedSkillService
+from samurai_ai.services.learned_skills import LearnedSkillService
+from samurai_ai.services.proof import ProofVerifier
 from samurai_ai.storage.skillgraph import SkillGraphRepository
 
 
@@ -200,11 +201,31 @@ class SkillGraphService:
         run = self.learned.tool_runs.get_run(run_id)
         if run is None:
             return False
+        proof = (
+            ProofVerifier(self.learned.operations, self.learned.kernel).verified_finding(
+                run.operation_id, finding
+            )
+            if finding is not None and finding.operation_id == run.operation_id
+            else None
+        )
         success = bool(
             run.status is ToolRunStatus.COMPLETED
-            and finding is not None
+            and proof is not None
+            and (
+                run.id in proof.finding.proposing_run_ids
+                or run.id == proof.event.payload.get("verification_run_id")
+            )
+        )
+        false_positive = bool(
+            finding is not None
             and finding.operation_id == run.operation_id
-            and finding.status in CONFIRMED
+            and finding.status is FindingStatus.FALSE_POSITIVE
+            and run.id in finding.proposing_run_ids
+            and any(
+                event.event_type == "finding.marked-false-positive"
+                and event.payload.get("finding_id") == finding.id
+                for event in self.learned.operations.events(run.operation_id)
+            )
         )
         failed = run.status in {
             ToolRunStatus.FAILED,
@@ -212,7 +233,7 @@ class SkillGraphService:
             ToolRunStatus.TIMEOUT,
             ToolRunStatus.UNKNOWN,
         }
-        if not success and not failed:
+        if not success and not failed and not false_positive:
             return False
         recorded = self.graph.record_outcome(
             SkillOutcome(
@@ -234,6 +255,36 @@ class SkillGraphService:
                     },
                 )
             )
+        return recorded
+
+    def sync_finding_outcomes(self, operation_id: str, workspace: str) -> int:
+        """Project the same idempotent finding outcomes into graph edge weights."""
+        recorded = 0
+        for outcome in self.learned.finding_outcomes(operation_id, workspace):
+            outcome_run_id = f"finding-verdict:{outcome.finding_id}"
+            for skill_id in outcome.skill_ids:
+                if not self.graph.record_outcome(
+                    SkillOutcome(
+                        workspace=workspace,
+                        run_id=outcome_run_id,
+                        skill_id=skill_id,
+                        success=outcome.success,
+                    )
+                ):
+                    continue
+                recorded += 1
+                self.learned.operations.repository.append_event(
+                    OperationEvent(
+                        operation_id=operation_id,
+                        event_type="skillgraph.outcome",
+                        payload={
+                            "run_id": outcome_run_id,
+                            "finding_id": outcome.finding_id,
+                            "skill_id": skill_id,
+                            "success": outcome.success,
+                        },
+                    )
+                )
         return recorded
 
     def _embedding(self, task_text: str, skill: LearnedSkill) -> float:

@@ -109,6 +109,8 @@ def build_completion_payload(
         payload["max_tokens"] = request.max_tokens
     if request.temperature is not None:
         payload["temperature"] = request.temperature
+    if request.seed is not None:
+        payload["seed"] = request.seed
     if request.response_format is not None:
         payload["response_format"] = request.response_format
     if request.reasoning_effort and request.reasoning_effort != "off":
@@ -136,6 +138,9 @@ def parse_completion(
         raise ModelError("chat completion response has no choices")
     message = choices[0].get("message") or {}
     text = message.get("content") or ""
+    refusal = message.get("refusal")
+    if refusal:
+        text = ""
     tool_calls: list[ToolCall] = []
     if "DSML" in text:
         text, salvaged = _salvage_dsml(text)
@@ -166,7 +171,9 @@ def parse_completion(
         model_id=model_id,
         provider_id=provider_id,
         latency_ms=latency_ms,
-        stop_reason=str(choices[0].get("finish_reason") or ""),
+        stop_reason=(
+            "refusal" if refusal else str(choices[0].get("finish_reason") or "")
+        ),
     )
 
 

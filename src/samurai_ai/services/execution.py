@@ -222,6 +222,23 @@ class ToolExecutionService:
                 return run
         return None
 
+    def normalized_parameters(
+        self,
+        tool_id: str,
+        params: dict[str, Any] | None = None,
+        *,
+        tool_version: int | None = None,
+    ) -> dict[str, Any]:
+        """Canonical parameters shared by execution and unobserved-replay fencing."""
+        adapter = self.registry.get(tool_id, tool_version)
+        validated = self.registry.validate_params(adapter.definition, params or {})
+        if adapter.definition.id == "shell.exec" and validated.get("command"):
+            return {
+                **validated,
+                "command": bound_network_command(str(validated["command"])),
+            }
+        return validated
+
     def run_tool(
         self,
         operation_id: str,
@@ -274,14 +291,11 @@ class ToolExecutionService:
         self._apply_sandbox(adapter)
         if hasattr(adapter, "autonomy_required"):
             adapter.autonomy_required = self.autonomy_policy is not None and self.autonomy_policy()
-        validated = self.registry.validate_params(definition, params or {})
-        if definition.id == "shell.exec" and validated.get("command"):
-            # approval, scope review and execution must all see the same command:
-            # transport bounds are added before any of them, never silently after.
-            validated = {
-                **validated,
-                "command": bound_network_command(str(validated["command"])),
-            }
+        # approval, scope review, replay fencing and execution all see the same
+        # normalized command/parameters, including schema defaults and bounds.
+        validated = self.normalized_parameters(
+            tool_id, params, tool_version=tool_version
+        )
         if getattr(adapter, "reject_unobserved_repeat", False):
             previous = self.unobserved_parameter_repeat(operation_id, tool_id, validated)
             if previous is not None:

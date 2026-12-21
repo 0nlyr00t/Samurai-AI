@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 from samurai_ai.domain.evidence import EvidenceRef, FindingProof
+from samurai_ai.domain.finding_identity import FindingIdentity
 from samurai_ai.domain.impact import ImpactLevel
 from samurai_ai.domain.kernel import (
     Approval,
@@ -103,6 +104,10 @@ def register_kernel_commands(
     )
     finding_create.add_argument("--summary", default="")
     finding_create.add_argument("--remediation", default="")
+    finding_create.add_argument("--asset", default="")
+    finding_create.add_argument("--parameter", default="")
+    finding_create.add_argument("--root-cause", default="")
+    finding_create.add_argument("--actor", default="operator")
     finding_list = finding_commands.add_parser("list", help="List findings")
     finding_list.add_argument("operation_id")
     finding_attach = finding_commands.add_parser("attach", help="Attach evidence to a finding")
@@ -170,6 +175,8 @@ def register_kernel_commands(
     finding_propose.add_argument("--asset", required=True)
     finding_propose.add_argument("--category", default="general")
     finding_propose.add_argument("--evidence", default="")
+    finding_propose.add_argument("--parameter", default="")
+    finding_propose.add_argument("--actor", default="system")
     finding_propose.add_argument("--force", action="store_true")
 
     approval = subcommands.add_parser("approval", help="Manage approvals")
@@ -307,6 +314,15 @@ def _handle_finding(args: argparse.Namespace, kernel: KernelService) -> int:
             FindingSeverity(args.severity),
             summary=args.summary,
             remediation=args.remediation,
+            proposed_by=args.actor,
+            identity=FindingIdentity(
+                asset=args.asset,
+                parameter=args.parameter,
+                root_cause=args.root_cause,
+                actor=args.actor,
+                title=args.title,
+                summary=args.summary,
+            ),
         )
     elif args.finding_command == "list":
         findings = kernel.kernel.list_findings(args.operation_id)

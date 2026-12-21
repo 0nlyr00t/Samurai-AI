@@ -8,6 +8,7 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from samurai_ai.domain.evidence import EvidenceRef, ExpectedFailureRule, FindingProof
+from samurai_ai.domain.exploration import ObservationScope
 from samurai_ai.domain.swarm import AgentSpecialization
 
 
@@ -83,6 +84,8 @@ class RecordFactCommand(BaseModel):
     run_ids: tuple[str, ...] = Field(default=(), max_length=8)
     negative: bool = False
     oracle: ExpectedFailureRule | None = None
+    #: Engine negatives must name the exact observation envelope they disprove.
+    observation_scope: ObservationScope | None = None
 
 
 class CloseIntentCommand(BaseModel):
@@ -110,6 +113,10 @@ class ProposeFindingCommand(BaseModel):
     summary: str = Field(default="", max_length=4096)
     severity: Literal["info", "low", "medium", "high", "critical"] = "info"
     artifact_ids: tuple[str, ...] = ()
+    asset: str = Field(default="", max_length=2048)
+    parameter: str = Field(default="", max_length=512)
+    root_cause: str = Field(default="", max_length=512)
+    actor: str = Field(default="system", max_length=200)
 
 
 class ProposeHypothesisCommand(BaseModel):

@@ -74,6 +74,39 @@ def handle_headless_command(args: argparse.Namespace, swarms: SwarmService) -> i
     failed = 0
     if args.auto_approve:
         swarms.orchestrator.execution.autonomy_policy = lambda: True
+    from samurai_ai.domain.exploration import ExplorationMode
+
+    if (
+        swarms.operations.exploration_writer(args.operation_id).exploration_mode
+        is ExplorationMode.ENGINE
+    ):
+        result = swarms.drive_engine(
+            args.operation_id,
+            route,
+            workers=args.workers,
+            approval_id=approval_id,
+            workspace=args.workspace,
+            skill_names=tuple(args.skills),
+            approval_resolver=(always_approve if args.auto_approve else None),
+        )
+        reports = [swarms.report(swarm_id) for swarm_id in result.swarm_ids]
+        for report in reports:
+            for member in report.get("members", []):
+                if member.get("status") == "completed":
+                    done += 1
+                else:
+                    failed += 1
+        last = dict(reports[-1]) if reports else {"operation_id": args.operation_id}
+        last["batches"] = len(reports)
+        last["tasks_done"] = done
+        last["tasks_failed"] = failed
+        last["exploration_state"] = result.state.value
+        last["steps"] = result.steps
+        if result.reason:
+            last["reason"] = result.reason
+        print(json.dumps(last, ensure_ascii=False, indent=2))
+        return 0 if result.completed else 1
+
     while True:
         ready = swarms.ready_tasks(args.operation_id)
         if not ready:

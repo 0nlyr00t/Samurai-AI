@@ -33,6 +33,15 @@ class ChatHistoryService:
         self.repository = repository
         self.redactor = redactor
 
+    def stored_content(self, content: str) -> str:
+        """The exact content text ``remember`` persists for a message body."""
+        redacted = self.redactor.redact(content).text
+        if content.startswith("[tool ") and TOOL_HEADER_ONLY:
+            return redacted.split("\n", 1)[0]
+        if len(redacted) > MESSAGE_LIMIT:
+            return redacted[:MESSAGE_LIMIT] + "\n…"
+        return redacted
+
     def remember(self, operation_id: str, message: Message) -> None:
         """Persist one message, redacted; tool bodies collapse to their header."""
         if not operation_id:
@@ -49,9 +58,10 @@ class ChatHistoryService:
             header = content.split("\n", 1)[0]
             truncated = header != content
             content = header
-        elif len(content) > MESSAGE_LIMIT:
-            content = content[:MESSAGE_LIMIT] + "\n…"
-            truncated = True
+        else:
+            limited = self.stored_content(message.content)
+            truncated = limited != content
+            content = limited
         self.repository.append(operation_id, Message(role=role, content=content), truncated)
 
     def tail(self, operation_id: str) -> tuple[list[Message], int, bool]:

@@ -24,6 +24,19 @@ from samurai_ai.domain.evidence import (
     fact_state,
     run_is_proof,
 )
+from samurai_ai.domain.exploration import (
+    ExplorationMode,
+    IntentCheckpoint,
+    IntentClaim,
+    IntentContext,
+    IntentDraft,
+    IntentKind,
+    IntentLease,
+    NodePage,
+    ObservationScope,
+    PlanningWait,
+    intent_dedup_key,
+)
 from samurai_ai.domain.graph import (
     FACT_SUMMARY_MAX,
     FRONTIER_MAX_CHARS,
@@ -41,12 +54,14 @@ from samurai_ai.domain.graph import (
     NodeKind,
     NodeState,
 )
+from samurai_ai.domain.kernel import Finding, FindingStatus, TaskStatus
 from samurai_ai.domain.operations import OperationEvent
 from samurai_ai.services.evidence import EvidenceResolver
 from samurai_ai.services.kernel import KernelService
 from samurai_ai.services.operations import OperationService
 from samurai_ai.storage.execution import ToolRunRepository
 from samurai_ai.storage.graph import GraphRepository
+from samurai_ai.storage.planning_progress import PlanningProgressRepository
 
 
 def _now() -> str:
@@ -81,6 +96,106 @@ class GraphService:
 
     def for_operation(self, operation_id: str) -> list[GraphNode]:
         return self.graph.for_operation(operation_id)
+
+    def list_facts(
+        self,
+        operation_id: str,
+        *,
+        before_id: str | None = None,
+        limit: int = 50,
+        query: str = "",
+        task_id: str | None = None,
+        intent_id: str | None = None,
+    ) -> NodePage:
+        return self.graph.list_facts(
+            operation_id,
+            before_id=before_id,
+            limit=limit,
+            query=query,
+            task_id=task_id,
+            intent_id=intent_id,
+        )
+
+    def list_continuations(
+        self,
+        operation_id: str,
+        *,
+        before_id: str | None = None,
+        limit: int = 50,
+        query: str = "",
+        task_id: str | None = None,
+    ) -> NodePage:
+        return self.graph.list_continuations(
+            operation_id,
+            before_id=before_id,
+            limit=limit,
+            query=query,
+            task_id=task_id,
+        )
+
+    def list_findings(
+        self,
+        operation_id: str,
+        *,
+        status: NodeState | None = None,
+        before_id: str | None = None,
+        limit: int = 50,
+        query: str = "",
+        intent_id: str | None = None,
+    ) -> NodePage:
+        return self.graph.list_findings(
+            operation_id,
+            status=status,
+            before_id=before_id,
+            limit=limit,
+            query=query,
+            intent_id=intent_id,
+        )
+
+    def get_intent_context(
+        self,
+        intent_id: str,
+        *,
+        fact_limit: int = 20,
+        continuation_limit: int = 20,
+        finding_limit: int = 20,
+    ) -> IntentContext:
+        intent = self.get(intent_id)
+        if intent.kind is not NodeKind.INTENT:
+            raise GraphInvariantError(f"{intent.id} is not an intent")
+        parents = tuple(
+            self._require(parent_id, intent.operation_id, intent.task_id)
+            for parent_id in dict.fromkeys(
+                _string_ids(intent.payload.get("parent_fact_ids", ()))
+            )
+        )
+        prerequisites = tuple(
+            self._require(prerequisite_id, intent.operation_id, intent.task_id)
+            for prerequisite_id in dict.fromkeys(
+                _string_ids(intent.payload.get("prerequisite_ids", ()))
+            )
+        )
+        already_run = tuple(
+            run.id
+            for run in self.runs.list_runs(intent.operation_id)
+            if run.intent_id == intent.id
+        )[-64:]
+        return IntentContext(
+            intent=intent,
+            parent_facts=parents,
+            prerequisites=prerequisites,
+            facts=self.list_facts(
+                intent.operation_id, intent_id=intent.id, limit=fact_limit
+            ),
+            findings=self.list_findings(
+                intent.operation_id, intent_id=intent.id, limit=finding_limit
+            ),
+            continuations=self.list_continuations(
+                intent.operation_id, task_id=intent.task_id, limit=continuation_limit
+            ),
+            checkpoint=self.graph.get_checkpoint(intent.id),
+            already_run=already_run,
+        )
 
     def blocking_intents(
         self, task_id: str, operation_id: str | None = None
@@ -190,6 +305,9 @@ class GraphService:
         title = _clip(title.strip(), INTENT_TITLE_MAX)
         if not title:
             raise GraphInvariantError("an intent needs a title")
+        writer = self.operations.exploration_writer(operation_id)
+        if writer.exploration_mode is ExplorationMode.ENGINE:
+            raise GraphInvariantError("engine operations admit structured intents only")
         parent = self._require(parent_fact_id, operation_id, task_id)
         # a claim is a lead worth following; it just cannot close anything
         live_fact = parent.kind is NodeKind.FACT and parent.state in (
@@ -217,18 +335,663 @@ class GraphService:
             created_by=created_by,
         )
         self.graph.add(node)
+        node = self.get(node.id)
         self.graph.add_edge(operation_id, parent.id, node.id, EdgeRel.SPAWNS.value, _now())
         self.graph.consume_hints(task_id, _now(), operation_id)
         self._event(operation_id, "graph.intent.opened", node)
         return node
 
+    def open_operator_intent(
+        self,
+        operation_id: str,
+        task_id: str,
+        text: str,
+        *,
+        created_by: str = "operator",
+    ) -> GraphNode | None:
+        """Queue an operator follow-up as an engine intent; no legacy writer."""
+        self.operations.get(operation_id)
+        writer = self.operations.exploration_writer(operation_id)
+        if writer.exploration_mode is not ExplorationMode.ENGINE:
+            return None
+        message = " ".join(text.split()).strip()
+        if not message:
+            return None
+        origin = self.origin(operation_id, task_id, task_id)
+        database = self.operations.repository.database
+        with database.transaction():
+            for node in self.graph.for_task(task_id, operation_id):
+                if (
+                    node.kind is NodeKind.INTENT
+                    and node.open
+                    and node.payload.get("operator_message") == message
+                ):
+                    return node
+            if self.graph.count_intents(task_id, operation_id) >= MAX_INTENTS_PER_TASK:
+                raise GraphLimitError(
+                    f"task {task_id} already holds {MAX_INTENTS_PER_TASK} intents"
+                )
+            if self.graph.count_open_intents(task_id, operation_id) >= MAX_OPEN_INTENTS:
+                raise GraphLimitError(
+                    f"task {task_id} already holds {MAX_OPEN_INTENTS} open intents"
+                )
+            draft = IntentDraft(
+                title=f"Operator request: {message}"[:200],
+                task_id=task_id,
+                parent_fact_ids=(origin.id,),
+                next_test=message[:500],
+                stop_condition="Address the operator request with observed evidence",
+                priority=50,
+            )
+            dedup_key = intent_dedup_key(draft)
+            node = GraphNode(
+                operation_id=operation_id,
+                task_id=task_id,
+                kind=NodeKind.INTENT,
+                state=NodeState.OPEN,
+                payload={
+                    **draft.payload(
+                        dedup_key,
+                        writer_epoch=writer.writer_epoch,
+                        round_id="operator:chat",
+                    ),
+                    "operator_message": message[:2000],
+                },
+                priority=draft.priority,
+                created_by=created_by,
+            )
+            self.graph.add(node)
+            event_time = _now()
+            self.graph.add_edge(
+                operation_id, origin.id, node.id, EdgeRel.SPAWNS.value, event_time
+            )
+            self.graph.consume_hints(task_id, event_time, operation_id)
+            self._event(operation_id, "graph.intent.opened", node)
+            return self.get(node.id)
+
+    def admit_intent(
+        self,
+        operation_id: str,
+        draft: IntentDraft,
+        *,
+        writer_epoch: int,
+        round_id: str,
+        round_token: str,
+        now: datetime | None = None,
+    ) -> GraphNode:
+        """Validate and persist one planner draft without enabling legacy execution."""
+        if not round_id.strip():
+            raise GraphInvariantError("an admitted intent needs a planner round id")
+        draft = self._bind_coverage(operation_id, draft)
+        database = self.operations.repository.database
+        with database.transaction():
+            self.operations.repository.require_exploration_writer(
+                operation_id, mode=ExplorationMode.ENGINE, writer_epoch=writer_epoch
+            )
+            PlanningProgressRepository(database).require_current_round(
+                operation_id,
+                writer_epoch=writer_epoch,
+                round_id=round_id,
+                round_token=round_token,
+                now=now,
+            )
+            if not draft.parent_fact_ids:
+                raise GraphInvariantError("an intent needs an origin or parent fact")
+            parents = [
+                self._require(parent_id, operation_id, draft.task_id)
+                for parent_id in dict.fromkeys(draft.parent_fact_ids)
+            ]
+            for parent in parents:
+                live_fact = parent.kind is NodeKind.FACT and parent.state in (
+                    NodeState.CONFIRMED,
+                    NodeState.CLAIMED,
+                )
+                if parent.kind is not NodeKind.ORIGIN and not live_fact:
+                    raise GraphInvariantError(
+                        f"invalid parent {parent.id}: {parent.kind.value}/{parent.state.value}"
+                    )
+            for fact_id in dict.fromkeys(draft.consumes):
+                fact = self._require(fact_id, operation_id, draft.task_id)
+                if fact.kind is not NodeKind.FACT or fact.state is not NodeState.CONFIRMED:
+                    raise GraphInvariantError(f"consumed input {fact_id} is not a confirmed fact")
+            for prerequisite_id in dict.fromkeys(draft.prerequisite_ids):
+                prerequisite = self._require(prerequisite_id, operation_id, draft.task_id)
+                if prerequisite.kind not in (NodeKind.INTENT, NodeKind.FACT):
+                    raise GraphInvariantError(
+                        f"prerequisite {prerequisite_id} is not an intent or fact"
+                    )
+                if prerequisite.state in (NodeState.DELETED, NodeState.DISMISSED):
+                    raise GraphInvariantError(f"prerequisite {prerequisite_id} is deleted")
+            dedup_key = intent_dedup_key(draft)
+            for existing in self.graph.for_task(draft.task_id, operation_id):
+                if existing.kind is not NodeKind.INTENT:
+                    continue
+                if existing.payload.get("dedup_key") != dedup_key:
+                    continue
+                if existing.open:
+                    raise GraphInvariantError(f"active duplicate of intent {existing.id}")
+                raise GraphInvariantError(
+                    f"hypothesis {existing.id} already exists; reopen it with new evidence"
+                )
+            if self.graph.count_intents(draft.task_id, operation_id) >= MAX_INTENTS_PER_TASK:
+                raise GraphLimitError(
+                    f"task {draft.task_id} already holds {MAX_INTENTS_PER_TASK} intents"
+                )
+            if self.graph.count_open_intents(draft.task_id, operation_id) >= MAX_OPEN_INTENTS:
+                raise GraphLimitError(f"task {draft.task_id} already has {MAX_OPEN_INTENTS} open")
+            node = GraphNode(
+                operation_id=operation_id,
+                task_id=draft.task_id,
+                kind=NodeKind.INTENT,
+                state=NodeState.OPEN,
+                payload=draft.payload(
+                    dedup_key, writer_epoch=writer_epoch, round_id=round_id
+                ),
+                priority=draft.priority,
+                created_by="system" if draft.kind is IntentKind.VERIFICATION else "planner",
+            )
+            self.graph.add(node)
+            event_time = _now()
+            for parent in parents:
+                self.graph.add_edge(
+                    operation_id, parent.id, node.id, EdgeRel.SPAWNS.value, event_time
+                )
+            for prerequisite_id in dict.fromkeys(draft.prerequisite_ids):
+                self.graph.add_edge(
+                    operation_id,
+                    prerequisite_id,
+                    node.id,
+                    EdgeRel.DERIVED_FROM.value,
+                    event_time,
+                )
+            for fact_id in dict.fromkeys(draft.consumes):
+                self.graph.add_edge(
+                    operation_id, fact_id, node.id, EdgeRel.DERIVED_FROM.value, event_time
+                )
+            self.graph.consume_hints(draft.task_id, event_time, operation_id)
+            self._event(operation_id, "graph.intent.opened", node)
+            return node
+
+    def _bind_coverage(self, operation_id: str, draft: IntentDraft) -> IntentDraft:
+        """Validate a selected coverage draft and bind its surface/rule identity."""
+        if draft.coverage_id is None:
+            return draft
+        from samurai_ai.domain.coverage import CoverageStatus
+        from samurai_ai.services.coverage import CoverageService
+        from samurai_ai.storage.surface import SurfaceRepository
+
+        snapshot = CoverageService(
+            self.operations,
+            self.kernel,
+            SurfaceRepository(self.operations.repository.database),
+            self.graph,
+        ).snapshot(operation_id)
+        item = snapshot.get(draft.coverage_id)
+        if item is None:
+            raise GraphInvariantError(f"unknown coverage item: {draft.coverage_id}")
+        if item.state is not CoverageStatus.PENDING:
+            raise GraphInvariantError(
+                f"coverage item {draft.coverage_id} is {item.state.value}, not pending"
+            )
+        for node in self.graph.for_operation(operation_id):
+            if (
+                node.kind is NodeKind.INTENT
+                and node.open
+                and node.payload.get("coverage_id") == draft.coverage_id
+            ):
+                raise GraphInvariantError(
+                    f"coverage item {draft.coverage_id} already has an active intent"
+                )
+        expected = {
+            "surface_node_id": item.node.id,
+            "methodology_rule_id": item.rule.id,
+            "methodology_version": item.rule.version,
+        }
+        updates: dict[str, object] = {}
+        for field, value in expected.items():
+            provided = getattr(draft, field)
+            if provided is not None and provided != value:
+                raise GraphInvariantError(
+                    f"coverage metadata mismatch for {draft.coverage_id}: {field}"
+                )
+            if provided is None:
+                updates[field] = value
+        return draft.model_copy(update=updates) if updates else draft
+
+    def ensure_verification_intent(
+        self,
+        operation_id: str,
+        finding_id: str,
+        *,
+        task_id: str | None = None,
+        parent_fact_id: str | None = None,
+        force_new: bool = False,
+    ) -> GraphNode | None:
+        """Queue the system verification intent for an engine finding.
+
+        It is deliberately outside the planner's direction caps and dedup: a
+        finding must always be verifiable even when attack-direction work is
+        full or already describes the same test. Legacy and shadow operations
+        keep their existing inactive-verification behaviour.
+        """
+        self.operations.get(operation_id)
+        writer = self.operations.exploration_writer(operation_id)
+        if writer.exploration_mode is not ExplorationMode.ENGINE:
+            return None
+        finding = self.kernel.kernel.get_finding(finding_id)
+        if finding is None or finding.operation_id != operation_id:
+            return None
+        existing = self._verification_intent_for(
+            operation_id, finding_id, writer.writer_epoch
+        )
+        if existing is not None and (
+            not force_new or self._verification_active(existing)
+        ):
+            return existing
+        database = self.operations.repository.database
+        with database.transaction():
+            existing = self._verification_intent_for(
+                operation_id, finding_id, writer.writer_epoch
+            )
+            if existing is not None and (
+                not force_new or self._verification_active(existing)
+            ):
+                return existing
+            resolved_task = self._verification_task(
+                operation_id, finding, task_id or self._finding_task(finding)
+            )
+            if resolved_task is None:
+                return None
+            parent = self._verification_parent(
+                operation_id, resolved_task, parent_fact_id
+            )
+            if parent is None:
+                return None
+            title = _clip(
+                f"Verify finding: {finding.title}".strip(), INTENT_TITLE_MAX
+            ).strip()
+            draft = IntentDraft(
+                title=title or f"Verify finding {finding.id}",
+                task_id=resolved_task,
+                parent_fact_ids=(parent.id,),
+                next_test=f"Independently verify finding {finding.id} from saved evidence",
+                stop_condition=(
+                    "Independent reproduced/refuted verdict or a documented blocked reason"
+                ),
+                kind=IntentKind.VERIFICATION,
+                finding_id=finding.id,
+            )
+            dedup_key = intent_dedup_key(draft)
+            node = GraphNode(
+                operation_id=operation_id,
+                task_id=resolved_task,
+                kind=NodeKind.INTENT,
+                state=NodeState.OPEN,
+                payload={
+                    **draft.payload(
+                        dedup_key,
+                        writer_epoch=writer.writer_epoch,
+                        round_id="system:finding.created",
+                    ),
+                    "system_created": True,
+                },
+                priority=draft.priority,
+                created_by="system",
+            )
+            self.graph.add(node)
+            self.graph.add_edge(
+                operation_id, parent.id, node.id, EdgeRel.SPAWNS.value, _now()
+            )
+            self._event(operation_id, "graph.intent.opened", node)
+            return self.get(node.id)
+
+    def ensure_pending_verification_intents(self, operation_id: str) -> list[GraphNode]:
+        """Backfill verification intents missed by direct finding writers."""
+        writer = self.operations.exploration_writer(operation_id)
+        if writer.exploration_mode is not ExplorationMode.ENGINE:
+            return []
+        queued: list[GraphNode] = []
+        for finding in self.kernel.kernel.list_findings(operation_id):
+            if finding.status not in (FindingStatus.CANDIDATE, FindingStatus.VALIDATING):
+                continue
+            node = self.ensure_verification_intent(operation_id, finding.id)
+            if node is not None and self._verification_active(node):
+                queued.append(node)
+        return queued
+
+    @staticmethod
+    def _verification_active(node: GraphNode) -> bool:
+        return node.state in (NodeState.OPEN, NodeState.RUNNING, NodeState.PAUSED)
+
+    def _verification_intent_for(
+        self, operation_id: str, finding_id: str, writer_epoch: int
+    ) -> GraphNode | None:
+        matches = [
+            node
+            for node in self.graph.for_operation(operation_id)
+            if node.kind is NodeKind.INTENT
+            and node.payload.get("kind") == IntentKind.VERIFICATION.value
+            and node.payload.get("finding_id") == finding_id
+            and node.payload.get("writer_epoch") == writer_epoch
+        ]
+        for node in matches:
+            if node.state in (NodeState.OPEN, NodeState.RUNNING, NodeState.PAUSED):
+                return node
+        return matches[-1] if matches else None
+
+    def _finding_task(self, finding: Finding) -> str | None:
+        for run_id in finding.proposing_run_ids:
+            run = self.runs.get_run(run_id)
+            if (
+                run is not None
+                and run.operation_id == finding.operation_id
+                and run.task_id
+            ):
+                return run.task_id
+        for artifact_id in finding.evidence_ids:
+            artifact = self.kernel.kernel.get_artifact(artifact_id)
+            if (
+                artifact is not None
+                and artifact.operation_id == finding.operation_id
+                and artifact.source_run_id
+            ):
+                run = self.runs.get_run(artifact.source_run_id)
+                if (
+                    run is not None
+                    and run.operation_id == finding.operation_id
+                    and run.task_id
+                ):
+                    return run.task_id
+        return None
+
+    def _verification_task(
+        self, operation_id: str, finding: Finding, preferred: str | None
+    ) -> str | None:
+        plan = self.kernel.get_current_plan(operation_id)
+        if plan is None or not plan.tasks:
+            return None
+        runnable = [
+            task
+            for task in plan.tasks
+            if task.status in (TaskStatus.PENDING, TaskStatus.IN_PROGRESS)
+        ]
+        valid = {task.id for task in runnable}
+        if preferred and preferred in valid:
+            return preferred
+        candidates = [self._finding_task(finding)]
+        intents = [
+            node
+            for node in self.graph.for_operation(operation_id)
+            if node.kind is NodeKind.INTENT and node.task_id in valid
+        ]
+        intents.sort(key=lambda node: (node.updated_at, node.created_at, node.id), reverse=True)
+        candidates.extend(node.task_id for node in intents)
+        candidates.extend(
+            task.id for task in runnable if task.status is TaskStatus.IN_PROGRESS
+        )
+        candidates.extend(task.id for task in runnable)
+        for candidate in candidates:
+            if candidate and candidate in valid:
+                return candidate
+        return None
+
+    def _verification_parent(
+        self, operation_id: str, task_id: str, preferred: str | None
+    ) -> GraphNode | None:
+        if preferred:
+            parent = self.graph.get(preferred)
+            if (
+                parent is not None
+                and parent.operation_id == operation_id
+                and parent.task_id == task_id
+                and parent.kind is NodeKind.FACT
+            ):
+                return parent
+        nodes = self.graph.for_task(task_id, operation_id)
+        facts = [
+            node
+            for node in nodes
+            if node.kind is NodeKind.FACT and node.state is NodeState.CONFIRMED
+        ]
+        if facts:
+            return facts[-1]
+        return self.origin(operation_id, task_id, task_id)
+
+    def reopen_intent(
+        self,
+        node_id: str,
+        *,
+        new_evidence: tuple[str, ...],
+        reason: str,
+        writer_epoch: int,
+        round_id: str,
+        round_token: str,
+        now: datetime | None = None,
+    ) -> GraphNode:
+        if not new_evidence or not reason.strip() or not round_id.strip():
+            raise GraphInvariantError("reopen needs new evidence, a reason and a round")
+        database = self.operations.repository.database
+        with database.transaction():
+            node = self.get(node_id)
+            self.operations.repository.require_exploration_writer(
+                node.operation_id, mode=ExplorationMode.ENGINE, writer_epoch=writer_epoch
+            )
+            PlanningProgressRepository(database).require_current_round(
+                node.operation_id,
+                writer_epoch=writer_epoch,
+                round_id=round_id,
+                round_token=round_token,
+                now=now,
+            )
+            if node.kind is not NodeKind.INTENT or node.state not in (
+                NodeState.DONE,
+                NodeState.BLOCKED,
+                NodeState.EXHAUSTED,
+                NodeState.DELETED,
+            ):
+                raise GraphInvariantError("only a terminal intent can be reopened")
+            previous = {item.id for item in self.lineage(node.id)}
+            for evidence_id in dict.fromkeys(new_evidence):
+                evidence = self._require(evidence_id, node.operation_id, node.task_id)
+                if evidence.kind is not NodeKind.FACT or evidence.state is not NodeState.CONFIRMED:
+                    raise GraphInvariantError("reopen evidence must be a confirmed fact")
+                if evidence.id in previous or evidence.created_at <= node.updated_at:
+                    raise GraphInvariantError("reopen evidence must be new to this hypothesis")
+            dedup_key = str(node.payload.get("dedup_key", ""))
+            if dedup_key:
+                for other in self.graph.for_task(node.task_id, node.operation_id):
+                    if (
+                        other.id != node.id
+                        and other.open
+                        and other.payload.get("dedup_key") == dedup_key
+                    ):
+                        raise GraphInvariantError(f"active duplicate of intent {other.id}")
+            if self.graph.count_open_intents(node.task_id, node.operation_id) >= MAX_OPEN_INTENTS:
+                raise GraphLimitError(
+                    f"task {node.task_id} already holds {MAX_OPEN_INTENTS} open intents"
+                )
+            reopened = self.graph.reopen(
+                node,
+                evidence_ids=tuple(dict.fromkeys(new_evidence)),
+                reason=reason.strip(),
+                writer_epoch=writer_epoch,
+                round_id=round_id,
+                now=datetime.now(UTC),
+            )
+            self._event(node.operation_id, "graph.intent.reopened", reopened)
+            return reopened
+
+    def ready_intents(
+        self,
+        operation_id: str,
+        *,
+        writer_epoch: int,
+        now: datetime | None = None,
+        available_capabilities: frozenset[str] = frozenset(),
+        busy_resources: frozenset[str] = frozenset(),
+    ) -> list[GraphNode]:
+        return self.graph.ready_intents(
+            operation_id,
+            writer_epoch=writer_epoch,
+            now=now or datetime.now(UTC),
+            available_capabilities=available_capabilities,
+            busy_resources=busy_resources,
+        )
+
+    def validate_wait(
+        self,
+        operation_id: str,
+        wait: PlanningWait,
+        *,
+        writer_epoch: int,
+        now: datetime | None = None,
+        available_capabilities: frozenset[str] = frozenset(),
+        busy_resources: frozenset[str] = frozenset(),
+    ) -> bool:
+        moment = now or datetime.now(UTC)
+        ready = self.ready_intents(
+            operation_id,
+            writer_epoch=writer_epoch,
+            now=moment,
+            available_capabilities=available_capabilities,
+            busy_resources=busy_resources,
+        )
+        if ready:
+            return False
+        prerequisites = set(wait.prerequisite_ids)
+        for prerequisite_id in prerequisites:
+            node = self.graph.get(prerequisite_id)
+            if node is None or node.operation_id != operation_id:
+                return False
+            if node.kind is NodeKind.FACT:
+                if node.state is not NodeState.CONFIRMED or not node.payload.get(
+                    "revisit_condition"
+                ):
+                    return False
+                continue
+            if node.kind is not NodeKind.INTENT:
+                return False
+            delayed = bool(node.payload.get("not_before")) or bool(
+                node.payload.get("prerequisite_ids")
+            )
+            if node.state not in (NodeState.RUNNING, NodeState.PAUSED, NodeState.BLOCKED) and not (
+                node.state is NodeState.OPEN and delayed
+            ):
+                return False
+            if not node.payload.get("revisit_condition"):
+                return False
+        return True
+
+    def claim_next_intent(
+        self,
+        operation_id: str,
+        *,
+        worker_id: str,
+        writer_epoch: int,
+        intent_id: str | None = None,
+        lease_seconds: int = 60,
+        now: datetime | None = None,
+        available_capabilities: frozenset[str] = frozenset(),
+        busy_resources: frozenset[str] = frozenset(),
+    ) -> IntentClaim | None:
+        database = self.operations.repository.database
+        with database.transaction():
+            claim = self.graph.claim_next_intent(
+                operation_id,
+                worker_id=worker_id,
+                now=now or datetime.now(UTC),
+                lease_seconds=lease_seconds,
+                writer_epoch=writer_epoch,
+                intent_id=intent_id,
+                available_capabilities=available_capabilities,
+                busy_resources=busy_resources,
+            )
+            if claim is not None:
+                self._event(operation_id, "graph.intent.claimed", claim.node)
+            return claim
+
+    def heartbeat_intent(
+        self,
+        lease: IntentLease,
+        *,
+        lease_seconds: int = 60,
+        now: datetime | None = None,
+    ) -> IntentLease:
+        with self.operations.repository.database.transaction():
+            renewed = self.graph.heartbeat(
+                lease, now=now or datetime.now(UTC), lease_seconds=lease_seconds
+            )
+            self._event(lease.operation_id, "graph.intent.heartbeat", self.get(lease.intent_id))
+            return renewed
+
+    def save_intent_checkpoint(
+        self,
+        lease: IntentLease,
+        *,
+        checkpoint: str,
+        completed_work: tuple[str, ...] = (),
+        expected_version: int = 0,
+        now: datetime | None = None,
+    ) -> IntentCheckpoint:
+        with self.operations.repository.database.transaction():
+            saved = self.graph.save_checkpoint(
+                lease,
+                checkpoint=checkpoint,
+                completed_work=completed_work,
+                expected_version=expected_version,
+                now=now,
+            )
+            self._event(lease.operation_id, "graph.intent.checkpoint", self.get(lease.intent_id))
+            return saved
+
+    def recover_expired_leases(
+        self,
+        operation_id: str,
+        *,
+        writer_epoch: int,
+        now: datetime | None = None,
+    ) -> list[GraphNode]:
+        with self.operations.repository.database.transaction():
+            recovered = self.graph.recover_expired_leases(
+                operation_id, now=now or datetime.now(UTC), writer_epoch=writer_epoch
+            )
+            for node in recovered:
+                self._event(operation_id, "graph.intent.recovered", node)
+            return recovered
+
     def start_intent(self, node_id: str) -> GraphNode:
         node = self.get(node_id)
         if node.kind is not NodeKind.INTENT:
             raise GraphInvariantError(f"{node.id} is a {node.kind.value}, not an intent")
+        if _node_epoch(node) > 0:
+            raise GraphInvariantError("engine intents start through an atomic lease claim")
         return self._move(node, NodeState.RUNNING)
 
-    def close_intent(self, node_id: str, outcome: str, reason: str = "") -> GraphNode:
+    def close_intent(
+        self,
+        node_id: str,
+        outcome: str,
+        reason: str = "",
+        *,
+        lease: IntentLease | None = None,
+    ) -> GraphNode:
+        """Finish an intent; engine completion is fenced to its current worker."""
+        with self.operations.repository.database.transaction():
+            node = self.get(node_id)
+            if _node_epoch(node) > 0:
+                if lease is None:
+                    raise GraphInvariantError("engine intent completion needs its lease")
+                self.graph.assert_lease(node_id, lease)
+            return self._close_intent(node_id, outcome, reason, lease=lease)
+
+    def _close_intent(
+        self,
+        node_id: str,
+        outcome: str,
+        reason: str = "",
+        *,
+        lease: IntentLease | None = None,
+    ) -> GraphNode:
         """Finish an intent: `done` needs a fact, the other outcomes need a reason."""
         node = self.get(node_id)
         if node.kind is not NodeKind.INTENT:
@@ -253,10 +1016,18 @@ class GraphService:
                 )
         if target is not NodeState.DONE and not reason.strip():
             raise GraphInvariantError(f"closing {node.id} as {target.value} needs a reason")
-        return self._move(node, target, reason=reason.strip() or None, completed=True)
+        return self._move(
+            node, target, reason=reason.strip() or None, completed=True, lease=lease
+        )
 
     def stop_intent(self, node_id: str, reason: str = "stopped by the operator") -> GraphNode:
-        return self.close_intent(node_id, NodeState.BLOCKED.value, reason)
+        """Operator stop outranks a worker lease and remains a CAS transition."""
+        node = self.get(node_id)
+        if node.kind is not NodeKind.INTENT:
+            raise GraphInvariantError(f"{node.id} is a {node.kind.value}, not an intent")
+        if not reason.strip():
+            raise GraphInvariantError("operator stop needs a reason")
+        return self._move(node, NodeState.BLOCKED, reason=reason.strip(), completed=True)
 
     def allow_blocker(
         self, node_id: str, reason: str, *, actor: str = "operator"
@@ -287,6 +1058,8 @@ class GraphService:
 
     def reset_intent(self, node_id: str) -> GraphNode:
         node = self.get(node_id)
+        if _node_epoch(node) > 0:
+            raise GraphInvariantError("engine reopen requires new evidence")
         if node.state is NodeState.OPEN:
             return node
         return self._move(node, NodeState.OPEN)
@@ -304,6 +1077,45 @@ class GraphService:
         negative: bool = False,
         run_ids: tuple[str, ...] = (),
         oracle: ExpectedFailureRule | None = None,
+        lease: IntentLease | None = None,
+        observation_scope: ObservationScope | None = None,
+    ) -> GraphNode:
+        with self.operations.repository.database.transaction():
+            intent = self.get(node_id)
+            if _node_epoch(intent) > 0:
+                if lease is None:
+                    raise GraphInvariantError("engine facts require the current lease")
+                self.graph.assert_lease(node_id, lease)
+                if negative:
+                    if observation_scope is None:
+                        raise GraphInvariantError("an engine negative needs an exact scope")
+                    raw_scope = intent.payload.get("observation_scope")
+                    if isinstance(raw_scope, dict) and raw_scope:
+                        intended = ObservationScope.model_validate(raw_scope)
+                        if not observation_scope.same_boundaries(intended):
+                            raise GraphInvariantError(
+                                "negative evidence must match the intent observation scope"
+                            )
+            return self._record_fact(
+                node_id,
+                summary,
+                artifact_ids,
+                negative=negative,
+                run_ids=run_ids,
+                oracle=oracle,
+                observation_scope=observation_scope,
+            )
+
+    def _record_fact(
+        self,
+        node_id: str,
+        summary: str,
+        artifact_ids: tuple[str, ...] = (),
+        *,
+        negative: bool = False,
+        run_ids: tuple[str, ...] = (),
+        oracle: ExpectedFailureRule | None = None,
+        observation_scope: ObservationScope | None = None,
     ) -> GraphNode:
         """Attach a result to a running intent.
 
@@ -331,6 +1143,7 @@ class GraphService:
             raise GraphLimitError(f"at most {MAX_ARTIFACT_REFS} artifacts per fact")
         if len(run_ids) > MAX_ARTIFACT_REFS:
             raise GraphLimitError(f"at most {MAX_ARTIFACT_REFS} runs per fact")
+        engine = _node_epoch(intent) > 0
         known = {
             artifact.id: artifact
             for artifact in self.kernel.kernel.list_artifacts(intent.operation_id)
@@ -345,6 +1158,14 @@ class GraphService:
             if run is None or run.operation_id != intent.operation_id:
                 rejected_runs.append(
                     {"run_id": run_id, "reason": "no such run in this operation"}
+                )
+                continue
+            if engine and (run.task_id != intent.task_id or run.intent_id != intent.id):
+                rejected_runs.append(
+                    {
+                        "run_id": run_id,
+                        "reason": "run is not attributed to this task and intent",
+                    }
                 )
                 continue
             if not run_is_proof(run, intent.operation_id):
@@ -372,11 +1193,39 @@ class GraphService:
                     continue
             proof_runs.append(run_id)
         bound = 0
+        accepted_artifacts: list[str] = []
         rejected_artifacts: list[dict[str, str]] = []
         for artifact_id in artifact_ids:
             artifact = known[artifact_id]
             if not artifact_is_bound(artifact):
+                if engine:
+                    rejected_artifacts.append(
+                        {"artifact_id": artifact_id, "reason": "artifact is not bound"}
+                    )
                 continue
+            if engine and artifact.source_run_id:
+                source_run = self.runs.get_run(artifact.source_run_id)
+                if (
+                    source_run is None
+                    or source_run.operation_id != intent.operation_id
+                    or source_run.task_id != intent.task_id
+                    or source_run.intent_id != intent.id
+                ):
+                    rejected_artifacts.append(
+                        {
+                            "artifact_id": artifact_id,
+                            "reason": "source run is not attributed to this task and intent",
+                        }
+                    )
+                    continue
+                if not run_is_proof(source_run, intent.operation_id):
+                    rejected_artifacts.append(
+                        {
+                            "artifact_id": artifact_id,
+                            "reason": "source run has no observed terminal outcome",
+                        }
+                    )
+                    continue
             if not negative and artifact.source_run_id:
                 try:
                     self.evidence.resolve(
@@ -393,6 +1242,7 @@ class GraphService:
                     rejected_artifacts.append({"artifact_id": artifact_id, "reason": str(exc)})
                     continue
             bound += 1
+            accepted_artifacts.append(artifact_id)
         node = GraphNode(
             operation_id=intent.operation_id,
             task_id=intent.task_id,
@@ -400,7 +1250,10 @@ class GraphService:
             state=fact_state(bound_artifacts=bound, proof_runs=len(proof_runs)),
             payload={
                 "summary": summary,
-                "artifact_ids": list(artifact_ids),
+                "artifact_ids": (
+                    accepted_artifacts if engine else list(artifact_ids)
+                ),
+                "accepted_artifact_ids": accepted_artifacts,
                 "run_ids": proof_runs,
                 # a stale or still-running id costs its own citation, not the
                 # whole fact: the summary is worth more than a bad reference, and
@@ -412,6 +1265,9 @@ class GraphService:
                     oracle.model_dump(mode="json") if oracle is not None else None
                 ),
                 "result": "negative" if negative else "success",
+                "observation_scope": (
+                    observation_scope.model_dump(mode="json") if observation_scope else None
+                ),
             },
         )
         self.graph.add(node)
@@ -497,9 +1353,16 @@ class GraphService:
         *,
         reason: str | None = None,
         completed: bool = False,
+        lease: IntentLease | None = None,
     ) -> GraphNode:
         moved = self.graph.transition(
-            node.id, node.state, target, reason=reason, completed=completed, now=_now()
+            node.id,
+            node.state,
+            target,
+            reason=reason,
+            completed=completed,
+            now=_now(),
+            lease=lease,
         )
         self._event(node.operation_id, "graph.state", moved)
         return moved
@@ -520,6 +1383,17 @@ class GraphService:
                 payload={"node_id": node.id, "kind": node.kind.value, "state": node.state.value},
             )
         )
+
+
+def _node_epoch(node: GraphNode) -> int:
+    value = node.payload.get("writer_epoch", 0)
+    return int(value) if isinstance(value, (str, int)) else 0
+
+
+def _string_ids(value: object) -> tuple[str, ...]:
+    if not isinstance(value, (list, tuple)):
+        return ()
+    return tuple(str(item) for item in value)
 
 
 def _clip(text: str, limit: int) -> str:

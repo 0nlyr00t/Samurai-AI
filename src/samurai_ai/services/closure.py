@@ -82,6 +82,8 @@ class ClosureService:
         pending_approvals: tuple[str, ...] = (),
         pending_execution: tuple[str, ...] = (),
         projection_issues: tuple[str, ...] = (),
+        pending_coverage: tuple[str, ...] = (),
+        candidate_findings: tuple[str, ...] = (),
     ) -> TurnOutcome:
         """The turn's own result, the work still open, and what blocks it."""
         return TurnOutcome(
@@ -93,6 +95,8 @@ class ClosureService:
                 pending_approvals,
                 pending_execution,
                 projection_issues,
+                pending_coverage,
+                candidate_findings,
             ),
         )
 
@@ -145,12 +149,16 @@ class ClosureService:
         pending_approvals: tuple[str, ...],
         pending_execution: tuple[str, ...],
         projection_issues: tuple[str, ...] = (),
+        pending_coverage: tuple[str, ...] = (),
+        candidate_findings: tuple[str, ...] = (),
     ) -> tuple[str, ...]:
         blockers = [f"unfinished work: {item}" for item in unfinished_ids[:_MAX_LINES]]
         blockers += [f"missing proof: {_clip(item)}" for item in missing_proof]
         blockers += [f"waiting for approval: {item}" for item in pending_approvals[:_MAX_LINES]]
         blockers += [f"still executing: {item}" for item in pending_execution[:_MAX_LINES]]
         blockers += [f"projection mismatch: {item}" for item in projection_issues]
+        blockers += [f"unresolved coverage: {item}" for item in pending_coverage[:_MAX_LINES]]
+        blockers += [f"candidate finding: {item}" for item in candidate_findings[:_MAX_LINES]]
         return tuple(blockers[:_MAX_LINES])
 
     def _runs(self, operation_id: str) -> list[ToolRun]:

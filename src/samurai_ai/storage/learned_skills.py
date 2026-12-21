@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime
+from uuid import uuid4
 
 from samurai_ai.domain.learned_skills import (
     LearnedSkill,
@@ -29,10 +30,10 @@ class LearnedSkillRepository:
                 """
                 INSERT INTO learned_skills(
                     id, workspace, kind, title, cue, body, status,
-                    reuses, findings_after_reuse, median_invalid_actions,
-                    source_operation_id, source_run_id, evidence, sha256,
-                    created_by, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    reuses, findings_after_reuse, false_positives_after_reuse,
+                    median_invalid_actions, source_operation_id, source_run_id,
+                    evidence, sha256, created_by, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(workspace, sha256) DO UPDATE SET
                     title = excluded.title,
                     evidence = excluded.evidence,
@@ -49,6 +50,7 @@ class LearnedSkillRepository:
                     skill.status.value,
                     skill.fitness.reuses,
                     skill.fitness.findings_after_reuse,
+                    skill.fitness.false_positives_after_reuse,
                     skill.fitness.median_invalid_actions,
                     skill.source_operation_id,
                     skill.source_run_id,
@@ -134,13 +136,14 @@ class LearnedSkillRepository:
             cursor = connection.execute(
                 """
                 UPDATE learned_skills
-                SET reuses = ?, findings_after_reuse = ?, median_invalid_actions = ?,
-                    updated_at = ?
+                SET reuses = ?, findings_after_reuse = ?, false_positives_after_reuse = ?,
+                    median_invalid_actions = ?, updated_at = ?
                 WHERE id = ?
                 """,
                 (
                     fitness.reuses,
                     fitness.findings_after_reuse,
+                    fitness.false_positives_after_reuse,
                     fitness.median_invalid_actions,
                     now,
                     skill_id,
@@ -152,6 +155,85 @@ class LearnedSkillRepository:
                 "SELECT * FROM learned_skills WHERE id = ?", (skill_id,)
             ).fetchone()
         return _skill(row) if row else None
+
+    def record_reuse(
+        self, skill_id: str, invalid_actions: int, now: str
+    ) -> LearnedSkill | None:
+        """Update only reuse statistics, preserving concurrent verdict counters."""
+        with self.database.transaction() as connection:
+            row = connection.execute(
+                """
+                SELECT reuses, median_invalid_actions
+                FROM learned_skills WHERE id = ?
+                """,
+                (skill_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            reuses = int(row["reuses"]) + 1
+            mean_invalid = (
+                float(row["median_invalid_actions"]) * int(row["reuses"])
+                + max(invalid_actions, 0)
+            ) / reuses
+            connection.execute(
+                """
+                UPDATE learned_skills
+                SET reuses = ?, median_invalid_actions = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (reuses, mean_invalid, now, skill_id),
+            )
+            stored = connection.execute(
+                "SELECT * FROM learned_skills WHERE id = ?", (skill_id,)
+            ).fetchone()
+        return _skill(stored) if stored is not None else None
+
+    def record_outcome(
+        self,
+        operation_id: str,
+        event_key: str,
+        finding_id: str,
+        skill_id: str,
+        outcome: str,
+        now: str,
+    ) -> bool:
+        """Apply one validated/false-positive finding to a skill exactly once."""
+        if outcome not in {"positive", "negative"}:
+            raise ValueError("learning outcome must be positive or negative")
+        column = (
+            "findings_after_reuse"
+            if outcome == "positive"
+            else "false_positives_after_reuse"
+        )
+        with self.database.transaction() as connection:
+            cursor = connection.execute(
+                """
+                INSERT INTO learned_skill_outcomes(
+                    id, operation_id, event_key, finding_id, skill_id, outcome, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(operation_id, finding_id, skill_id) DO NOTHING
+                """,
+                (
+                    f"lso_{uuid4().hex[:16]}",
+                    operation_id,
+                    event_key,
+                    finding_id,
+                    skill_id,
+                    outcome,
+                    now,
+                ),
+            )
+            if (cursor.rowcount or 0) == 0:
+                return False
+            connection.execute(
+                f"""
+                UPDATE learned_skills
+                SET {column} = {column} + 1, updated_at = ?
+                WHERE id = ?
+                """,
+                (now, skill_id),
+            )
+        return True
 
 
 def _skill(row: object) -> LearnedSkill:
@@ -167,6 +249,7 @@ def _skill(row: object) -> LearnedSkill:
         fitness=LearnedSkillFitness(
             reuses=int(data["reuses"]),
             findings_after_reuse=int(data["findings_after_reuse"]),
+            false_positives_after_reuse=int(data["false_positives_after_reuse"]),
             median_invalid_actions=float(data["median_invalid_actions"]),
         ),
         source_operation_id=data["source_operation_id"],

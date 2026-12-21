@@ -9,6 +9,7 @@ widgets on its own, so the block journal needs no selection overlay — a plain
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, cast
 
@@ -33,6 +34,8 @@ if TYPE_CHECKING:
 _TOOL_BODY_LIMIT = 240
 #: one page inside an expanded tool block
 _TOOL_PAGE_LINES = 60
+#: bounded suspended journal operations before an explicit resync
+_MAX_SUSPENDED_OPS = 256
 
 
 def elide_middle(text: str, width: int) -> str:
@@ -54,6 +57,28 @@ def elide_middle(text: str, width: int) -> str:
             break
         tail = candidate
     return head.plain + "…" + tail
+
+
+def _journal_owner(widget: Any) -> BlockJournal | None:
+    """The journal that owns a block, whether or not it is mounted yet."""
+    current = widget
+    for _ in range(8):
+        owner = getattr(current, "_journal_owner", None)
+        if owner is not None:
+            return cast("BlockJournal", owner)
+        current = getattr(current, "parent", None)
+        if current is None:
+            return None
+    return None
+
+
+def _record_block(widget: Any, kind: str, *, tool_update: bool = False) -> None:
+    journal = _journal_owner(widget)
+    if journal is None:
+        return
+    journal._record_journal(kind)
+    if tool_update and journal.perf is not None:
+        journal.perf.inc("tool.update")
 
 
 def format_duration(seconds: float | None) -> str:
@@ -167,11 +192,13 @@ class StreamBlock(SelectableBlock):
     def append(self, text: Text) -> None:
         self._parts.append(text)
         self.update(Text("\n").join(self._parts))
+        _record_block(self, "update")
 
     def replace_lines(self, parts: list[Text]) -> None:
         """Swap the whole content in place — no unmount/remount race."""
         self._parts = list(parts)
         self.update(Text("\n").join(self._parts))
+        _record_block(self, "update")
 
 
 class ToolHeader(SelectableBlock, can_focus=True):
@@ -217,6 +244,8 @@ class ToolHeader(SelectableBlock, can_focus=True):
 class LiveAnswerBlock(StreamBlock):
     """The model's answer as it streams: text lands token by token."""
 
+    live_block_id: str = ""
+
     def append_token(self, token: str) -> None:
         parent = getattr(self, "parent", None)
         if parent is not None and not parent.follow:
@@ -229,6 +258,9 @@ class LiveAnswerBlock(StreamBlock):
         else:
             self._parts = [Text(token)]
         self.update(Text("").join(self._parts))
+        journal = _journal_owner(self)
+        if journal is not None:
+            journal._record_live_flush()
         self._notify_content_changed()
 
     def _notify_content_changed(self) -> None:
@@ -241,11 +273,29 @@ class LiveAnswerBlock(StreamBlock):
         """Throw the streamed text away — a retry re-sends it from the start."""
         self._parts = []
         self.update(Text(""))
+        journal = _journal_owner(self)
+        if journal is not None:
+            journal._record_live_flush()
         self._notify_content_changed()
 
     def flush_tokens(self) -> None:
         """Show whatever was buffered while follow was off."""
         self.update(Text("").join(self._parts))
+        journal = _journal_owner(self)
+        if journal is not None:
+            journal._record_live_flush()
+        self._notify_content_changed()
+
+    def apply_projection(self, text: str, *, final: bool = False) -> None:
+        """Apply one canonical live snapshot in a single Rich update."""
+        self._parts = [Text(text)] if text else []
+        parent = getattr(self, "parent", None)
+        if parent is not None and not parent.follow and not final:
+            return
+        self.update(Text(text))
+        journal = _journal_owner(self)
+        if journal is not None:
+            journal._record_live_flush()
         self._notify_content_changed()
 
     def plain_text(self) -> str:
@@ -283,20 +333,100 @@ class ToolBlock(Vertical):
         body_style: str = "",
         expanded: bool | None = None,
         run_id: str | None = None,
+        block_id: str = "",
+        artifact_ids: tuple[str, ...] = (),
+        full_output: Callable[[], list[str]] | None = None,
     ) -> None:
         super().__init__()
         self.run_id = run_id
+        self.block_id = block_id
+        self.artifact_ids = tuple(artifact_ids)
         self._title = title
-        self._body = body
         self._failed = failed
         self._body_style = body_style
+        self._head: list[str] = []
+        self._tail: list[str] = []
+        self._total_lines = 0
+        self._body: list[str] = []
+        self._full_loader = full_output
+        self._full_lines: list[str] | None = None
+        self._set_body_storage(body)
         # collapsed by default, failures included — the header already says why
         self.expanded = bool(expanded)
         self._page = 0
 
+    def _set_body_storage(self, body: list[str]) -> None:
+        self._total_lines = len(body)
+        if len(body) <= _TOOL_BODY_LIMIT:
+            self._head = list(body)
+            self._tail = []
+            self._body = list(body)
+            return
+        keep_head = _TOOL_BODY_LIMIT // 2
+        keep_tail = _TOOL_BODY_LIMIT - keep_head - 1
+        self._head = list(body[:keep_head])
+        self._tail = list(body[-keep_tail:])
+        self._body = [*self._head, *self._tail]
+
+    @property
+    def total_lines(self) -> int:
+        return self._total_lines
+
+    def _ensure_full_lines(self) -> None:
+        if self._full_loader is None or self._full_lines is not None:
+            return
+        try:
+            lines = self._full_loader()
+        except Exception:  # noqa: BLE001 - expand falls back to bounded body
+            lines = None
+        if lines is not None:
+            self._full_lines = list(lines)
+
+    def apply_projection_state(
+        self,
+        title: str,
+        body: list[str],
+        *,
+        style: str = "",
+        failed: bool = False,
+        run_id: str | None = None,
+    ) -> None:
+        if len(body) <= _TOOL_BODY_LIMIT:
+            body_changed = self._body != list(body)
+        else:
+            keep_head = _TOOL_BODY_LIMIT // 2
+            keep_tail = _TOOL_BODY_LIMIT - keep_head - 1
+            body_changed = (
+                self._total_lines != len(body)
+                or self._head != list(body[:keep_head])
+                or self._tail != list(body[-keep_tail:])
+            )
+        desired_plain = f"{title} ⓘ" if run_id and not title.endswith("ⓘ") else title
+        title_changed = self._title.plain != desired_plain
+        style_changed = self._body_style != style or self._failed != failed
+        changed = title_changed or body_changed or style_changed
+        if title_changed:
+            new_title = Text(title, style=self._body_style)
+            if run_id:
+                new_title.append(" ")
+                new_title.append_text(entity_span("ⓘ", "run", run_id))
+            self._title = new_title
+        self._failed = failed
+        if run_id is not None:
+            self.run_id = run_id
+        self._body_style = style
+        self._set_body_storage(body)
+        if changed:
+            self._full_lines = None
+            self._page = 0
+        if self.expanded and (changed or self._full_lines is None):
+            self._ensure_full_lines()
+        if self.is_mounted and (changed or (self.expanded and self._full_lines is not None)):
+            self._apply_state()
+
     def copy_to_clipboard(self) -> None:
         """Copy the source run command when known, else the visible block body."""
-        fallback = "\n".join(self._body) or str(self._title)
+        fallback = "\n".join(self._display_lines()) or str(self._title)
         app = cast("ClipboardApp", self.app)
         app.action_copy_block(self.run_id, fallback)
 
@@ -310,15 +440,18 @@ class ToolBlock(Vertical):
         if not self.is_mounted:
             return
         self.query_one(ToolHeader).update(self._render_title())
+        _record_block(self, "update", tool_update=True)
         self._notify_content_changed()
 
     def set_body(self, body: list[str], style: str = "") -> None:
         """Replace the body in place — the thinking block grows during a turn."""
-        self._body = body
+        self._set_body_storage(body)
+        self._full_lines = None
         self._body_style = style
         self._page = 0
         if self.is_mounted:
             self.query_one(".tool-body", Static).update(self._render_body())
+            _record_block(self, "update", tool_update=True)
             self._apply_state()
             return
         # called before the children exist (freshly mounted): apply on refresh
@@ -327,7 +460,10 @@ class ToolBlock(Vertical):
     def _apply_after_mount(self) -> None:
         if not self.is_mounted:
             return
-        body = self.query_one(".tool-body", Static)
+        try:
+            body = self.query_one(".tool-body", Static)
+        except Exception:  # noqa: BLE001 - pruned while a queued callback was pending
+            return
         body.update(self._render_body())
         self._apply_state()
 
@@ -340,6 +476,10 @@ class ToolBlock(Vertical):
 
     def toggle(self) -> None:
         self.expanded = not self.expanded
+        if self.expanded:
+            self._ensure_full_lines()
+        else:
+            self._full_lines = None
         self._apply_state()
 
     @property
@@ -352,6 +492,7 @@ class ToolBlock(Vertical):
 
     def next_page(self) -> None:
         self.expanded = True
+        self._ensure_full_lines()
         self._page = min(self.page_count - 1, self._page + 1)
         self._apply_state()
 
@@ -367,6 +508,7 @@ class ToolBlock(Vertical):
             return
         header.update(self._render_title())
         body.update(self._render_body())
+        _record_block(self, "update", tool_update=True)
         body.display = self.expanded
         self._notify_content_changed()
 
@@ -381,14 +523,14 @@ class ToolBlock(Vertical):
         return Text.assemble(marker, " ", self._title)
 
     def _display_lines(self) -> list[str]:
-        if len(self._body) <= _TOOL_BODY_LIMIT:
+        if self.expanded and self._full_lines is not None:
+            return self._full_lines
+        if self._total_lines <= _TOOL_BODY_LIMIT:
             return self._body
-        keep_head = _TOOL_BODY_LIMIT // 2
-        keep_tail = _TOOL_BODY_LIMIT - keep_head - 1  # one omission marker
         return [
-            *self._body[:keep_head],
-            f"… {len(self._body) - _TOOL_BODY_LIMIT} more lines …",
-            *self._body[-keep_tail:],
+            *self._head,
+            f"… {self._total_lines - _TOOL_BODY_LIMIT} more lines …",
+            *self._tail,
         ]
 
     def _render_body(self) -> Text:
@@ -460,10 +602,223 @@ class BlockJournal(VerticalScroll, can_focus=False):
         self._last_stream: StreamBlock | None = None
         self._follow_scheduled = False
         self.follow_changed: Callable[[bool], None] | None = None
+        #: optional performance collector bound by SamuraiApp when the journal
+        #: belongs to an OperationRuntime; None keeps standalone journals inert
+        self.perf: Any = None
+        self._is_visible: Callable[[], bool] = lambda: True
+        self.on_write: Callable[[], None] | None = None
+        self._suspended = False
+        self._pending_ops: deque[tuple[str, tuple[Any, ...], dict[str, Any]]] = deque()
+        self._resync_needed = False
+        self._resync_loader: Callable[[], list[tuple[str, str]]] | None = None
+        self._resync_skip_text: str | None = None
+        self._replaying = False
+        self._prune_pending = False
+        self._deferred_mounts: list[Any] = []
+        self._detached = False
+
+    @property
+    def suspended(self) -> bool:
+        return self._suspended
+
+    @property
+    def detached(self) -> bool:
+        return self._detached
+
+    def attach(self) -> None:
+        """Re-arm a journal widget that is being bound/reused for a runtime."""
+        self._detached = False
+        self._suspended = False
+
+    def detach(self) -> None:
+        """Stop a removed journal from accepting late writes or callbacks."""
+        self._detached = True
+        self._suspended = False
+        self._pending_ops.clear()
+        self._deferred_mounts.clear()
+        self._resync_needed = False
+        self._resync_skip_text = None
+        self._prune_pending = False
+        self._follow_scheduled = False
+        self.on_write = None
+        self.follow_changed = None
+        self._resync_loader = None
+        self.perf = None
+
+    def remove(self) -> Any:
+        self.detach()
+        return super().remove()
+
+    @property
+    def resync_pending(self) -> bool:
+        return self._resync_needed
+
+    def suspend(self) -> None:
+        """Freeze Rich updates until the journal becomes active again."""
+        if self._detached:
+            return
+        self._suspended = True
+
+    def set_resync_loader(
+        self, loader: Callable[[], list[tuple[str, str]]] | None
+    ) -> None:
+        self._resync_loader = loader
+
+    def resync(self, *, skip_trailing_text: str | None = None) -> None:
+        """Drop the bounded UI queue and rebuild finalized blocks from records."""
+        if self._detached:
+            return
+        if self._suspended:
+            self._pending_ops.clear()
+            self._resync_needed = True
+            self._resync_skip_text = skip_trailing_text
+            return
+        self._resync_from_records(skip_trailing_text)
+
+    def resume(self, *, skip_trailing_text: str | None = None) -> bool:
+        """Replay bounded suspended operations once the journal is visible.
+
+        Returns True when a full resync reset the materialized journal.
+        """
+        if self._detached or not self._suspended:
+            return False
+        self._suspended = False
+        if self._resync_needed:
+            skip = (
+                self._resync_skip_text
+                if self._resync_skip_text is not None
+                else skip_trailing_text
+            )
+            self._resync_skip_text = None
+            self._resync_from_records(skip)
+            return True
+        pending = list(self._pending_ops)
+        self._pending_ops.clear()
+        self._replaying = True
+        try:
+            for kind, args, kwargs in pending:
+                if kind == "mount_block":
+                    self._mount(args[0])
+                else:
+                    getattr(self, kind)(*args, **kwargs)
+        finally:
+            self._replaying = False
+        if self._deferred_mounts:
+            self.call_after_refresh(self._finish_prune)
+        return False
+
+    def materialize_block(self, widget: Any) -> None:
+        """Mount a runtime-owned live block after it was deferred or cleared."""
+        if self._detached:
+            return
+        if self._suspended:
+            self._queue_ui("add_block", widget)
+            return
+        if self._prune_pending:
+            if widget not in self._deferred_mounts:
+                self._deferred_mounts.append(widget)
+            return
+        if widget in self.children:
+            return
+        self._mount(widget)
+
+    def _queue_ui(self, kind: str, *args: Any, **kwargs: Any) -> None:
+        if self._resync_needed:
+            return
+        if len(self._pending_ops) >= _MAX_SUSPENDED_OPS:
+            self._pending_ops.clear()
+            self._resync_needed = True
+            self._record_journal("overflow")
+            return
+        self._pending_ops.append((kind, args, kwargs))
+
+    def _resync_from_records(self, skip_trailing_text: str | None = None) -> None:
+        self._pending_ops.clear()
+        self._resync_needed = False
+        self.tool_blocks.clear()
+        self.notices.clear()
+        self._last_stream = None
+        self._prune_pending = True
+        self.remove_children()
+        records: list[tuple[str, str]] = []
+        if self._resync_loader is not None:
+            try:
+                records = list(self._resync_loader())
+            except Exception:  # noqa: BLE001 - resync is a rare, safe recovery path
+                records = []
+        if skip_trailing_text is not None:
+            for index in range(len(records) - 1, -1, -1):
+                role, text = records[index]
+                if role == "assistant" and text == skip_trailing_text:
+                    records.pop(index)
+                    break
+        self._replaying = True
+        try:
+            for role, text in records:
+                if role == "user":
+                    self.add_block(UserBlock(text))
+                else:
+                    self.write(Text(text))
+        finally:
+            self._replaying = False
+        self._record_journal("resync")
+        self.call_after_refresh(self._finish_prune)
+
+    def _finish_prune(self) -> None:
+        self._prune_pending = False
+        if self._detached or self._suspended:
+            return
+        pending = list(self._deferred_mounts)
+        self._deferred_mounts.clear()
+        for widget in pending:
+            if widget not in self.children:
+                self._mount(widget)
+
+    def _notify_write(self) -> None:
+        if self._detached or self._replaying:
+            return
+        notify = self.on_write
+        if notify is not None:
+            try:
+                notify()
+            except Exception:  # noqa: BLE001 - measurement/invalidation is passive
+                pass
+
+    def set_perf(
+        self, perf: Any, *, is_visible: Callable[[], bool] | None = None
+    ) -> None:
+        """Attach measurement sinks without changing journal behaviour."""
+        self.perf = perf
+        if is_visible is not None:
+            self._is_visible = is_visible
+
+    def _hidden(self) -> bool:
+        if self._suspended:
+            return True
+        try:
+            return not self._is_visible()
+        except Exception:  # noqa: BLE001 - measurement must never break a journal
+            return False
+
+    def _record_journal(self, kind: str) -> None:
+        if self.perf is not None:
+            self.perf.record_journal(kind, hidden=self._hidden())
+
+    def _record_live_flush(self) -> None:
+        if self.perf is not None:
+            hidden = self._hidden()
+            self.perf.record_journal("update", hidden=hidden)
+            self.perf.record_live_flush(hidden=hidden)
 
     # -- RichLog-compatible surface -------------------------------------
 
     def write(self, renderable: Any) -> None:
+        if self._detached:
+            return
+        if self._suspended and not self._replaying:
+            self._queue_ui("write", renderable)
+            self._notify_write()
+            return
         if isinstance(renderable, Text):
             self._stream().append(renderable)
             self.content_changed()
@@ -471,12 +826,23 @@ class BlockJournal(VerticalScroll, can_focus=False):
             self._mount(Markdown(renderable.markup))
         else:
             self._mount(SelectableBlock(renderable))
+        self._notify_write()
 
     def clear(self) -> None:
+        if self._detached:
+            return
+        if self._suspended and not self._replaying:
+            self.tool_blocks.clear()
+            self.notices.clear()
+            self._last_stream = None
+            self._queue_ui("clear")
+            self._notify_write()
+            return
         self.tool_blocks.clear()
         self.notices.clear()
         self._last_stream = None
         self.remove_children()
+        self._notify_write()
 
     @property
     def lines(self) -> list[Any]:
@@ -514,16 +880,43 @@ class BlockJournal(VerticalScroll, can_focus=False):
         body_style: str = "",
         expanded: bool | None = None,
         run_id: str | None = None,
+        block_id: str = "",
+        artifact_ids: tuple[str, ...] = (),
+        full_output: Callable[[], list[str]] | None = None,
     ) -> ToolBlock:
+        if not block_id:
+            block_id = f"tool:{len(self.tool_blocks)}"
         block = ToolBlock(
-            title, body, failed=failed, body_style=body_style, expanded=expanded, run_id=run_id
+            title,
+            body,
+            failed=failed,
+            body_style=body_style,
+            expanded=expanded,
+            run_id=run_id,
+            block_id=block_id,
+            artifact_ids=artifact_ids,
+            full_output=full_output,
         )
+        if self._detached:
+            return block
         self.tool_blocks.append(block)
+        if self._suspended and not self._replaying:
+            self._queue_ui("mount_block", block)
+            self._notify_write()
+            return block
         self._mount(block)
+        self._notify_write()
         return block
 
     def add_block(self, widget: Static) -> None:
+        if self._detached:
+            return
+        if self._suspended and not self._replaying:
+            self._queue_ui("add_block", widget)
+            self._notify_write()
+            return
         self._mount(widget)
+        self._notify_write()
 
     def set_lines(self, lines: list[Text]) -> None:
         """Panel content: one persistent stream block, updated in place.
@@ -532,14 +925,22 @@ class BlockJournal(VerticalScroll, can_focus=False):
         freshly mounted block — so panels keep a single stream block and only
         swap its text.
         """
+        if self._detached:
+            return
+        if self._suspended and not self._replaying:
+            self._queue_ui("set_lines", lines)
+            self._notify_write()
+            return
         if len(self.children) == 1 and isinstance(self.children[0], StreamBlock):
             self.children[0].replace_lines(lines)
             self.content_changed()
+            self._notify_write()
             return
         self.remove_children()
         block = StreamBlock()
         block.replace_lines(lines)
         self._mount(block)
+        self._notify_write()
 
     def search(self, term: str) -> list[int]:
         """Line numbers (0-based) where the term shows up, for / and n/N."""
@@ -548,6 +949,12 @@ class BlockJournal(VerticalScroll, can_focus=False):
         lines = self.text().splitlines()
         lowered = term.lower()
         return [index for index, line in enumerate(lines) if lowered in line.lower()]
+
+    def tool_block_by_id(self, block_id: str) -> ToolBlock | None:
+        for block in self.tool_blocks:
+            if block.block_id == block_id:
+                return block
+        return None
 
     def expand_oldest(self) -> ToolBlock | None:
         """Open the oldest collapsed block; the operator walks down the reply."""
@@ -560,8 +967,15 @@ class BlockJournal(VerticalScroll, can_focus=False):
     def add_notice(self, renderable: Any, *, error: bool = False) -> NoticeBlock:
         """An important event, set apart with an accent rail and tracked."""
         block = NoticeBlock(renderable, classes="notice--error" if error else "")
+        if self._detached:
+            return block
         self.notices.append(block)
+        if self._suspended and not self._replaying:
+            self._queue_ui("mount_block", block)
+            self._notify_write()
+            return block
         self._mount(block)
+        self._notify_write()
         return block
 
     def last_notice(self) -> NoticeBlock | None:
@@ -587,22 +1001,29 @@ class BlockJournal(VerticalScroll, can_focus=False):
         return block
 
     def _mount(self, widget: Any) -> None:
+        if self._detached:
+            return
         if not isinstance(widget, StreamBlock):
             self._last_stream = None
+        widget._journal_owner = self
         self.mount(widget)
+        self._record_journal("mount")
         self.content_changed()
 
     def content_changed(self) -> None:
         """Coalesce live updates into one tail scroll after layout."""
-        if not self.follow or self._follow_scheduled:
+        if self._detached or not self.follow or self._follow_scheduled:
             return
         self._follow_scheduled = True
         self.call_after_refresh(self._scroll_to_live_tail)
 
     def _scroll_to_live_tail(self) -> None:
         self._follow_scheduled = False
+        if self._detached or self._suspended:
+            return
         if self.follow:
             self.scroll_end(animate=False)
+            self._record_journal("scroll")
 
     @property
     def follow(self) -> bool:

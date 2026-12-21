@@ -77,8 +77,12 @@ class SwarmRunRepository:
             ).fetchall()
         return [self._to_swarm(row) for row in rows]
 
-    @staticmethod
-    def _to_swarm(row: sqlite3.Row) -> SwarmRun:
+    def _to_swarm(self, row: sqlite3.Row) -> SwarmRun:
+        with self.database.connect() as connection:
+            writer = connection.execute(
+                "SELECT exploration_mode FROM operation_exploration WHERE operation_id = ?",
+                (row["operation_id"],),
+            ).fetchone()
         return SwarmRun(
             id=row["id"],
             operation_id=row["operation_id"],
@@ -86,6 +90,11 @@ class SwarmRunRepository:
             workers=row["workers"],
             task_ids=tuple(json.loads(row["task_ids"])),
             model_route=tuple(json.loads(row["model_route"])),
+            # An empty task list is valid only for an engine batch. Preserve
+            # that historical identity even if the operation writer is later
+            # migrated; current writer mode alone must not rewrite old swarms.
+            engine=(writer is not None and writer["exploration_mode"] == "engine")
+            or not json.loads(row["task_ids"]),
             created_by=row["created_by"],
             created_at=datetime.fromisoformat(row["created_at"]),
             finished_at=(

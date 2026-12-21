@@ -2,33 +2,54 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Literal
 from uuid import uuid4
 
-from samurai_ai.domain.evidence import EvidenceKind, EvidenceRef, EvidenceRole
+from samurai_ai.domain.evidence import (
+    EvidenceKind,
+    EvidenceRef,
+    EvidenceResolutionError,
+    EvidenceRole,
+)
 from samurai_ai.domain.execution import (
     ExternalOutcome,
     SecretRedactor,
     ToolExecutionError,
     ToolRunStatus,
 )
+from samurai_ai.domain.kernel import ArtifactError, Finding
 from samurai_ai.domain.operations import OperationEvent
 from samurai_ai.domain.traffic import TrafficPair
 from samurai_ai.domain.verification import (
     HypothesisClass,
     RoleContext,
+    VerificationArtifactEvidence,
+    VerificationContextEvidence,
+    VerificationEvidence,
     VerificationObservation,
     VerificationPlan,
     VerificationResult,
+    VerificationRunEvidence,
+    VerificationTemplateEvidence,
+    VerificationTrafficEvidence,
     VerificationVerdict,
 )
-from samurai_ai.domain.web import WebActionResult
+from samurai_ai.domain.web import RequestTemplate, WebActionResult, request_template_is_redacted
+from samurai_ai.services.evidence import EvidenceBinder, EvidenceResolver
 from samurai_ai.services.execution import ToolExecutionService
 from samurai_ai.services.operations import OperationService
 from samurai_ai.services.redaction import redact_json_value
-from samurai_ai.services.verifiers import ObservedResponse, verifier_for
+from samurai_ai.services.verifiers import (
+    GovernedReplayVerifier,
+    ObservedResponse,
+    verifier_for,
+)
 from samurai_ai.storage.replay import ReplayRepository
 from samurai_ai.storage.traffic import TrafficRepository
+
+MAX_EVIDENCE_ITEMS = 8
+MAX_EVIDENCE_TEXT = 2000
 
 
 class VerificationService:
@@ -46,16 +67,241 @@ class VerificationService:
         self.traffic = traffic or TrafficRepository(operations.repository.database)
         self.replay = ReplayRepository(operations.repository.database)
 
+    def evidence(self, operation_id: str, finding_id: str) -> VerificationEvidence:
+        """Collect bounded saved refs for a separate verification run."""
+        self.operations.get(operation_id)
+        kernel = self.execution.kernel
+        finding = kernel.kernel.get_finding(finding_id)
+        if finding is None or finding.operation_id != operation_id:
+            raise EvidenceResolutionError(f"finding {finding_id} not found in this operation")
+        redactor = self._persistence_redactor(operation_id)
+        run_ids = list(finding.proposing_run_ids)
+        artifacts: list[VerificationArtifactEvidence] = []
+        for artifact_id in finding.evidence_ids[:MAX_EVIDENCE_ITEMS]:
+            artifact = kernel.kernel.get_artifact(artifact_id)
+            if artifact is None or artifact.operation_id != operation_id:
+                continue
+            if artifact.source_run_id and artifact.source_run_id not in run_ids:
+                run_ids.append(artifact.source_run_id)
+            content = ""
+            try:
+                _record, data = kernel.read_artifact(
+                    operation_id, artifact_id, max_bytes=MAX_EVIDENCE_TEXT * 4
+                )
+                content = self._bounded(data.decode("utf-8", errors="replace"))
+            except ArtifactError:
+                content = ""
+            artifacts.append(
+                VerificationArtifactEvidence(
+                    artifact_id=artifact.id,
+                    kind=artifact.kind.value,
+                    source_run_id=artifact.source_run_id,
+                    sha256=artifact.sha256,
+                    summary=artifact.summary[:500],
+                    content=content,
+                )
+            )
+        bound_ids = {binding.traffic_id for binding in self.traffic.bindings(finding_id)}
+        pairs = [
+            pair
+            for pair in self.traffic.for_operation(operation_id)
+            if pair.id in bound_ids
+            or (pair.source_run_id is not None and pair.source_run_id in run_ids)
+        ]
+        for pair in pairs[:MAX_EVIDENCE_ITEMS]:
+            if pair.source_run_id and pair.source_run_id not in run_ids:
+                run_ids.append(pair.source_run_id)
+        runs: list[VerificationRunEvidence] = []
+        for run_id in run_ids[:MAX_EVIDENCE_ITEMS]:
+            run = self.execution.runs.get_run(run_id)
+            if run is None or run.operation_id != operation_id:
+                continue
+            parameters = redact_json_value(run.parameters, redactor)
+            bounded = self._bounded_json(parameters) if isinstance(parameters, dict) else {}
+            runs.append(
+                VerificationRunEvidence(
+                    run_id=run.id,
+                    tool_id=run.tool_id,
+                    tool_version=run.tool_version,
+                    status=run.status.value,
+                    task_id=run.task_id,
+                    intent_id=run.intent_id,
+                    parameters=bounded if isinstance(bounded, dict) else {},
+                    exit_code=run.exit_code,
+                )
+            )
+        traffic = tuple(
+            VerificationTrafficEvidence(
+                traffic_id=pair.id,
+                source_run_id=pair.source_run_id,
+                method=pair.method,
+                url=pair.url,
+                status=pair.status,
+                request_body=self._bounded(pair.request_body),
+                response_body=self._bounded(pair.response_body),
+                truncated=pair.truncated,
+            )
+            for pair in pairs[:MAX_EVIDENCE_ITEMS]
+        )
+        templates: dict[tuple[str, str, int], VerificationTemplateEvidence] = {}
+        session_ids: list[str] = []
+
+        def remember_template(
+            session_id: str,
+            template: RequestTemplate,
+            source_run_id: str | None,
+        ) -> None:
+            key = (session_id, template.id, template.version)
+            if key in templates:
+                return
+            templates[key] = VerificationTemplateEvidence(
+                session_id=session_id,
+                source_run_id=source_run_id,
+                template_id=template.id,
+                version=template.version,
+                method=template.method,
+                url=template.url,
+                has_body=bool(template.body),
+                redacted=request_template_is_redacted(template),
+                headers=dict(template.headers),
+            )
+
+        for evidence_run in runs:
+            record = self.replay.template_for_run(operation_id, evidence_run.run_id)
+            if record is not None:
+                remember_template(record.session_id, record.template, evidence_run.run_id)
+            session_id = str(evidence_run.parameters.get("session_id") or "")
+            if session_id and session_id not in session_ids:
+                session_ids.append(session_id)
+        contexts: list[VerificationContextEvidence] = []
+        for session_key, _template_id, _version in list(templates)[:MAX_EVIDENCE_ITEMS]:
+            if session_key not in session_ids:
+                session_ids.append(session_key)
+        for session_id in session_ids[:MAX_EVIDENCE_ITEMS]:
+            try:
+                live_contexts = self.execution.web_sessions.contexts(operation_id, session_id)
+                live_templates = self.execution.web_sessions.templates(operation_id, session_id)
+            except ToolExecutionError:
+                continue
+            for name, identity_id in live_contexts[:MAX_EVIDENCE_ITEMS]:
+                contexts.append(
+                    VerificationContextEvidence(
+                        session_id=session_id,
+                        auth_context=name,
+                        identity_id=identity_id,
+                    )
+                )
+            for template in live_templates:
+                remember_template(session_id, template, None)
+        summary = redactor.redact(finding.summary).text[:4000]
+        return VerificationEvidence(
+            finding_id=finding.id,
+            title=finding.title,
+            summary=summary,
+            severity=finding.severity.value,
+            status=finding.status.value,
+            proposed_by=finding.proposed_by,
+            asset=finding.asset,
+            parameter=finding.parameter,
+            root_cause=finding.root_cause,
+            proposing_run_ids=tuple(finding.proposing_run_ids),
+            runs=tuple(runs),
+            artifacts=tuple(artifacts),
+            traffic=traffic,
+            templates=tuple(list(templates.values())[:MAX_EVIDENCE_ITEMS]),
+            contexts=tuple(contexts[:MAX_EVIDENCE_ITEMS]),
+        )
+
+    def apply(
+        self,
+        operation_id: str,
+        finding_id: str,
+        result: VerificationResult,
+        *,
+        note: str = "verification",
+    ) -> Finding:
+        """Route reproduced/refuted verdicts through the existing strict paths."""
+        kernel = self.execution.kernel
+        finding = kernel.kernel.get_finding(finding_id)
+        if finding is None or finding.operation_id != operation_id:
+            raise EvidenceResolutionError(f"finding {finding_id} not found in this operation")
+        resolver = EvidenceResolver(self.operations, kernel, traffic=self.traffic)
+        binder = EvidenceBinder(self.operations, kernel, resolver)
+        database = self.operations.repository.database
+        if result.verdict is VerificationVerdict.REPRODUCED:
+            proof = result.finding_proof()
+            if proof.source.id in finding.proposing_run_ids:
+                raise EvidenceResolutionError(
+                    "reproduced verification must use a run distinct from proposal"
+                )
+            with database.transaction():
+                resolver.resolve_many(
+                    result.evidence_refs, operation_id=operation_id, positive=True
+                )
+                binder.bind(finding, result.evidence_refs, note=note)
+                return kernel.validate_finding(
+                    finding_id,
+                    proof=proof,
+                    verifier=f"verifier:{proof.source.id}",
+                )
+        if result.verdict is VerificationVerdict.REFUTED:
+            run_id = result.verification_run_id()
+            if not run_id or run_id in finding.proposing_run_ids:
+                raise EvidenceResolutionError(
+                    "refuted verification needs a distinct source run"
+                )
+            if not result.evidence_refs:
+                raise EvidenceResolutionError("refuted verification carries no evidence refs")
+            with database.transaction():
+                resolver.resolve_many(
+                    result.evidence_refs, operation_id=operation_id, positive=False
+                )
+                # Refutation replay neither attaches artifacts nor consumes the
+                # finite traffic-binding quota: repeated refute/reopen cycles
+                # must remain possible and never infer negative replay as proof.
+                return kernel.mark_false_positive(
+                    finding_id, verifier=f"verifier:{run_id}"
+                )
+        return finding
+
+    @staticmethod
+    def _bounded(text: str) -> str:
+        return text[:MAX_EVIDENCE_TEXT]
+
+    @classmethod
+    def _bounded_json(cls, value: object, depth: int = 0) -> object:
+        if isinstance(value, str):
+            return value[:MAX_EVIDENCE_TEXT]
+        if value is None or isinstance(value, (int, float, bool)):
+            return value
+        if depth >= 3:
+            return cls._bounded(str(value))
+        if isinstance(value, dict):
+            return {
+                str(key)[:128]: cls._bounded_json(item, depth + 1)
+                for key, item in list(value.items())[:32]
+            }
+        if isinstance(value, (list, tuple)):
+            return [cls._bounded_json(item, depth + 1) for item in list(value)[:32]]
+        return cls._bounded(str(value))
+
     def verify(
         self,
         operation_id: str,
         plan: VerificationPlan,
         *,
-        approval_id: str,
+        approval_id: str | None = None,
         task_id: str | None = None,
+        intent_id: str | None = None,
+        approval_resolver: Callable[[str], bool] | None = None,
     ) -> VerificationResult:
         self.operations.get(operation_id)
-        verifier = verifier_for(plan.hypothesis_class)
+        try:
+            verifier = verifier_for(plan.hypothesis_class)
+        except ValueError:
+            # An unsupported class still gets governed replay with stable
+            # control/probe repeats; it is never an automatic success.
+            verifier = GovernedReplayVerifier()
         blocked = self._plan_blocker(operation_id, plan)
         if blocked:
             return self._result(operation_id, plan, VerificationVerdict.BLOCKED, blocked)
@@ -73,6 +319,8 @@ class VerificationService:
             phase="control",
             approval_id=approval_id,
             task_id=task_id,
+            intent_id=intent_id,
+            approval_resolver=approval_resolver,
         )
         if failure:
             return self._result(
@@ -90,6 +338,8 @@ class VerificationService:
             phase="probe",
             approval_id=approval_id,
             task_id=task_id,
+            intent_id=intent_id,
+            approval_resolver=approval_resolver,
         )
         observations = (*control_observations, *probe_observations)
         if failure:
@@ -185,8 +435,10 @@ class VerificationService:
         template_id: str,
         role: RoleContext,
         phase: Literal["control", "probe"],
-        approval_id: str,
+        approval_id: str | None,
         task_id: str | None,
+        intent_id: str | None = None,
+        approval_resolver: Callable[[str], bool] | None = None,
     ) -> tuple[tuple[ObservedResponse, ...], tuple[VerificationObservation, ...], str | None]:
         responses: list[ObservedResponse] = []
         observations: list[VerificationObservation] = []
@@ -207,7 +459,9 @@ class VerificationService:
                     ),
                 },
                 task_id=task_id,
+                intent_id=intent_id,
                 approval_id=approval_id,
+                approval_resolver=approval_resolver,
             )
             action = WebActionResult.model_validate_json(result.stdout)
             pair = self._final_pair(operation_id, result.run.id)

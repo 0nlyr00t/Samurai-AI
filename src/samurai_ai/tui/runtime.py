@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import threading
 import types
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,6 +23,8 @@ from samurai_ai.tui.execution_runtime import clone_execution, clone_orchestrator
 from samurai_ai.tui.journal import BlockJournal
 from samurai_ai.tui.progress import Stagnation, TerminalReason
 from samurai_ai.tui.sessions import SessionController
+
+DIRTY_FLAGS = frozenset({"journal", "chrome", "view", "strip"})
 
 # Values intercepted on SamuraiApp as an active-runtime compatibility facade.
 # Everything a turn can mutate belongs here; application preferences do not.
@@ -74,7 +77,19 @@ RUNTIME_STATE_NAMES = frozenset(
         "_background_results",
         "_transport_fault",
         "_live_answer",
+        "_live_projection",
+        "_live_drain_timer",
+        "_live_applied_revision",
+        "_live_applied_generation",
+        "_live_generation",
+        "_live_finalized",
+        "_live_final_stored_text",
         "_chat_busy",
+        "_engine_stop_event",
+        "_engine_wake_event",
+        "_domain_revision",
+        "_engine_swarm_cache",
+        "_engine_progress",
         "_steer_queue",
         "_stop_requested",
         "_stop_note_sent",
@@ -155,6 +170,24 @@ class OperationRuntime(ChatController, SessionController):
         self._input_draft = ""
         self._unread_completion = False
         self._unread_error = False
+        self._perf_pending_visible = False
+        # Lifecycle: generation fences late callbacks after dispose; every
+        # main/auxiliary worker, task and timer is registered here so close,
+        # delete and shutdown can audit and stop exactly what belongs to it.
+        self.generation = 0
+        self._disposed = False
+        self._registered_workers: dict[int, tuple[Any, str, int]] = {}
+        self._registered_tasks: dict[int, tuple[asyncio.Future[Any], str, int]] = {}
+        self._registered_timers: dict[int, tuple[Any, str]] = {}
+        self._live_projection: Any = None
+        self._live_drain_timer: Any = None
+        self._live_applied_revision = -1
+        self._live_applied_generation = -1
+        self._live_generation = 0
+        self._live_finalized = False
+        self._live_final_stored_text: str | None = None
+        self._dirty_flags: set[str] = set()
+        self._dirty_lock = threading.RLock()
         self._pending_prompts: list[PendingPrompt] = []
         self.journal: BlockJournal | None = None
         self.execution = clone_execution(
@@ -174,6 +207,17 @@ class OperationRuntime(ChatController, SessionController):
     @property
     def operation_id(self) -> str:
         return self.operation.id if self.operation is not None else ""
+
+    def persisted_journal_records(self) -> list[tuple[str, str]]:
+        """Bounded persisted transcript used only by rare overflow resync."""
+        if self.operation is None:
+            return []
+        messages, _total, _truncated = self.chat_history.tail(self.operation.id)
+        return [
+            (str(message.role), str(message.content))
+            for message in messages
+            if str(message.role) in ("user", "assistant", "tool")
+        ]
 
     @property
     def is_active(self) -> bool:
@@ -198,9 +242,174 @@ class OperationRuntime(ChatController, SessionController):
             self._chat_busy
             or self._shell_running
             or self._spawn is not None
+            or self._running_tools > 0
             or self._pending_prompts
             or self.open_session_count
+            or self._has_active_handles({"main", "tool"})
         )
+
+    @property
+    def disposed(self) -> bool:
+        return self._disposed
+
+    def is_callback_current(
+        self, operation_id: str | None = None, generation: int | None = None
+    ) -> bool:
+        if self._disposed:
+            return False
+        if operation_id is not None and operation_id != self.operation_id:
+            return False
+        if generation is not None and generation != self.generation:
+            return False
+        return True
+
+    @staticmethod
+    def _worker_finished(worker: Any) -> bool:
+        finished = getattr(worker, "is_finished", None)
+        if isinstance(finished, bool):
+            return finished
+        state = getattr(worker, "state", None)
+        name = getattr(state, "name", "").upper()
+        return name in {"SUCCESS", "ERROR", "CANCELLED"}
+
+    @staticmethod
+    def _timer_active(timer: Any) -> bool:
+        task = getattr(timer, "_task", None)
+        return task is not None and not getattr(task, "done", lambda: False)()
+
+    def _prune_handles(self) -> None:
+        self._registered_workers = {
+            key: entry
+            for key, entry in self._registered_workers.items()
+            if not self._worker_finished(entry[0])
+        }
+        self._registered_tasks = {
+            key: entry
+            for key, entry in self._registered_tasks.items()
+            if not entry[0].done()
+        }
+        self._registered_timers = {
+            key: entry
+            for key, entry in self._registered_timers.items()
+            if self._timer_active(entry[0])
+        }
+
+    def _has_active_handles(self, kinds: set[str]) -> bool:
+        self._prune_handles()
+        return any(
+            kind in kinds for _, kind, _ in self._registered_workers.values()
+        ) or any(kind in kinds for _, kind, _ in self._registered_tasks.values())
+
+    def register_worker(
+        self, worker: Any, *, kind: str = "main", generation: int | None = None
+    ) -> Any:
+        if kind not in {"main", "tool", "auxiliary"}:
+            raise ValueError(f"unknown worker kind: {kind}")
+        self._prune_handles()
+        self._registered_workers[id(worker)] = (
+            worker,
+            kind,
+            self.generation if generation is None else generation,
+        )
+        return worker
+
+    def register_task(
+        self,
+        task: asyncio.Future[Any],
+        *,
+        kind: str = "auxiliary",
+        operation_id: str | None = None,
+        generation: int | None = None,
+    ) -> asyncio.Future[Any]:
+        if kind not in {"main", "tool", "auxiliary"}:
+            raise ValueError(f"unknown task kind: {kind}")
+        entry_generation = self.generation if generation is None else generation
+        self._registered_tasks[id(task)] = (task, kind, entry_generation)
+        task.add_done_callback(lambda done: self._registered_tasks.pop(id(done), None))
+        return task
+
+    def register_timer(self, timer: Any, *, kind: str = "auxiliary") -> Any:
+        if kind not in {"auxiliary"}:
+            raise ValueError(f"unknown timer kind: {kind}")
+        self._prune_handles()
+        self._registered_timers[id(timer)] = (timer, kind)
+        return timer
+
+    def handle_snapshot(self) -> dict[str, int]:
+        """Current runtime-owned handles (tests, benchmark and diagnostics)."""
+        self._prune_handles()
+        snapshot: dict[str, int] = {
+            "workers": len(self._registered_workers),
+            "tasks": len(self._registered_tasks),
+            "timers": len(self._registered_timers),
+            "generation": self.generation,
+            "disposed": int(self._disposed),
+        }
+        for kind in ("main", "tool", "auxiliary"):
+            snapshot[f"workers.{kind}"] = sum(
+                1 for _, entry_kind, _ in self._registered_workers.values() if entry_kind == kind
+            )
+            snapshot[f"tasks.{kind}"] = sum(
+                1 for _, entry_kind, _ in self._registered_tasks.values() if entry_kind == kind
+            )
+        snapshot["timers.auxiliary"] = len(self._registered_timers)
+        return snapshot
+
+    def _is_callback_current(self, operation_id: str, generation: int | None = None) -> bool:
+        return self.is_callback_current(operation_id, generation)
+
+    def dispose(self) -> None:
+        """Fence late callbacks and release every auxiliary handle.
+
+        Close only reaches dispose while main/tool work is quiescent; an
+        auxiliary title/reviewer/prefold task can be cancelled here. The
+        journal, provisioner and widget detach stay in ``_discard_runtime``.
+        """
+        if self._disposed:
+            return
+        self.generation += 1
+        self._disposed = True
+        for task, kind, _ in list(self._registered_tasks.values()):
+            if kind == "auxiliary" and not task.done():
+                task.cancel()
+        for worker, kind, _ in list(self._registered_workers.values()):
+            if kind == "auxiliary" and not self._worker_finished(worker):
+                try:
+                    worker.cancel()
+                except Exception:  # noqa: BLE001 - already stopped during teardown
+                    pass
+        for timer, _ in list(self._registered_timers.values()):
+            try:
+                timer.stop()
+            except Exception:  # noqa: BLE001 - timer may already be stopped
+                pass
+        self._registered_timers.clear()
+        if self._thinking_timer is not None:
+            try:
+                self._thinking_timer.stop()
+            except Exception:  # noqa: BLE001 - already stopped
+                pass
+            self._thinking_timer = None
+        self._thinking_depth = 0
+        self._pause_live_projection()
+        prefold = self._prefold_task
+        if prefold is not None:
+            if not prefold.done():
+                prefold.cancel()
+            self._prefold_task = None
+        for reviewer in list(self._reviewer_runtimes.values()):
+            reviewer_task: asyncio.Task[Any] | None = reviewer.task
+            if reviewer_task is not None and not reviewer_task.done():
+                reviewer_task.cancel()
+            reviewer.task = None
+        self._reviewer_runtimes.clear()
+        for pending in list(self._pending_prompts):
+            pending.generation += 1
+            pending.presented = False
+            if not pending.future.done():
+                pending.future.set_result(None)
+        self._pending_prompts.clear()
+        self._prune_handles()
 
     @property
     def approval_count(self) -> int:
@@ -241,14 +450,33 @@ class OperationRuntime(ChatController, SessionController):
                 return types.MethodType(candidate, self)
         return getattr(app, name)
 
-    def run_worker(self, *args: Any, **kwargs: Any) -> Any:
-        return self.app.run_worker(*args, **kwargs)
+    def run_worker(
+        self, *args: Any, auxiliary: bool = False, **kwargs: Any
+    ) -> Any:
+        perf = getattr(self.app, "perf", None)
+        if perf is not None:
+            perf.record_worker_created()
+        worker = self.app.run_worker(*args, **kwargs)
+        return self.register_worker(worker, kind="auxiliary" if auxiliary else "main")
 
     def call_from_thread(self, callback: Any, *args: Any) -> Any:
+        if self._disposed:
+            return None
         return self.app.call_from_thread(callback, *args)
 
     def set_interval(self, *args: Any, **kwargs: Any) -> Any:
-        return self.app.set_interval(*args, **kwargs)
+        perf = getattr(self.app, "perf", None)
+        if perf is not None:
+            perf.record_timer_created()
+        timer = self.app.set_interval(*args, **kwargs)
+        return self.register_timer(timer)
+
+    def set_timer(self, *args: Any, **kwargs: Any) -> Any:
+        perf = getattr(self.app, "perf", None)
+        if perf is not None:
+            perf.record_timer_created()
+        timer = self.app.set_timer(*args, **kwargs)
+        return self.register_timer(timer)
 
     def query_one(self, selector: str, *args: Any, **kwargs: Any) -> Any:
         if selector == "#journal":
@@ -265,16 +493,51 @@ class OperationRuntime(ChatController, SessionController):
         if self.is_active:
             self.app.refresh_hunt()
 
-    def _refresh_chrome(self) -> None:
+    @property
+    def dirty_flags(self) -> frozenset[str]:
+        with self._dirty_lock:
+            return frozenset(self._dirty_flags)
+
+    def has_dirty(self, flag: str) -> bool:
+        with self._dirty_lock:
+            return flag in self._dirty_flags
+
+    def clear_dirty(self, flags: set[str] | frozenset[str] | None = None) -> None:
+        with self._dirty_lock:
+            if flags is None:
+                self._dirty_flags.clear()
+            else:
+                self._dirty_flags.difference_update(flags)
+
+    def invalidate(self, *flags: str) -> None:
+        """Mark view parts dirty and ask the app for one coalesced flush."""
+        if self._disposed:
+            return
+        selected = {flag for flag in flags if flag in DIRTY_FLAGS}
+        if not selected:
+            return
+        with self._dirty_lock:
+            self._dirty_flags.update(selected)
+        schedule = getattr(self.app, "_schedule_runtime_flush", None)
+        if callable(schedule):
+            schedule()
+            return
         self.app._refresh_operations_strip()
         if self.is_active:
             self.app._refresh_chrome()
+
+    def _refresh_chrome(self) -> None:
+        # Background turns only invalidate their runtime; the app coalesces
+        # all dirty parts into one Textual callback.
+        self.invalidate("chrome", "view", "strip")
 
     def _refresh_queue_bar(self) -> None:
         if self.is_active:
             ChatController._refresh_queue_bar(self)
 
     def _thinking_start(self) -> None:
+        if self._disposed:
+            return
         self._thinking_depth += 1
         if self._thinking_timer is None:
             self._thinking_frame = 0
@@ -284,7 +547,7 @@ class OperationRuntime(ChatController, SessionController):
             self._thinking_tick()
 
     def _thinking_tick(self) -> None:
-        if self.is_active:
+        if not self._disposed and self.is_active:
             ChatController._thinking_tick(self)
 
     def _thinking_stop(self) -> None:
@@ -325,13 +588,17 @@ class OperationRuntime(ChatController, SessionController):
         try:
             await ChatController._chat(self, text, model_id, approval_id)
         except Exception:
-            if not self.is_active:
+            if not self._disposed and not self.is_active:
                 self._unread_error = True
                 self.app._refresh_operations_strip()
             raise
 
     def _deliver_terminal(self, operation_id: str, reason: TerminalReason) -> None:
+        if not self.is_callback_current(operation_id):
+            return
         ChatController._deliver_terminal(self, operation_id, reason)
+        if self._disposed:
+            return
         if not self.is_active:
             if reason is TerminalReason.FAILED:
                 self._unread_error = True

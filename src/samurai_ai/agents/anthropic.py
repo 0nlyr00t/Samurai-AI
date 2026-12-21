@@ -160,6 +160,8 @@ def build_messages_payload(model_name: str, request: ChatRequest) -> dict[str, A
         ]
     if request.temperature is not None:
         payload["temperature"] = request.temperature
+    if request.seed is not None:
+        raise ModelError("seed is not supported by the Anthropic API")
     if request.tools:
         tools: list[dict[str, Any]] = [
             {

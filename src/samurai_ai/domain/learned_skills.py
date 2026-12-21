@@ -79,6 +79,7 @@ class LearnedSkillFitness(BaseModel):
 
     reuses: int = Field(default=0, ge=0)
     findings_after_reuse: int = Field(default=0, ge=0)
+    false_positives_after_reuse: int = Field(default=0, ge=0)
     median_invalid_actions: float = Field(default=0.0, ge=0.0)
 
     @property
@@ -95,6 +96,8 @@ class LearnedSkillFitness(BaseModel):
             return True
         if self.finding_rate != other.finding_rate:
             return self.finding_rate > other.finding_rate
+        if self.false_positives_after_reuse != other.false_positives_after_reuse:
+            return self.false_positives_after_reuse < other.false_positives_after_reuse
         return self.median_invalid_actions < other.median_invalid_actions
 
 

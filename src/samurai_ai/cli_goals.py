@@ -201,10 +201,21 @@ _HANDLERS: dict[str, _Handler] = {
 }
 
 
-def handle_goal_command(args: argparse.Namespace, goals: GoalService) -> int | None:
+def handle_goal_command(
+    args: argparse.Namespace,
+    goals: GoalService,
+    completion: Callable[[str], Goal] | None = None,
+) -> int | None:
     if args.command != "goal":
         return None
+    json_output = bool(getattr(args, "json_output", False))
+    if args.goal_command == "complete" and completion is not None:
+        goal = completion(args.operation_id)
+        if goal is None:
+            raise GoalNotFoundError(f"operation {args.operation_id} has no current goal")
+        _emit(goal, json_output)
+        return 0
     handler = _HANDLERS.get(args.goal_command)
     if handler is None:
         return None
-    return handler(args, goals, bool(getattr(args, "json_output", False)))
+    return handler(args, goals, json_output)

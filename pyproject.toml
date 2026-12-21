@@ -28,6 +28,11 @@ release = [
     "pyinstaller>=6.10,<7",
 ]
 
+[tool.hatch.build]
+# ThinkRail worktrees, local reports and mockups are not product sources and
+# may contain deliberately unsafe symlinks from isolation tests.
+exclude = [".thinkrail"]
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/samurai_ai"]
 

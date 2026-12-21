@@ -7,7 +7,7 @@ import json
 from enum import StrEnum
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
 from samurai_ai.domain.evidence import EvidenceRef, FindingProof
 
@@ -130,6 +130,13 @@ class VerificationResult(BaseModel):
     evidence_refs: tuple[EvidenceRef, ...] = ()
     observations: tuple[VerificationObservation, ...] = ()
 
+    def verification_run_id(self) -> str:
+        """The terminal verifying ToolRun; every verdict decision names it."""
+        for ref in self.evidence_refs:
+            if ref.kind.value == "run" and ref.role.value == "source":
+                return ref.id
+        return ""
+
     def finding_proof(self) -> FindingProof:
         if self.verdict is not VerificationVerdict.REPRODUCED:
             raise ValueError("only reproduced verification can produce finding proof")
@@ -149,13 +156,114 @@ class VerificationResult(BaseModel):
         return FindingProof(source=sources[0], reproduction=reproductions[0], control=controls[0])
 
 
+class _EvidenceModel(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+
+class VerificationProposal(_EvidenceModel):
+    """Structured answer from the independent verification worker model."""
+
+    verifiable: StrictBool
+    reason: str = Field(default="", max_length=500)
+    plan: VerificationPlan | None = None
+
+    @model_validator(mode="after")
+    def _complete(self) -> VerificationProposal:
+        if self.verifiable:
+            if self.plan is None:
+                raise ValueError("a verifiable proposal needs a VerificationPlan")
+        else:
+            if self.plan is not None:
+                raise ValueError("an unverifiable proposal cannot carry a plan")
+            if not self.reason.strip():
+                raise ValueError("an unverifiable proposal needs a reason")
+        return self
+
+
+class VerificationRunEvidence(_EvidenceModel):
+    run_id: str = Field(min_length=1, max_length=128)
+    tool_id: str = Field(min_length=1, max_length=128)
+    tool_version: int = Field(ge=1)
+    status: str = Field(max_length=32)
+    task_id: str | None = Field(default=None, max_length=128)
+    intent_id: str | None = Field(default=None, max_length=128)
+    parameters: dict[str, object] = Field(default_factory=dict)
+    exit_code: int | None = None
+
+
+class VerificationArtifactEvidence(_EvidenceModel):
+    artifact_id: str = Field(min_length=1, max_length=128)
+    kind: str = Field(max_length=64)
+    source_run_id: str | None = Field(default=None, max_length=128)
+    sha256: str = Field(max_length=64)
+    summary: str = Field(default="", max_length=500)
+    content: str = Field(default="", max_length=2000)
+
+
+class VerificationTrafficEvidence(_EvidenceModel):
+    traffic_id: str = Field(min_length=1, max_length=128)
+    source_run_id: str | None = Field(default=None, max_length=128)
+    method: str = Field(max_length=16)
+    url: str = Field(max_length=2048)
+    status: int = Field(ge=0, le=999)
+    request_body: str = Field(default="", max_length=2000)
+    response_body: str = Field(default="", max_length=2000)
+    truncated: bool = False
+
+
+class VerificationTemplateEvidence(_EvidenceModel):
+    session_id: str = Field(min_length=1, max_length=64)
+    source_run_id: str | None = Field(default=None, max_length=128)
+    template_id: str = Field(min_length=1, max_length=64)
+    version: int = Field(ge=1)
+    method: str = Field(max_length=16)
+    url: str = Field(max_length=2048)
+    has_body: bool = False
+    redacted: bool = False
+    headers: dict[str, str] = Field(default_factory=dict)
+
+
+class VerificationContextEvidence(_EvidenceModel):
+    session_id: str = Field(min_length=1, max_length=64)
+    auth_context: str = Field(min_length=1, max_length=64)
+    identity_id: str = Field(default="", max_length=64)
+
+
+class VerificationEvidence(_EvidenceModel):
+    """Bounded saved evidence handed to the independent verifier model."""
+
+    finding_id: str = Field(min_length=1, max_length=128)
+    title: str = Field(min_length=1, max_length=200)
+    summary: str = Field(default="", max_length=4000)
+    severity: str = Field(max_length=32)
+    status: str = Field(max_length=32)
+    proposed_by: str = Field(default="", max_length=200)
+    asset: str = Field(default="", max_length=2048)
+    parameter: str = Field(default="", max_length=512)
+    root_cause: str = Field(default="", max_length=512)
+    proposing_run_ids: tuple[str, ...] = ()
+    runs: tuple[VerificationRunEvidence, ...] = ()
+    artifacts: tuple[VerificationArtifactEvidence, ...] = ()
+    traffic: tuple[VerificationTrafficEvidence, ...] = ()
+    templates: tuple[VerificationTemplateEvidence, ...] = ()
+    contexts: tuple[VerificationContextEvidence, ...] = ()
+
+
+
 __all__ = [
     "HypothesisClass",
     "ResponseInvariant",
     "RoleContext",
     "RoleOwnership",
+    "VerificationArtifactEvidence",
+    "VerificationContextEvidence",
+    "VerificationEvidence",
     "VerificationObservation",
     "VerificationPlan",
+    "VerificationProposal",
     "VerificationResult",
+    "VerificationRunEvidence",
+    "VerificationTemplateEvidence",
+    "VerificationTrafficEvidence",
     "VerificationVerdict",
 ]

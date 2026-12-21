@@ -276,6 +276,17 @@ class Finding(BaseModel):
     severity: FindingSeverity = FindingSeverity.INFO
     status: FindingStatus = FindingStatus.CANDIDATE
     evidence_ids: tuple[str, ...] = ()
+    #: Proposal provenance is distinct from the later verification ToolRun.
+    #: Legacy rows default to no lineage and therefore fail strict proof gates.
+    proposed_by: str = "system"
+    proposing_run_ids: tuple[str, ...] = Field(default=(), max_length=64)
+    #: Canonical dedup metadata; empty legacy rows use conservative fallback identity.
+    asset: str = ""
+    parameter: str = ""
+    root_cause: str = ""
+    actor: str = ""
+    evidence_hash: str = ""
+    dedup_key: str = ""
     #: Bumped whenever the evidence set changes; a report written against an older
     #: version is refused instead of silently describing stale evidence.
     evidence_version: int = Field(default=0, ge=0)
@@ -333,6 +344,14 @@ class Finding(BaseModel):
                 f"finding {self.id} cannot be marked false-positive in {self.status.value}"
             )
         self.status = FindingStatus.FALSE_POSITIVE
+        self._touch()
+
+    def reopen_candidate(self) -> None:
+        if self.status is not FindingStatus.FALSE_POSITIVE:
+            raise FindingStateError(
+                f"finding {self.id} cannot reopen from {self.status.value}"
+            )
+        self.status = FindingStatus.CANDIDATE
         self._touch()
 
     def mark_duplicate(self, original_id: str) -> None:

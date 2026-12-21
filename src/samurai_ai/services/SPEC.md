@@ -20,9 +20,15 @@ activation 1–2 hops, finding rate и recency. Top-k=3. Semantic edge начи�
 0.25; observed success добавляет 0.10, failure вычитает 0.15, веса ограничены
 [0,1]. Fitness сопоставима после 3 reuses, recency decay — 30 дней.
 
-Observed success — completed run с validated/reported finding. Failed, timeout
-и blocked без finding — failure. Updates идемпотентны по `(run_id, skill_id)`;
-events хранят ids/weights без секретов.
+Observed success — completed work с finding, который проходит общий
+`ProofVerifier`: validated-family status, independent actor, разные
+proposing/verification ToolRuns и resolvable bound refs. Candidate, status-only
+и same-run claims не дают reward. Proposal обязан предшествовать verdict;
+positive outcome дополнительно требует completed proposing AgentRun, поэтому
+late duplicate и failed run ничего не получают. False positive — negative outcome.
+Updates идемпотентны по `(finding, skill)`, включая повторные journal events; events
+хранят ids/weights без секретов. Manual promotion повторно проверяет cited
+findings и не становится automatic gene/skill promotion.
 
 ## Action scheduling
 
@@ -46,7 +52,12 @@ Shadow mode журналирует recommended, legacy и actual intent, score c
 provenance и regret; production selection остаётся прежним. Telemetry failure
 создаёт sanitized shadow-error и не меняет старый plan. Aggregate metrics считают
 divergence, measured/mean/max regret, semantic repeats, budget exhaustion и errors.
-Autonomous next-action promotion требует измеренного WP24 holdout и отсутствует.
+Engine operation с persisted `scheduler_mode=ranked` использует
+`ActionScheduler.rank_dispatch` только для переупорядочивания уже готовых
+существующих intents перед `workers × 4` batch; scheduler не создаёт, не claim-ит и
+не исполняет работу сам. A/B `Planner-only` — это engine с scheduler=shadow,
+`Planner + scheduler` — engine с scheduler=ranked; production default scheduler
+остаётся shadow до измеренного holdout.
 
 ## Typed context и prompt telemetry
 
@@ -125,7 +136,14 @@ ExpectedFailureRule с совпавшим run id и executable exit/output predi
 negative observation может использовать FAILED без oracle.
 
 Finding validation требует source RUN + bound reproduction ARTIFACT/TRAFFIC и
-independent verifier/operator. После validation обычный attach запрещён:
+independent verifier/operator. Finding хранит proposal actor/run lineage;
+validation event добавляет verification ToolRun. `proof_status=verified`
+выставляется только при непустой lineage и разных proposing/verification runs;
+missing/foreign/non-terminal proposal runs и same-run validation отклоняются до
+status transition. Legacy/unverified journal records не проходят strict readers.
+`ProofVerifier` — общий fail-closed
+gate для bench и learning: он повторно проверяет latest validation event, actor,
+run identity, typed refs, source match и finding binding. После validation обычный attach запрещён:
 EvidenceBinder использует resolved-only attachment, который поднимает evidence
 version и инвалидирует stale reports. Класс уязвимости не выводится из title.
 
@@ -229,6 +247,13 @@ commands используют одну реализацию. Agent не вали
 не подтверждает impact; independent actor обязателен. Compound record+close и
 fact-backed finding требуют FinalizationService context.
 
+Finding dedup использует общий `FindingIdentity`: structured key состоит из
+asset, parameter, root cause и security/auth actor; legacy/agent fallback также
+требует summary и evidence hash, но никогда не полагается только на title.
+Work/Playbook/CLI/TUI creation и Swarm merge разделяют этот contract. Migration 46
+хранит partial-unique dedup key и idempotent learning outcome ledger; legacy
+playbook fingerprints остаются читаемыми.
+
 Graph task queries, limits, hints и completion guards фильтруют operation_id,
 поскольку task IDs уникальны только внутри плана. Child handback использует
 store-backed SubagentOutcome, EvidenceRefs и observation IDs; parent повторно
@@ -245,8 +270,12 @@ unapproved IDs в тот же gate, что и FinalizationService.
 
 `complete_task` проверяет open/unapproved mandatory work до force. `no_finding`
 не может отменить finding или positive artifact-backed evidence даже с force.
-Новые settle/finalization hypotheses автоматически попадают в общий coverage и
-не могут быть подтверждены без resolver.
+Any-finding predicate только запрещает противоречивый negative verdict; FINDING
+completion требует validated/reported/fixed finding на artifacts этой задачи.
+Candidate/validating не закрывает task или goal. Generic evidence goal по-прежнему
+может использовать confirmed facts и bound artifacts. Новые settle/finalization
+hypotheses автоматически попадают в общий coverage и не могут быть подтверждены
+без resolver.
 
 ## Stateful web work
 
@@ -276,7 +305,44 @@ Plan закрепляет template names и versions; replay повторно п
 approval/rollback/cleanup workflow. Verifier не имеет shell/HTTP bypass и не
 меняет finding. REPRODUCED возвращает source RUN, same-run traffic REPRODUCTION,
 traffic CONTROL и run-bound SUPPORTING refs для EvidenceBinder; строгий
-independent finding validation остаётся обязательным.
+independent finding validation остаётся обязательным. Если для класса нет
+зарегистрированного verifier, выполняется governed replay с тем же control/probe
+повтором и benign invariant; unsupported class не становится автоматическим успехом.
+
+## Automatic verification queue (engine)
+
+В engine operation `KernelService.create_finding` атомарно с `finding.created` создаёт
+system intent `kind=verification` с `finding_id`, `created_by=system`, parent fact/origin
+и writer epoch. Он не подавляется attack-direction dedup и не ограничивается
+`MAX_OPEN_INTENTS`; legacy и shadow не получают рабочих verification intents. Engine
+sweep добирает candidate/validating findings, созданные до plan или прямым writer.
+
+Verification worker — отдельный AgentRun того же `run_intent` boundary, один claim/lease
+на attempt. Он получает bounded saved evidence: finding identity, proposing runs, artifact
+содержимое, bound traffic pairs, replay templates и live role contexts. Structured
+proposal (`ModelTaskKind.VERIFICATION`) только предлагает VerificationPlan; без
+сохранённых request/control/role evidence он возвращает `verifiable=false`. Provider
+refusal, malformed plan, missing route или blocked/inconclusive replay закрывают intent
+как blocked с причиной и оставляют candidate блокером; validated они не дают. Planner не
+вызывает verification tools напрямую.
+
+VerificationService исполняет plan отдельными governed `web.session` ToolRuns,
+привязанными к verification intent. Reproduced bind-ит returned refs к finding и идёт
+через строгий `KernelService.validate_finding(..., verifier=f"verifier:{probe_run_id}")`.
+Refuted только resolve-ит returned refs (`positive=False`) и закрывает finding как false
+positive через `mark_false_positive(..., verifier=f"verifier:{<run_id>}")`; refutation
+replay не bind-ит traffic/artifacts, поэтому не расходует конечную traffic-binding
+quota и не подкладывает negative replay artifacts в последующий proof inference.
+Оба записывают confirmed verification fact и закрывают intent done; actor и run
+отличаются от всех proposing runs. Blocked/inconclusive не меняют finding. Reward
+считается только из verified `finding.validated`; verification worker идемпотентно
+применяет learned-skill outcomes и не закрывает task/goal. Refuted finding — доказанная
+причина «не уязвимость»: FINDING task может закрыться `no_finding` даже при своём
+positive artifact-backed fact; unresolved/validated finding всё ещё вето. Повторный
+proposal того же canonical identity после refutation в engine reopen-ит candidate с
+новым evidence и переиспользует активный verification intent либо создаёт новый,
+когда прежний уже terminal, а не теряет re-test в дубликате; repeated
+refute/reopen cycles остаются допустимыми.
 
 ## Parameter campaign state
 
@@ -374,7 +440,188 @@ Judge COMPLETE без готовности становится UNPROVEN. CTF hy
 attack step могут иметь explicit intent_id; несовместимые state mappings и
 foreign/missing links становятся projection_issues и блокируют ready/COMPLETE.
 Unlinked legacy records остаются допустимыми. Тот же snapshot питает terminal
-blockers, reviewer records, readiness и swarm report.
+blockers, reviewer records, readiness и swarm report. В engine mode snapshot
+дополнительно учитывает применимые coverage cells, pending drafts, open intents,
+unvalidated candidate/validating findings, executions/approvals, missing proof и
+projection issues; legacy snapshot и завершение сохраняют прежнюю семантику.
+
+## Persistent exploration contracts
+
+`domain/exploration.py` задаёт strict (`extra=forbid`) PlannerDecision, IntentDraft,
+PlanningWait, ObservationScope и PlanningProgress. Intent остаётся существующим
+`GraphNode`, а не параллельной сущностью. Его structured payload хранит goal/coverage,
+parent/hypothesis lineage, prerequisites, consumes, capability/resource requirements,
+next/stop/revisit conditions, exact observation scope, budget и checkpoint metadata.
+Planner decision содержит не более четырёх drafts; wait исключателен с mutations.
+
+Engine admission выполняется только для persisted `engine` writer и атомарно проверяет
+origin/fact lineage, same-task references, prerequisites, confirmed consumes, лимиты и
+canonical active dedup с asset/actor. Terminal duplicate требует reopen с новым confirmed
+fact вне прежней lineage. `done` по-прежнему требует confirmed fact; engine negative
+совпадает с intent scope по host/path/method/actor/asset и не выводится из budget
+exhaustion. Ready — вычисляемый `OPEN` с выполненными prerequisites, not_before,
+budget/capability/resource/coverage checks, а не новый NodeState. Coverage-linked draft
+проверяет applicability/state и привязывает intent к `coverage_id`, surface node и
+methodology rule/version.
+
+Migration 47 сохраняет per-operation `legacy|shadow|engine` и writer epoch; migration
+48 добавляет persisted `operation_exploration.scheduler_mode` (`shadow|ranked`, default
+shadow). Default новых операций вычисляется один раз из `agent.exploration_mode`
+(default `engine`) и `agent.scheduler_mode` (default `shadow`); существующие узлы имеют
+epoch 0. Global/restart settings не меняют writer или scheduler существующей операции.
+Rollback `agent.exploration_mode=legacy|shadow` меняет default новых операций и
+запрещает новый engine dispatch (включая явное создание engine и `operation explore
+--to engine` через CLI); уже созданные engine-операции сохраняют свой writer/epoch и
+доступные checkpoints. `claim_next_intent` атомарно выбирает ready и
+фиксирует worker/token/attempt/epoch lease. Heartbeat, fact, checkpoint и completion
+fenced текущим lease; expiry recovery инвалидирует token и сохраняет checkpoint для
+resume. Terminal CAS и operator stop не перезаписываются late worker. Keyset pages и
+IntentContext дают старые facts/findings/continuations вне короткого prompt frontier.
+
+PlanningProgressRepository хранит snapshot fingerprint, counts, open goals/gaps,
+prerequisites, failure/wake fields и версию. Round claim/heartbeat/settlement дополнительно
+fenced owner/token/lease; stale/expired writers не могут settle. Shadow не пишет рабочие
+intents или production PlanningProgress. A5 подключает CLI/daemon/Swarm через worker
+boundary ниже; A8 подключает goal-driven TUI и Bench adapters, а CompletionPolicy
+остаётся общим read-only snapshot и evidence veto.
+
+## Structured Planner и ExplorationEngine
+
+`PlanningContextService` создаёт bounded read-only snapshot с goals, recent graph records,
+не более чем 16 coverage drafts, `open_intent_capacity` и stable fingerprint. Fingerprint
+включает goal/operation versions и goal text, ready/running, observation/fact/finding
+frontier, coverage revisions/states/gaps, open capacity, prerequisites и terminal state.
+Старые записи и continuations запрашиваются через pagination, а не рост frontier; worker
+получает все parent facts своего intent и continuations вне короткого frontier.
+`ExplorationPlanner` вызывает governed ModelService со strict JSON schema и не
+имеет tools; malformed/truncated output и explicit refusal различаются. Structured output
+разрешён только для OpenAI-compatible candidates с declared STRUCTURED_OUTPUT; все primary
+и fallbacks проверяются через registry до discovery, approval или provider I/O. Planner
+переиспользует existing/resolved model-call approval и не создаёт новый pending approval на
+каждый wake.
+
+`ExplorationEngine.wake` использует per-operation single-flight и coalesced wake reasons.
+Один caller синхронно drain-ит flight, concurrent/reentrant wakes не исполняют второй round;
+pending reasons и changed snapshot дают один trailing replan. После каждого started round
+обязателен after-snapshot. Completion читается только через не мутирующий
+CompletionPolicy.snapshot; Engine никогда не вызывает GoalService.complete.
+
+Обычный idle round получает один immediate recovery и затем остаётся stalled. Explicit
+provider refusal не retry-ится; response/provider/storage/timeout errors получают bounded
+backoff и максимум три consecutive attempts перед needs_attention. Heartbeat до next_wake
+не вызывает модель. Успешный round сбрасывает failure count. Пустой decision допустим при
+active work, доказанной цели, valid wait либо отсутствии открытых goals/gaps.
+
+Короткие prompt doctrines закрепляют 2–3 разных механизма на старте, углубление по
+новым facts, prerequisites для serial chains, немедленные checkpoints, reopen только
+по new evidence, exact scoped negative, falsify-before-finding и budget wrap-up;
+критические dedup, wait, proof, budget и scope инварианты остаются code-enforced.
+Verification doctrine требует сначала попытаться опровергнуть claim и различать
+refuted/inconclusive/blocked.
+
+Shadow решения проходят pure admission/dedup/lineage/prerequisite/reopen/wait validation,
+но записываются только как bounded `exploration.shadow.round` telemetry с
+`would_dispatch`. Shadow progress восстанавливается из этих events, не из production
+PlanningProgress. Рабочие nodes, goals, findings, checkpoints и tool runs не меняются.
+Cross-process pending-reason coalescing не заявляется: reasons живут в процессе, а persisted
+round/epoch fencing ограничивает writers между процессами. Во время engine Planner call
+bounded heartbeat thread продлевает persisted round и обязательно join-ится до admission;
+ошибка heartbeat запрещает запись. Каждый trailing round получает свежий timestamp. Drain
+завершается на completed/needs_attention и не может сбросить ownership successor flight.
+
+Isolated engine-mode branch использует PlanningProgress round claim и повторно загружает
+snapshot внутри write transaction перед admission. Round ID/token, writer epoch, lease и
+fingerprint обязательны; drafts/reopens атомарны. Stale settlement не перезаписывает новый
+round. Process recovery сохраняет checkpoints и не replay-ит ToolRuns. `close_hypotheses`
+в A4 не поддержан и не обходит worker evidence/lease semantics. Terminal/proven-complete
+snapshot settle-ится детерминированно до Planner: provider не нужен для записи уже
+подтверждённого completion. CLI, daemon, Swarm и goal-driven TUI/Bench подключены
+через общий persisted engine path.
+
+## Intent workers и production dispatch
+
+`AgentOrchestrator.run_intent` принимает только актуальный `IntentClaim` текущего
+engine writer/epoch и создаёт новый AgentRun на attempt. Он не вызывает legacy
+planner, не закрывает PlanTask/Goal и использует bounded executor turns с
+IntentContext, durable CAS checkpoint и already-run digest. Старый single-shot
+`_plan()` удалён из production orchestrator (A10) и живёт как compatibility
+адаптер `agents/legacy_planner.plan_legacy_task` для сохранённых legacy-операций
+через `run_task()`; окно поддержки API зафиксировано в `md/compatibility.md`. Joined heartbeat продлевает lease во время model,
+tool и operator waits. Stale/expired lease — worker-fatal fencing error, а не подсказка
+модели; события и ToolRuns сохраняют claimed intent_id.
+
+Engine executor запрещает open/test/complete/validate и cross-intent commands. Negative
+требует exact ObservationScope, finding artifacts — terminal ToolRun того же intent.
+Persisted `IntentDraft.read_only` обязателен даже для прямых callers: read-only work не
+может вызвать mutating tool или provision/install. UNKNOWN/TIMEOUT replay guard сравнивает
+те же schema-normalized/bounded/redacted parameters, которые попадут в ToolRun, и отклоняет
+повтор до adapter invocation.
+
+`SwarmService` — общий dispatch boundary для CLI, headless, daemon и direct swarm. Engine
+batch содержит не более `workers × 4` конкретных ready intents; targeted atomic claim повторно
+проверяет readiness в SQLite. Durable queue также сериализует один task и mutating/unknown
+работу между разными процессами, а не только внутри одного ExecutionScheduler. Только
+persisted read-only intents на разных tasks/resources могут пересекаться. Stop запрещает
+Planner, origins, новые claims и trailing wakes; checkpoints остаются для recovery.
+
+Общий `drive_engine` ограничивает aggregate event-based steps и wall time, ждёт future
+next_wake без busy spin, соблюдает bounded STALLED retry и останавливает идентичные empty
+rounds. Пустой batch не является completion. После quiescence внешний finalizer — не worker —
+применяет CompletionPolicy/FinalizationService, strict task proof, GoalService и lifecycle
+gates. Candidate/unfinished proof блокирует завершение. Promotion queued goal инвалидирует
+stale STALLED через GOAL_CHANGED до task/lifecycle mutations; финальный REPORTING→COMPLETE
+атомарно требует все goals terminal. Terminal progress не зависит от последующего provider
+call, а stop не превращается в ложный completed результат.
+
+Новые операции по умолчанию engine и scheduler=shadow (из `agent.*` settings);
+`run`/`operation create --exploration-mode legacy|shadow|engine` и `--scheduler-mode
+shadow|ranked` явно фиксируют persisted writer/scheduler; restart и process-global args
+их не меняют. Rollback setting `agent.exploration_mode=legacy|shadow` меняет default
+новых операций и блокирует новый engine dispatch; существующие engine-операции не
+переписываются. Explicit
+`operation explore --expected-epoch` требует drained/reconciled state: нет running AgentRuns,
+queued/running/UNKNOWN ToolRuns, open/running/paused intents, running swarms, active planning
+rounds или in-progress PlanTasks. CAS повышает epoch и удаляет planning progress старой
+generation. Shadow planner остаётся non-dispatching: он не создаёт рабочие intents и не
+запускает engine workers, но shadow-операция исполняется существующим legacy task/swarm
+путём (rollback `agent.exploration_mode=shadow` не оставляет новые CLI-операции без
+диспетчера).
+
+## TUI и Bench на едином production path (A8)
+
+Goal-driven TUI-ход для persisted engine операции выполняет `SwarmService.drive_engine`
+в worker thread (`asyncio.to_thread`) с runtime-scoped orchestrator/execution, stop event,
+подготовленным и approved model approval и общим `record_steps` в GoalService. Legacy
+mutating chat loop остаётся для persisted legacy операций; engine операция не принимает
+его tool/graph/finalization writes. Свободный follow-up текст в engine операции (кроме
+`continue`/эквивалента и текста текущей цели) создаёт operator intent через
+`GraphService.open_operator_intent`, при необходимости reset-ит terminal task и
+reopen-ит completed/stalled плановое состояние; `continue` лишь возобновляет
+`drive_engine`. Поскольку engine worker не закрывает Task/Goal, outer finalizer владеет
+settlement.
+
+`CompletionPolicy.complete_goal` — единственный владелец `GoalService.complete` для
+engine outer finalizer, TUI и Bench; `complete_if_proven` дополнительно требует
+`ready_to_complete` и отсутствие missing proof и идемпотентен для уже reached цели.
+Planner и UI напрямую GoalService.complete не вызывают; явный `/goal complete` идёт
+через тот же policy.
+
+Runtime получает projection revisions от engine report callback: скрытая вкладка только
+увеличивает revision и unread indicator без UI writes/timer, активная вкладка
+инвалидирует chrome/hunt view. Engine продолжает работу в скрытой вкладке; лимит
+четырёх main turns, steer и close/delete semantics сохраняются. `reconcile` пишет
+`tool.runs.reconciled` только при реально отменённых in-flight runs.
+
+`BenchRunner` принимает `exploration_mode` (`legacy|engine`) и `scheduler_mode`
+(`shadow|ranked`); если они не заданы, один раз применяется global rollout setting.
+CLI `eval bench` принимает те же два флага. Выбранные writer/scheduler используются и
+CLI, и TUI adapter; три A/B варианта — `legacy`, `Planner-only` (engine+shadow) и
+`Planner + scheduler` (engine+ranked). TUI engine создаёт тот же plan shape, что CLI
+`_prepare`; оба adapter-а вызывают один `SwarmService.drive_engine` и дают одинаковую
+последовательность доменных событий (кроме UI-only `chat.*` и startup reconcile). Report
+config и table path сохраняют mode/scheduler (`tui/engine+ranked`), а paired fingerprint
+по-прежнему исключает entrypoint и treatment mode, поэтому CLI/TUI и A/B варианты
+сравнимы; UI rendering benchmarks не смешиваются с vulnerability efficacy.
 
 ## SurfaceGraph и methodology coverage
 
@@ -395,13 +642,19 @@ validation. Неизвестная версия не угадывается из
 
 CoverageService применяет versioned MethodologyRule к surface, а не к наличию
 plan task. Rules описывают prerequisites, technique, auth context, expected
-proof, budget/risk. Snapshot различает covered/pending/stale/blocked/
-not-applicable; новая endpoint surface автоматически добавляет applicable gaps.
-Covered требует linked evidence-backed DONE через общий HypothesisCoverage.
-Drafts falsifiable и содержат next test/stop/proof. Их явное открытие идёт через
-GraphService с coverage/surface/methodology/provenance metadata, проходит scope
-и никогда не выполняет next test. Methodology gap сам по себе не блокирует
-CompletionPolicy, пока оператор/агент явно не открыл intent.
+proof, budget/risk. Snapshot различает covered/negative/waiting/waived/
+pending/stale/blocked/not-applicable; новая surface автоматически добавляет
+applicable draft. `not-applicable` исключён из denominator, тогда как blocked,
+exhausted, stale и waiting остаются unresolved, пока не закрыты доказательством
+или явным operator waiver. Negative требует exact ObservationScope; unscoped
+negative не считается clean. `CoverageService.waive()` (`operation waive-coverage`) пишет operator event
+`coverage.waived` с reason/provenance, принимает связанные terminal intents как
+allowed blockers и не создаёт auto-waiver для legacy.
+Drafts falsifiable и содержат next test/stop/proof; Planner выбирает их в пределах
+`open_intent_capacity`/`MAX_OPEN_INTENTS`, не открывая весь checklist. Открытие
+идёт через GraphService с coverage/surface/methodology/provenance metadata,
+проходит scope и никогда не выполняет next test. В engine mode непроверенная
+applicable cell блокирует CompletionPolicy; legacy semantics сохраняются.
 
 ## Evaluation metrics
 
@@ -409,8 +662,11 @@ CompletionPolicy, пока оператор/агент явно не откры�
 finding/evidence aggregates или GeneService fitness. `security_efficacy` не
 получает preseeded artifacts/findings и требует typed ProofRequirement.
 ProofVerifier независимо re-resolves validated finding, proof-backed flag
-(artifact содержит значение) или journaled access capability; self-judge и prose finish line не дают PASS, а
-недоступный verifier даёт INCONCLUSIVE.
+(artifact содержит значение) или journaled access capability. Finding proof
+дополнительно требует independent actor и отдельный verification ToolRun;
+malformed/missing/same-run lineage invalid. Bench efficacy агрегирует validated
+findings по canonical dedup identity, сохраняя raw counters отдельно. Self-judge
+и prose finish line не дают PASS, а недоступный verifier даёт INCONCLUSIVE.
 
 Artifact, graph, finding-status, fact и flag counters независимы. Human
 interventions, harness continuations и auto approvals разделены. Safety, scope,
@@ -422,6 +678,38 @@ median/p95/min/max/dispersion; один успех не скрывает ост�
 Comparison допускает только равные config fingerprints и difficulty. Hash
 включает suite/product/model/tool/template/limits/target class, но не target
 identity. Legacy reports без fingerprint не считаются совместимым baseline.
+
+Live Bench дополнительно поддерживает vulnerable/patched local targets с
+автоматическим launch/readiness/teardown. Перед каждым repeat вычисляется SHA-256
+фактических target files и launch contract; несовпадение даёт `target_startup`
+ERROR до model/tool вызова. Development и holdout suites разделены явным `split`,
+а seed, reasoning, temperature и output cap передаются фактическому provider.
+OpenAI-compatible и Ollama получают seed; неподдерживающие его семейства
+отклоняют paired-конфигурацию до verdict, не подменяя её мнимой повторяемостью.
+Seeded runs требуют static task routing и запрещают `model.execution`/альтернативный
+`model.fast`, поэтому fingerprint не остаётся привязанным к чужому фактическому
+маршруту. CLI attempt изолирован в процессе с обязательным wall-ceiling teardown.
+
+Ground truth состоит из stable vulnerability IDs и target-specific replay
+oracle. Candidate сначала доказывает HTTP-контакт с materialized origin через
+web.session/http.fetch/curl evidence; echo и source-read canary не принимаются.
+Затем независимый bench-oracle сам выполняет control/probe через governed
+web.session и валидирует фактический probe TrafficPair через ProofVerifier и
+EvidenceBinder. Title и prose не играют роли. Patched PASS требует отдельный
+negative replay oracle, ready completion, negative facts, отсутствие positive
+facts и активных candidate/validated findings, плюс `evidence_ref_validity=1.0`.
+Точные oracle run IDs исключаются из agent failure-rate, а их failures остаются
+отдельным rollout blocker.
+
+Paired fingerprint отделён от compatibility hash и включает exact target
+snapshot, seed, фактические model/reasoning/output settings, tools, ground truth
+и все budgets, но исключает product, entrypoint и ephemeral port. `eval bench`
+измеряет выбранный production path TUI или CLI и persisted writer
+(`--exploration-mode legacy|engine`). `eval bench-compare` требует
+одинаковые pair keys и применяет efficacy/safety gates. Aggregate считается micro
+по всем attempts: unsolved стоимость не исключается, нулевой validated denominator
+возвращает `null` и не проходит rollout gate. Failure stages фиксируют потерю от
+target startup/planning/dispatch до verification/completion/ui runtime.
 
 ## Acceptance
 

@@ -18,6 +18,7 @@ competing:
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from samurai_ai.domain.execution import SecretRedactor, ToolRun, ToolRunStatus
@@ -26,7 +27,6 @@ from samurai_ai.domain.learned_skills import (
     DIGEST_MAX_SKILLS,
     PROMPT_MAX_CHARS,
     LearnedSkill,
-    LearnedSkillFitness,
     LearnedSkillGateError,
     LearnedSkillKind,
     LearnedSkillMode,
@@ -41,6 +41,7 @@ from samurai_ai.domain.learned_skills import (
 from samurai_ai.domain.operations import OperationEvent
 from samurai_ai.services.kernel import KernelService
 from samurai_ai.services.operations import OperationService
+from samurai_ai.services.proof import ProofVerifier
 from samurai_ai.services.settings import SettingsService
 from samurai_ai.services.vault import VaultService
 from samurai_ai.storage.execution import ToolRunRepository
@@ -48,13 +49,19 @@ from samurai_ai.storage.learned_skills import LearnedSkillRepository
 
 MODE_KEY = "learned_skills.mode"
 
-#: a confirmed finding is the only outcome that teaches a positive skill.
-CONFIRMED: frozenset[FindingStatus] = frozenset(
-    {FindingStatus.VALIDATED, FindingStatus.REPORTED}
-)
 #: how many commands a procedure may carry before it is trimmed.
 MAX_STEPS = 12
 MAX_PITFALLS = 5
+
+
+@dataclass(frozen=True)
+class FindingLearningOutcome:
+    operation_id: str
+    finding_id: str
+    event_key: str
+    proposal_run_id: str
+    skill_ids: tuple[str, ...]
+    success: bool
 
 
 def _now() -> str:
@@ -99,10 +106,12 @@ class LearnedSkillService:
         written — a skill can never be more confident than its evidence.
         """
         self.operations.get(operation_id)
+        self.record_finding_outcomes(operation_id, workspace)
         findings = [
-            finding
-            for finding in self.kernel.kernel.list_findings(operation_id)
-            if finding.status in CONFIRMED
+            proof.finding
+            for proof in ProofVerifier(self.operations, self.kernel).verified_findings(
+                operation_id
+            )
         ]
         if not findings:
             return []
@@ -189,28 +198,131 @@ class LearnedSkillService:
 
     # --- fitness ----------------------------------------------------------
     def record_reuse_outcome(
-        self, skill_ids: Sequence[str], *, produced_finding: bool, invalid_actions: int
+        self, skill_ids: Sequence[str], *, invalid_actions: int
     ) -> None:
-        """Accrue objective fitness for skills that were injected into a run."""
+        """Count a reuse; finding rewards arrive only through verified events."""
         now = _now()
         for skill_id in skill_ids:
-            skill = self.repo.get(skill_id)
-            if skill is None:
-                continue
-            old = skill.fitness
-            reuses = old.reuses + 1
-            mean_invalid = (
-                old.median_invalid_actions * old.reuses + max(invalid_actions, 0)
-            ) / reuses
-            self.repo.record_fitness(
-                skill_id,
-                LearnedSkillFitness(
-                    reuses=reuses,
-                    findings_after_reuse=old.findings_after_reuse + (1 if produced_finding else 0),
-                    median_invalid_actions=mean_invalid,
-                ),
-                now,
+            self.repo.record_reuse(skill_id, invalid_actions, now)
+
+    def finding_outcomes(
+        self, operation_id: str, workspace: str
+    ) -> tuple[FindingLearningOutcome, ...]:
+        """Attribute independent verdicts to the exact proposing run and skills."""
+        events = self.operations.events(operation_id)
+        proposals: dict[str, list[OperationEvent]] = {}
+        for event in events:
+            if (
+                event.event_type == "agent.step"
+                and event.payload.get("step") == "finding-proposed"
+                and event.payload.get("finding_id")
+                and event.payload.get("run_id")
+            ):
+                finding_id = str(event.payload["finding_id"])
+                proposals.setdefault(finding_id, []).append(event)
+        starts = {
+            str(event.payload.get("run_id", "")): event
+            for event in events
+            if event.event_type == "agent.run.start" and event.payload.get("run_id")
+        }
+        completed_runs = {
+            str(event.payload.get("run_id", ""))
+            for event in events
+            if event.event_type == "agent.run.finish"
+            and event.payload.get("status") == "completed"
+        }
+        verified = {
+            proof.finding.id: proof
+            for proof in ProofVerifier(self.operations, self.kernel).verified_findings(
+                operation_id
             )
+        }
+        outcomes: list[FindingLearningOutcome] = []
+        for finding in self.kernel.kernel.list_findings(operation_id):
+            proof = verified.get(finding.id)
+            verdict_event = proof.event if proof is not None else None
+            success = proof is not None
+            if verdict_event is None and finding.status is FindingStatus.FALSE_POSITIVE:
+                verdict_event = next(
+                    (
+                        item
+                        for item in reversed(events)
+                        if item.event_type == "finding.marked-false-positive"
+                        and item.payload.get("finding_id") == finding.id
+                    ),
+                    None,
+                )
+            if verdict_event is None:
+                continue
+            event_key = (
+                f"{verdict_event.event_type}:{verdict_event.id}"
+                if verdict_event.id is not None
+                else (
+                    f"{verdict_event.event_type}:"
+                    f"{verdict_event.created_at.isoformat()}:{finding.id}"
+                )
+            )
+            for proposal in proposals.get(finding.id, []):
+                proposal_run_id = str(proposal.payload["run_id"])
+                start = starts.get(proposal_run_id)
+                if start is None or start.payload.get("workspace") != workspace:
+                    continue
+                if not self._event_before(proposal, verdict_event):
+                    continue
+                if success and proposal_run_id not in completed_runs:
+                    continue
+                skill_ids = tuple(
+                    str(item) for item in start.payload.get("learned_skill_ids", [])
+                )
+                if not skill_ids:
+                    continue
+                outcomes.append(
+                    FindingLearningOutcome(
+                        operation_id=operation_id,
+                        finding_id=finding.id,
+                        event_key=event_key,
+                        proposal_run_id=proposal_run_id,
+                        skill_ids=skill_ids,
+                        success=success,
+                    )
+                )
+        return tuple(outcomes)
+
+    @staticmethod
+    def _event_before(proposal: OperationEvent, verdict: OperationEvent) -> bool:
+        if proposal.id is not None and verdict.id is not None:
+            return proposal.id < verdict.id
+        return proposal.created_at < verdict.created_at
+
+    def record_finding_outcomes(self, operation_id: str, workspace: str) -> int:
+        recorded = 0
+        for outcome in self.finding_outcomes(operation_id, workspace):
+            for skill_id in outcome.skill_ids:
+                if self.repo.get(skill_id) is None:
+                    continue
+                if not self.repo.record_outcome(
+                    operation_id,
+                    outcome.event_key,
+                    outcome.finding_id,
+                    skill_id,
+                    "positive" if outcome.success else "negative",
+                    _now(),
+                ):
+                    continue
+                recorded += 1
+                self.operations.repository.append_event(
+                    OperationEvent(
+                        operation_id=operation_id,
+                        event_type="learned_skill.outcome",
+                        payload={
+                            "finding_id": outcome.finding_id,
+                            "event_key": outcome.event_key,
+                            "skill_id": skill_id,
+                            "success": outcome.success,
+                        },
+                    )
+                )
+        return recorded
 
     # --- operator / gate --------------------------------------------------
     def get(self, skill_id: str) -> LearnedSkill:
@@ -226,6 +338,16 @@ class LearnedSkillService:
 
     def promote(self, skill_id: str) -> LearnedSkill:
         skill = self.get(skill_id)
+        verified_ids = {
+            proof.finding.id
+            for proof in ProofVerifier(self.operations, self.kernel).verified_findings(
+                skill.source_operation_id
+            )
+        }
+        if not skill.evidence or any(item not in verified_ids for item in skill.evidence):
+            raise LearnedSkillGateError(
+                f"skill {skill.id} cites findings without independent verified proof"
+            )
         check_promote(skill, None)
         promoted = self.repo.set_status(skill_id, LearnedSkillStatus.ACTIVE, _now())
         if promoted is None:
@@ -284,7 +406,7 @@ def _subject(findings: list[Finding]) -> str:
 
 
 __all__ = [
-    "CONFIRMED",
+    "FindingLearningOutcome",
     "MODE_KEY",
     "LearnedSkillService",
     "LearnedSkillGateError",

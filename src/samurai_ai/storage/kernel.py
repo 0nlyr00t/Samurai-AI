@@ -261,8 +261,8 @@ class KernelRepository:
                 """
                 INSERT INTO findings(
                     id, operation_id, title, severity, status, duplicate_of,
-                    data, version, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    dedup_key, data, version, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     finding.id,
@@ -271,6 +271,7 @@ class KernelRepository:
                     finding.severity.value,
                     finding.status.value,
                     finding.duplicate_of,
+                    finding.dedup_key,
                     finding.model_dump_json(),
                     finding.version,
                     finding.created_at.isoformat(),

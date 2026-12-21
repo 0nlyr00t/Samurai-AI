@@ -146,6 +146,43 @@ class OperationTab(Static):
         self.notice = notice
         self.update(self.render_label(label))
 
+    def update_summary(
+        self,
+        label: str,
+        *,
+        busy: bool,
+        current: bool,
+        approvals: int,
+        unread_completion: bool,
+        unread_error: bool,
+        activity: str,
+        notice: str,
+    ) -> bool:
+        """Apply the compact tab summary; update the widget only if it changed."""
+        changed = (
+            self.label != label
+            or self.busy != busy
+            or self.current != current
+            or self.approvals != approvals
+            or self.unread_completion != unread_completion
+            or self.unread_error != unread_error
+            or self.activity != activity
+            or self.notice != notice
+        )
+        if not changed:
+            return False
+        self.label = label
+        self.busy = busy
+        self.current = current
+        self.approvals = approvals
+        self.unread_completion = unread_completion
+        self.unread_error = unread_error
+        self.activity = activity
+        self.notice = notice
+        self.set_class(current, "operation-tab-current")
+        self.update(self.render_label(label))
+        return True
+
     def render_label(self, label: str) -> Text:
         if self.current:
             mark = "●"
@@ -312,6 +349,8 @@ class PlusButton(Static):
 
 class OperationOverflow(Static):
     """A keyboard-reachable operations list when every tab cannot fit."""
+
+    operation_id = ""
 
     def on_click(self) -> None:
         handler = getattr(self.app, "_show_operations", None)

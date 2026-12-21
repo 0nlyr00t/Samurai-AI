@@ -35,8 +35,10 @@ from samurai_ai.domain.kernel import (
 )
 
 _SEVERITY_ORDER = tuple(FindingSeverity)
-#: findings the operator or validation already threw out prove nothing
-_DEAD_FINDINGS = frozenset({FindingStatus.FALSE_POSITIVE, FindingStatus.DUPLICATE})
+#: candidates are unresolved claims, not evidence that vulnerability work is done
+_VALIDATED_FINDINGS = frozenset(
+    {FindingStatus.VALIDATED, FindingStatus.REPORTED, FindingStatus.FIXED}
+)
 _REQUIRE = "require:"
 
 
@@ -138,7 +140,7 @@ class CompletionEvidence:
             findings=tuple(
                 finding
                 for finding in findings
-                if finding.status not in _DEAD_FINDINGS
+                if finding.status in _VALIDATED_FINDINGS
                 and finding.evidence_ids
                 and fresh(finding.created_at)
             ),
@@ -171,7 +173,7 @@ def missing_requirements(
     missing: list[str] = []
     if criterion.evidence_required and not evidence.facts and not evidence.findings:
         missing.append(
-            "no proven fact or finding since the goal started — cite the run_ids or "
+            "no proven fact or validated finding since the goal started — cite the run_ids or "
             "artifact_ids that prove the result"
         )
     if criterion.min_finding is not None:
@@ -179,7 +181,7 @@ def missing_requirements(
         if not any(
             _SEVERITY_ORDER.index(finding.severity) >= floor for finding in evidence.findings
         ):
-            missing.append(f"no evidenced finding of severity {criterion.min_finding.value}+")
+            missing.append(f"no validated finding of severity {criterion.min_finding.value}+")
     missing += [
         f"no bound {kind.value} artifact"
         for kind in criterion.artifact_kinds

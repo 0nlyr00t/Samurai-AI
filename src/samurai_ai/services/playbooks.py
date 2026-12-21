@@ -7,6 +7,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict
 
+from samurai_ai.domain.finding_identity import FindingIdentity, evidence_identity_hash
 from samurai_ai.domain.kernel import (
     ArtifactKind,
     Finding,
@@ -33,7 +34,7 @@ from samurai_ai.domain.playbooks import (
     normalize_asset_value,
     scope_target_for_asset,
 )
-from samurai_ai.services.kernel import KernelService
+from samurai_ai.services.kernel import DuplicateFindingError, KernelService
 from samurai_ai.services.operations import OperationService
 from samurai_ai.storage.playbooks import PlaybookRepository
 
@@ -305,6 +306,8 @@ class PlaybookService:
         category: str = "general",
         evidence_ids: tuple[str, ...] = (),
         force: bool = False,
+        parameter: str = "",
+        actor: str = "system",
     ) -> Finding:
         self.operations.get(operation_id)
         asset = affected_asset.strip()
@@ -313,8 +316,21 @@ class PlaybookService:
         decision = self.operations.check_scope(operation_id, asset)
         if not decision.allowed:
             raise AssetScopeError(f"affected asset {asset} is out of scope: {decision.reason}")
-        fingerprint = finding_fingerprint(title, asset, category)
+        fingerprint = finding_fingerprint(
+            title, asset, category, parameter=parameter, actor=actor
+        )
         existing = self.playbooks.find_fingerprint(operation_id, fingerprint)
+        if existing is None:
+            legacy_fingerprint = hashlib.sha256(
+                "\n".join(
+                    (
+                        " ".join(title.strip().lower().split()),
+                        asset.strip().lower(),
+                        " ".join(category.strip().lower().split()),
+                    )
+                ).encode("utf-8")
+            ).hexdigest()
+            existing = self.playbooks.find_fingerprint(operation_id, legacy_fingerprint)
         if existing is not None and not force:
             event = OperationEvent(
                 operation_id=operation_id,
@@ -327,24 +343,72 @@ class PlaybookService:
             )
             self.operations.repository.append_event(event)
             raise DuplicateCandidateError(fingerprint, existing.finding_id)
-        finding = self.kernel.create_finding(
-            operation_id,
-            title,
-            severity,
-            summary=summary,
-            remediation=remediation,
+        artifact_rows = tuple(
+            artifact
+            for artifact_id in evidence_ids
+            if (artifact := self.kernel.kernel.get_artifact(artifact_id)) is not None
         )
-        for artifact_id in evidence_ids:
-            finding = self.kernel.attach_evidence(finding.id, artifact_id)
-        self.playbooks.add_fingerprint(
-            FindingFingerprintRecord(
-                finding_id=finding.id,
-                operation_id=operation_id,
-                fingerprint=fingerprint,
-                asset=asset,
-                category=category,
+        identity = FindingIdentity(
+            asset=asset,
+            parameter=parameter,
+            root_cause=category,
+            actor=actor,
+            title=title,
+            summary=summary,
+            evidence_hash=evidence_identity_hash(artifact_rows),
+        )
+        duplicate_error: DuplicateCandidateError | None = None
+        proposal_runs = tuple(
+            dict.fromkeys(
+                artifact.source_run_id
+                for artifact in artifact_rows
+                if artifact.source_run_id
             )
         )
+        with self.operations.repository.database.transaction():
+            try:
+                finding = self.kernel.create_finding(
+                    operation_id,
+                    title,
+                    severity,
+                    summary=summary,
+                    remediation=remediation,
+                    proposed_by=actor,
+                    proposing_run_ids=proposal_runs,
+                    identity=identity,
+                    enforce_dedup=not force,
+                )
+            except DuplicateFindingError as exc:
+                self.kernel.merge_finding_evidence(
+                    exc.existing_finding_id, evidence_ids
+                )
+                self.operations.repository.append_event(
+                    OperationEvent(
+                        operation_id=operation_id,
+                        event_type="finding.duplicate-candidate",
+                        payload={
+                            "fingerprint": fingerprint,
+                            "existing_finding_id": exc.existing_finding_id,
+                            "title": title,
+                        },
+                    )
+                )
+                duplicate_error = DuplicateCandidateError(
+                    fingerprint, exc.existing_finding_id
+                )
+            if duplicate_error is None:
+                finding = self.kernel.merge_finding_evidence(finding.id, evidence_ids)
+                self.playbooks.add_fingerprint(
+                    FindingFingerprintRecord(
+                        finding_id=finding.id,
+                        operation_id=operation_id,
+                        fingerprint=fingerprint,
+                        asset=asset,
+                        category=category,
+                    )
+                )
+        if duplicate_error is not None:
+            raise duplicate_error
         return finding
 
     def summary(self, operation_id: str) -> PlaybookSummary:

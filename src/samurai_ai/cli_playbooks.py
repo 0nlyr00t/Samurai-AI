@@ -81,6 +81,8 @@ def handle_playbook_command(
                 item for item in args.evidence.split(",") if item.strip()
             ),
             force=args.force,
+            parameter=args.parameter,
+            actor=args.actor,
         )
         _emit(finding, args.json_output)
         return 0

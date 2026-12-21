@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import ipaddress
 import re
 from datetime import UTC, datetime
@@ -10,6 +9,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from samurai_ai.domain.finding_identity import FindingIdentity
 from samurai_ai.domain.kernel import PlanTask, RiskClass, StageGate
 
 
@@ -131,9 +131,21 @@ def _squash(text: str) -> str:
     return _WHITESPACE.sub(" ", text.strip().lower())
 
 
-def finding_fingerprint(title: str, asset: str, category: str) -> str:
-    normalized = "\n".join((_squash(title), asset.strip().lower(), _squash(category)))
-    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+def finding_fingerprint(
+    title: str,
+    asset: str,
+    category: str,
+    *,
+    parameter: str = "",
+    actor: str = "system",
+) -> str:
+    return FindingIdentity(
+        asset=asset,
+        parameter=parameter,
+        root_cause=category,
+        actor=actor,
+        title=title,
+    ).key
 
 
 class BountyProgramRules(BaseModel):

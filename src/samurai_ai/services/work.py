@@ -7,15 +7,18 @@ from typing import Any
 
 from samurai_ai.domain.agents import AgentError
 from samurai_ai.domain.evidence import EvidenceRef, ExpectedFailureRule, FindingProof
+from samurai_ai.domain.exploration import ExplorationMode, IntentLease, ObservationScope
+from samurai_ai.domain.finding_identity import FindingIdentity, evidence_identity_hash
 from samurai_ai.domain.graph import GraphNode, NodeState
 from samurai_ai.domain.impact import ImpactLevel, ImpactState
-from samurai_ai.domain.kernel import Finding, FindingSeverity, KernelError
+from samurai_ai.domain.kernel import Finding, FindingSeverity, FindingStatus, KernelError
+from samurai_ai.domain.operations import OperationEvent
 from samurai_ai.services.execution import ToolExecutionService
 from samurai_ai.services.finalization import FinalizationService
 from samurai_ai.services.goals import GoalService
 from samurai_ai.services.graph import GraphService
 from samurai_ai.services.impact import ImpactService
-from samurai_ai.services.kernel import KernelService
+from samurai_ai.services.kernel import DuplicateFindingError, KernelService
 from samurai_ai.services.operations import OperationService
 from samurai_ai.storage.graph import GraphRepository
 
@@ -95,8 +98,21 @@ class WorkApplicationService:
         run_ids: Iterable[str] = (),
         negative: bool = False,
         oracle: ExpectedFailureRule | None = None,
+        lease: IntentLease | None = None,
+        observation_scope: ObservationScope | None = None,
     ) -> GraphNode:
-        intent = self.test_intent(intent_id)
+        # A fenced engine claim is already RUNNING. Never route it through the
+        # legacy start transition while checking its current state.
+        intent = self.graph.get(intent_id) if lease is not None else self.test_intent(intent_id)
+        if lease is None and observation_scope is None:
+            return self.graph.record_fact(
+                intent.id,
+                summary,
+                tuple(artifact_ids),
+                negative=negative,
+                run_ids=tuple(run_ids),
+                oracle=oracle,
+            )
         return self.graph.record_fact(
             intent.id,
             summary,
@@ -104,10 +120,21 @@ class WorkApplicationService:
             negative=negative,
             run_ids=tuple(run_ids),
             oracle=oracle,
+            lease=lease,
+            observation_scope=observation_scope,
         )
 
-    def close_intent(self, intent_id: str, outcome: str, reason: str = "") -> GraphNode:
-        return self.graph.close_intent(intent_id, outcome, reason)
+    def close_intent(
+        self,
+        intent_id: str,
+        outcome: str,
+        reason: str = "",
+        *,
+        lease: IntentLease | None = None,
+    ) -> GraphNode:
+        if lease is None:
+            return self.graph.close_intent(intent_id, outcome, reason)
+        return self.graph.close_intent(intent_id, outcome, reason, lease=lease)
 
     def propose_finding(
         self,
@@ -118,6 +145,11 @@ class WorkApplicationService:
         summary: str = "",
         fact_id: str = "",
         artifact_ids: Iterable[str] = (),
+        actor: str = "system",
+        proposed_by: str = "system",
+        asset: str = "",
+        parameter: str = "",
+        root_cause: str = "",
     ) -> Finding:
         artifacts = tuple(artifact_ids)
         if fact_id:
@@ -131,15 +163,91 @@ class WorkApplicationService:
                 title=title,
                 severity=severity,
                 summary=summary,
+                proposed_by=proposed_by,
+                actor=actor,
+                asset=asset,
+                parameter=parameter,
+                root_cause=root_cause,
             )
+        artifact_rows = []
         for artifact_id in artifacts:
             artifact = self.kernel.kernel.get_artifact(artifact_id)
             if artifact is None or artifact.operation_id != operation_id:
                 raise KernelError(f"unknown artifact {artifact_id} in this operation")
-        with self.operations.repository.database.transaction():
-            finding = self.kernel.create_finding(
-                operation_id, title, severity=severity, summary=summary
+            artifact_rows.append(artifact)
+        identity = FindingIdentity(
+            asset=asset,
+            parameter=parameter,
+            root_cause=root_cause,
+            actor=actor,
+            title=title,
+            summary=summary,
+            evidence_hash=evidence_identity_hash(artifact_rows),
+        )
+        proposal_runs = tuple(
+            dict.fromkeys(
+                artifact.source_run_id
+                for artifact in artifact_rows
+                if artifact.source_run_id
             )
+        )
+        with self.operations.repository.database.transaction():
+            try:
+                finding = self.kernel.create_finding(
+                    operation_id,
+                    title,
+                    severity=severity,
+                    summary=summary,
+                    proposed_by=proposed_by,
+                    proposing_run_ids=proposal_runs,
+                    identity=identity,
+                )
+            except DuplicateFindingError as exc:
+                existing = self.kernel.get_finding_by_id(exc.existing_finding_id)
+                engine = (
+                    self.operations.exploration_writer(operation_id).exploration_mode
+                    is ExplorationMode.ENGINE
+                )
+                if (
+                    engine
+                    and existing.status is FindingStatus.FALSE_POSITIVE
+                    and artifacts
+                ):
+                    finding = self.kernel.reopen_finding(
+                        existing.id,
+                        [artifact.id for artifact in artifact_rows],
+                        proposing_run_ids=proposal_runs,
+                    )
+                    self.graph.ensure_verification_intent(
+                        operation_id, finding.id, force_new=True
+                    )
+                    self.operations.repository.append_event(
+                        OperationEvent(
+                            operation_id=operation_id,
+                            event_type="finding.duplicate-candidate",
+                            payload={
+                                "dedup_key": identity.key,
+                                "existing_finding_id": finding.id,
+                                "title": title,
+                            },
+                        )
+                    )
+                    return finding
+                finding = self.kernel.merge_finding_evidence(
+                    exc.existing_finding_id, artifacts
+                )
+                self.operations.repository.append_event(
+                    OperationEvent(
+                        operation_id=operation_id,
+                        event_type="finding.duplicate-candidate",
+                        payload={
+                            "dedup_key": identity.key,
+                            "existing_finding_id": finding.id,
+                            "title": title,
+                        },
+                    )
+                )
+                return finding
             for artifact_id in artifacts:
                 self.kernel.attach_evidence(finding.id, artifact_id)
         return finding
