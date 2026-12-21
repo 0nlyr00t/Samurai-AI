@@ -161,11 +161,57 @@ class ModelService:
             return None
         return value.strip() or None
 
-    def default_reasoning_effort(self) -> str | None:
+    def default_reasoning_effort(self, model_id: str | None = None) -> str | None:
         if self.settings is None:
             return None
+        per_model = (
+            self.settings.get_setting(f"model.reasoning_effort.{model_id}")
+            if model_id is not None
+            else None
+        )
+        if per_model in ("off", "low", "medium", "high"):
+            return per_model
         value = self.settings.get_setting("model.reasoning_effort")
         return value if value in ("off", "low", "medium", "high") else None
+
+    def default_temperature(self, model_id: str) -> float | None:
+        if self.settings is None:
+            return None
+        raw = self.settings.get_setting(f"model.temperature.{model_id}")
+        if raw is None or not raw.strip():
+            return None
+        try:
+            value = float(raw)
+        except ValueError as exc:
+            raise ModelError(f"invalid temperature for {model_id}: {raw!r}") from exc
+        if not 0.0 <= value <= 2.0:
+            raise ModelError(f"temperature for {model_id} must be between 0 and 2")
+        return value
+
+    def default_seed(self, model_id: str) -> int | None:
+        if self.settings is None:
+            return None
+        raw = self.settings.get_setting(f"model.seed.{model_id}")
+        if raw is None or not raw.strip():
+            return None
+        try:
+            return int(raw)
+        except ValueError as exc:
+            raise ModelError(f"invalid seed for {model_id}: {raw!r}") from exc
+
+    def default_max_output_tokens(self, model: ModelDefinition) -> int | None:
+        if self.settings is None:
+            return None
+        raw = self.settings.get_setting(f"model.max_output_tokens.{model.id}")
+        if raw is None or not raw.strip():
+            return None
+        try:
+            value = int(raw)
+        except ValueError as exc:
+            raise ModelError(f"invalid max output tokens for {model.id}: {raw!r}") from exc
+        if value < 1:
+            raise ModelError(f"max output tokens for {model.id} must be positive")
+        return min(value, model.max_output_tokens)
 
     def register_endpoint(
         self,
@@ -349,6 +395,9 @@ class ModelService:
         *,
         max_tokens: int | None = None,
         reasoning_effort: str | None = None,
+        temperature: float | None = None,
+        seed: int | None = None,
+        response_format: dict[str, Any] | None = None,
         approval_id: str | None = None,
         fallbacks: tuple[str, ...] = (),
         router: ModelRouter | None = None,
@@ -364,6 +413,9 @@ class ModelService:
             (Message(role="user", content=prompt),),
             max_tokens=max_tokens,
             reasoning_effort=reasoning_effort,
+            temperature=temperature,
+            seed=seed,
+            response_format=response_format,
             approval_id=approval_id,
             fallbacks=fallbacks,
             router=router,
@@ -382,7 +434,11 @@ class ModelService:
         images: tuple[ImagePart, ...] = (),
         max_tokens: int | None = None,
         reasoning_effort: str | None = None,
+        temperature: float | None = None,
+        seed: int | None = None,
+        response_format: dict[str, Any] | None = None,
         approval_id: str | None = None,
+        require_existing_approval: bool = False,
         fallbacks: tuple[str, ...] = (),
         router: ModelRouter | None = None,
         extra_payload: dict[str, Any] | None = None,
@@ -397,6 +453,7 @@ class ModelService:
         required_capabilities = frozenset(
             ({ModelCapability.TOOLS} if tools else set())
             | ({ModelCapability.VISION} if images else set())
+            | ({ModelCapability.STRUCTURED_OUTPUT} if response_format is not None else set())
         )
         try:
             decision = self.task_router.route(
@@ -432,8 +489,48 @@ class ModelService:
             raise
         model_id = decision.candidates[0]
         fallbacks = tuple(decision.candidates[1:])
+        candidates = [model_id, *fallbacks]
+        if response_format is not None:
+            for candidate_id in candidates:
+                provider_id, _ = parse_model_id(candidate_id)
+                candidate_provider = self.registry.get_provider(provider_id)
+                if candidate_provider.api_family is not ApiFamily.OPENAI_COMPATIBLE:
+                    unsupported = f"candidate {candidate_id} has no structured adapter"
+                    candidate_model = None
+                else:
+                    candidate_model, _ = self.registry.get_model(candidate_id)
+                    unsupported = (
+                        f"candidate {candidate_id} lacks verified structured output"
+                        if ModelCapability.STRUCTURED_OUTPUT
+                        not in candidate_model.capabilities
+                        else ""
+                    )
+                if unsupported:
+                    self.operations.repository.append_event(
+                        OperationEvent(
+                            operation_id=operation_id,
+                            event_type="model.route.rejected",
+                            payload={
+                                "task_kind": (
+                                    task_kind.value if task_kind is not None else None
+                                ),
+                                "reason": "structured-output-unsupported",
+                                "requested_candidates": [model_id, *fallbacks],
+                                "external_outcome": ExternalOutcome.NOT_ATTEMPTED.value,
+                            },
+                        )
+                    )
+                    raise ModelRoutingError(
+                        "structured-output-unsupported", unsupported
+                    )
         model, provider = self._resolve_model(model_id)
-        candidates = [model.id, *fallbacks]
+        configured_max_output = self.default_max_output_tokens(model)
+        if configured_max_output is not None:
+            max_tokens = (
+                min(max_tokens, configured_max_output)
+                if max_tokens is not None
+                else configured_max_output
+            )
         self.operations.repository.append_event(
             OperationEvent(
                 operation_id=operation_id,
@@ -446,14 +543,27 @@ class ModelService:
             check_model(model.id, provider.base_url, True)
         risk = RiskClass.R2 if self._any_remote(candidates) else RiskClass.R1
         self._check_budget(operation_id)
-        self._resolve_approval(operation_id, model, risk, approval_id)
+        self._resolve_approval(
+            operation_id,
+            model,
+            risk,
+            approval_id,
+            require_existing=require_existing_approval,
+        )
         request = ChatRequest(
             model_id=model.id,
             messages=messages,
             images=images,
             tools=tools,
             max_tokens=max_tokens,
-            reasoning_effort=reasoning_effort or self.default_reasoning_effort(),
+            temperature=(
+                temperature
+                if temperature is not None
+                else self.default_temperature(model.id)
+            ),
+            reasoning_effort=reasoning_effort or self.default_reasoning_effort(model.id),
+            seed=seed if seed is not None else self.default_seed(model.id),
+            response_format=response_format,
         )
 
         #: which credential each candidate ran on, for the bill (never the value)
@@ -479,6 +589,8 @@ class ModelService:
                         max_tokens=request.max_tokens,
                         temperature=request.temperature,
                         reasoning_effort=request.reasoning_effort,
+                        seed=request.seed,
+                        response_format=request.response_format,
                     ),
                     on_token=on_token,
                     should_stop=should_stop,
@@ -552,6 +664,10 @@ class ModelService:
             "prompt_tokens": response.usage.prompt_tokens,
             "completion_tokens": response.usage.completion_tokens,
             "latency_ms": response.latency_ms,
+            "temperature": request.temperature,
+            "reasoning_effort": request.reasoning_effort,
+            "max_tokens": request.max_tokens,
+            "seed": request.seed,
             # whose bill the call went on: operation, global, oauth, local, none
             "key_scope": key_scopes.get(response.model_id, KEY_SCOPE_NONE),
             # cached prompt tokens bill at a discount the provider does not
@@ -614,6 +730,11 @@ class ModelService:
             sum(len(message.model_dump_json().encode()) for message in request.messages)
             + sum(len(tool.model_dump_json().encode()) for tool in request.tools)
             + sum(len(image.model_dump_json().encode()) for image in request.images)
+            + (
+                len(json.dumps(request.response_format, sort_keys=True).encode())
+                if request.response_format is not None
+                else 0
+            )
         )
 
     @staticmethod
@@ -763,8 +884,22 @@ class ModelService:
         model: ModelDefinition,
         risk: RiskClass,
         approval_id: str | None,
+        *,
+        require_existing: bool = False,
     ) -> Approval:
         action = f"model.call {model.id}"
+        if approval_id is None and require_existing:
+            for approval in reversed(
+                self.kernel.kernel.list_approvals(
+                    operation_id, status=ApprovalStatus.APPROVED
+                )
+            ):
+                if approval.action == action:
+                    return approval
+            raise ApprovalRequiredError(
+                action,
+                f"planner requires an existing approved model call: {model.id}",
+            )
         if approval_id is None:
             approval = self.kernel.request_approval(
                 operation_id,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from statistics import median
 
@@ -185,6 +186,36 @@ class ActionScheduler:
             reasons=tuple(reasons),
             provenance_ids=tuple(dict.fromkeys(provenance))[:8],
         )
+
+    def rank_dispatch(
+        self,
+        operation_id: str,
+        candidates: Sequence[GraphNode],
+        *,
+        now: datetime | None = None,
+    ) -> tuple[GraphNode, ...]:
+        """Order existing ready intents only; never creates, claims or runs work."""
+        if not candidates:
+            return ()
+        self.operations.get(operation_id)
+        moment = now or datetime.now(UTC)
+        coverage = self.coverage.snapshot(operation_id)
+        by_intent = {
+            intent_id: item for item in coverage.items for intent_id in item.linked_intent_ids
+        }
+        all_runs = self.runs.list_runs(operation_id)
+        original = {node.id: index for index, node in enumerate(candidates)}
+        ranked = [
+            (node, self._rank_intent(node, by_intent.get(node.id), all_runs, moment))
+            for node in candidates
+        ]
+        ranked.sort(
+            key=lambda pair: (
+                -pair[1].score.total,
+                original[pair[0].id],
+            )
+        )
+        return tuple(node for node, _action in ranked)
 
     def legacy_choice(self, operation_id: str, task_id: str) -> str | None:
         nodes = [

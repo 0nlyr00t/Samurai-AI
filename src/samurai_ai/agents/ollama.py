@@ -148,6 +148,8 @@ def build_chat_payload(
         options["num_predict"] = request.max_tokens
     if request.temperature is not None:
         options["temperature"] = request.temperature
+    if request.seed is not None:
+        options["seed"] = request.seed
     if options:
         payload["options"] = options
     if request.reasoning_effort is not None:

@@ -143,12 +143,13 @@ class ToolRunRepository:
                 if cursor.rowcount != 1:
                     raise ToolRunConflictError(f"tool run {run.id} changed concurrently")
                 marked.append(run.id)
-            event = OperationEvent(
-                operation_id=operation_id,
-                event_type="tool.runs.reconciled",
-                payload={"actor": actor, "runs_marked_failed": marked},
-            )
-            self._append_event(connection, event)
+            if marked:
+                event = OperationEvent(
+                    operation_id=operation_id,
+                    event_type="tool.runs.reconciled",
+                    payload={"actor": actor, "runs_marked_failed": marked},
+                )
+                self._append_event(connection, event)
         return marked
 
     @staticmethod

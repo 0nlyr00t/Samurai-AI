@@ -106,6 +106,7 @@ class ChatRequest(BaseModel):
     max_tokens: int | None = None
     temperature: float | None = None
     reasoning_effort: str | None = None
+    seed: int | None = None
 
 
 class ChatResponse(BaseModel):

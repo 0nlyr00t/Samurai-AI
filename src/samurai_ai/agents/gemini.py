@@ -112,6 +112,8 @@ def build_generate_content_payload(request: ChatRequest) -> dict[str, Any]:
         generation_config["maxOutputTokens"] = request.max_tokens
     if request.temperature is not None:
         generation_config["temperature"] = request.temperature
+    if request.seed is not None:
+        raise ModelError("seed is not supported by the Gemini generateContent API")
     if generation_config:
         payload["generationConfig"] = generation_config
     if request.tools:

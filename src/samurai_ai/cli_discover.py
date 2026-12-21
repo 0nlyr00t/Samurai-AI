@@ -152,7 +152,9 @@ def _stage(
         return None
 
 
-def _discover(args: argparse.Namespace, execution: Any, operations: Any) -> int:
+def _discover(
+    args: argparse.Namespace, execution: Any, operations: Any, settings: Any | None = None
+) -> int:
     # the gateway name resolves inside docker but not on a public resolver, so
     # it is declared as an alias of the loopback it stands for
     loopback = any(_for_container(target) != target for target in args.targets)
@@ -162,12 +164,21 @@ def _discover(args: argparse.Namespace, execution: Any, operations: Any) -> int:
     except Exception as exc:  # noqa: BLE001 - pydantic reports the same class of error
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    if settings is not None:
+        exploration_mode, scheduler_mode = settings.resolve_new_operation_modes()
+    else:
+        from samurai_ai.domain.exploration import ExplorationMode
+        from samurai_ai.domain.scheduling import SchedulerMode
+
+        exploration_mode, scheduler_mode = ExplorationMode.LEGACY, SchedulerMode.SHADOW
     operation = operations.create(
         "discover " + " ".join(args.targets[:2]),
         OperationMode(args.mode),
         scope,
         offline=args.offline,
         objective="deterministic reconnaissance",
+        exploration_mode=exploration_mode,
+        scheduler_mode=scheduler_mode,
     )
     print(f"operation\t{operation.id}")
     if not sys.stdin.isatty() and not args.yes:
@@ -215,11 +226,14 @@ def _discover(args: argparse.Namespace, execution: Any, operations: Any) -> int:
 
 
 def handle_discover_command(
-    args: argparse.Namespace, execution: Any, operations: Any
+    args: argparse.Namespace,
+    execution: Any,
+    operations: Any,
+    settings: Any | None = None,
 ) -> int | None:
     if getattr(args, "command", None) != "discover":
         return None
-    return _discover(args, execution, operations)
+    return _discover(args, execution, operations, settings)
 
 
 __all__ = ["handle_discover_command", "register_discover_command"]

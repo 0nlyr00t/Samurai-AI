@@ -17,18 +17,31 @@ import json
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any, TypeVar
 
 from samurai_ai.agents.blackboard import Blackboard, make_note_event
 from samurai_ai.agents.budgets import BudgetExceededError
+from samurai_ai.agents.legacy_planner import (
+    LEGACY_MAX_BLACKBOARD_ITEMS,
+    plan_legacy_task,
+)
 from samurai_ai.agents.parser import (
     MAX_PARSE_RETRIES,
     corrective_prompt,
     parse_executor_output,
     parse_planner_output,
 )
+from samurai_ai.agents.provider import ChatRequest, ChatResponse
 from samurai_ai.agents.specializations import profile_for
+from samurai_ai.agents.verification_planner import (
+    VerificationPlanner,
+    VerificationProposalError,
+    VerificationRefusalError,
+)
 from samurai_ai.domain.agents import (
     AgentCommand,
     AgentDepthError,
@@ -55,21 +68,32 @@ from samurai_ai.domain.agents import (
     command_summary,
 )
 from samurai_ai.domain.ctf import ChallengeCategory
+from samurai_ai.domain.evidence import EvidenceKind, EvidenceResolutionError, run_is_proof
 from samurai_ai.domain.execution import (
     ApprovalRequiredError,
     FailureClass,
     SecretRedactor,
     ToolExecutionError,
     ToolNotFoundError,
+    ToolStateError,
     failure_feedback,
     redact_failure_detail,
 )
+from samurai_ai.domain.exploration import (
+    ExplorationMode,
+    IntentCheckpoint,
+    IntentClaim,
+    IntentContext,
+    IntentKind,
+    IntentLease,
+)
 from samurai_ai.domain.genes import GeneStatus
-from samurai_ai.domain.graph import GraphError
+from samurai_ai.domain.graph import GraphConflictError, GraphError, NodeKind, NodeState
 from samurai_ai.domain.impact import ImpactError
 from samurai_ai.domain.kernel import (
     ArtifactError,
     FindingSeverity,
+    FindingStatus,
     KernelError,
     TaskStatus,
 )
@@ -77,6 +101,7 @@ from samurai_ai.domain.models import (
     CapabilityError,
     ModelCapability,
     ModelError,
+    ModelRoutingError,
     ModelTaskKind,
 )
 from samurai_ai.domain.observations import ObservationQuery
@@ -85,6 +110,12 @@ from samurai_ai.domain.permission import command_signature
 from samurai_ai.domain.retrieval import RetrievalQuery
 from samurai_ai.domain.scheduling import ScheduledJob, resource_key, semantic_action
 from samurai_ai.domain.swarm import AgentSpecialization
+from samurai_ai.domain.traffic import TrafficError
+from samurai_ai.domain.verification import (
+    VerificationProposal,
+    VerificationResult,
+    VerificationVerdict,
+)
 from samurai_ai.execution import CircuitBreakerOpenError
 from samurai_ai.execution.native import MissingBinaryError
 from samurai_ai.services.action_scheduler import ActionBudgetExceeded
@@ -105,6 +136,7 @@ from samurai_ai.services.questions import (
 )
 from samurai_ai.services.skillgraph import SkillGraphService
 from samurai_ai.services.skills import SkillService
+from samurai_ai.services.verification import VerificationService
 from samurai_ai.services.work import WorkApplicationService
 from samurai_ai.storage.agents import AgentRunRepository, RunCheckpointRepository
 from samurai_ai.storage.goals import GoalRepository
@@ -199,7 +231,7 @@ def is_context_overflow(text: str) -> bool:
     return any(marker in low for marker in _OVERFLOW_MARKERS)
 
 
-_MAX_BLACKBOARD_ITEMS = 20
+_MAX_BLACKBOARD_ITEMS = LEGACY_MAX_BLACKBOARD_ITEMS
 #: blackboard items kept at each context-recovery level (0 = normal)
 _CONTEXT_LEVELS = {0: _MAX_BLACKBOARD_ITEMS, 1: 6, 2: 2}
 MAX_CONTEXT_RETRIES = 2
@@ -211,11 +243,6 @@ _CLOSE_OUT_STEP = (
     'otherwise fail with the reason ({"type":"fail","reason":...}). No tool runs.'
 )
 
-_PLANNER_INSTRUCTION = (
-    "You are the planner of a governed security operation. Decompose the "
-    "task into at most 4 concrete steps. Respond with exactly one JSON "
-    'object: {"steps": ["step one", "step two"]}. No prose.'
-)
 _EXECUTOR_INSTRUCTION = (
     "You are the executor of a governed security operation. Prefer the dedicated "
     "adapters (recon.*, scan.*, fuzz.*, research.*) over shell.exec: they carry the "
@@ -269,6 +296,52 @@ _EXECUTOR_INSTRUCTION = (
     "independent read-only recon for one step in a single batched command rather "
     "than one tiny call per round."
 )
+
+
+_INTENT_EXECUTOR_INSTRUCTION = (
+    "You are the fenced executor of exactly one claimed exploration intent. "
+    "Use the supplied next_test, stop_condition, lineage, prerequisites, checkpoint "
+    "and completed work; choose the next action from current evidence rather than "
+    "resuming a fixed plan. Test 2-3 genuinely different mechanisms rather than "
+    "variations of one probe, deepen the direction when new confirmed facts arrive, "
+    "and keep the checkpoint and facts current immediately after each observed "
+    "result. Attempt to falsify the hypothesis before proposing a finding; a "
+    "negative is valid only in the exact observation_scope, and budget exhaustion "
+    "is not a negative. Near the budget or time limit, wrap up with the evidence "
+    "already recorded instead of opening new directions. Emit exactly one JSON "
+    "object: {\"commands\": [...]}. "
+    "Allowed commands: request_tool_run, request_tool_provision (only after a typed "
+    "missing-binary refusal), note, ask_operator, record_fact, close_intent, "
+    "propose_finding, propose_hypothesis, record_impact and fail. record_fact and "
+    "close_intent must name the claimed intent only. A negative record_fact must "
+    "include observation_scope exactly matching the claimed intent. close_intent "
+    "as done only after confirmed evidence; otherwise use blocked/exhausted with "
+    "a reason. Never emit open_intent, test_intent, complete_task or "
+    "validate_finding. UNKNOWN and TIMEOUT tool runs are unobserved: never repeat "
+    "a mutating request with identical parameters. No prose."
+)
+
+
+@dataclass
+class _IntentWorker:
+    claim: IntentClaim
+    lease: IntentLease
+    checkpoint: IntentCheckpoint | None
+    completed_work: list[str] = field(default_factory=list)
+    turns: int = 0
+
+    @classmethod
+    def from_claim(cls, claim: IntentClaim) -> _IntentWorker:
+        return cls(
+            claim=claim,
+            lease=claim.lease,
+            checkpoint=claim.checkpoint,
+            completed_work=list(claim.checkpoint.completed_work if claim.checkpoint else ()),
+        )
+
+    @property
+    def intent_id(self) -> str:
+        return self.lease.intent_id
 
 
 def _repeat_block(notes: list[str]) -> str:
@@ -422,6 +495,14 @@ class AgentOrchestrator:
             self._completion = policy
         return policy
 
+    @property
+    def verification(self) -> VerificationService:
+        service: VerificationService | None = self.__dict__.get("_verification")
+        if service is None:
+            service = VerificationService(self.operations, self.execution)
+            self._verification = service
+        return service
+
     def get_run(self, run_id: str) -> AgentRun:
         run = self.runs.get(run_id)
         if run is None:
@@ -521,7 +602,8 @@ class AgentOrchestrator:
         if on_start is not None:
             on_start(run)
         try:
-            steps = self._plan(
+            steps = plan_legacy_task(
+                self,
                 operation_id,
                 run,
                 task.title,
@@ -561,6 +643,794 @@ class AgentOrchestrator:
             self._settle_run(operation_id, run, len(steps), workspace, learned_skill_ids)
         return self.get_run(run.id)
 
+    def run_intent(
+        self,
+        claim: IntentClaim,
+        candidates: list[str],
+        *,
+        max_steps: int = DEFAULT_MAX_STEPS,
+        max_wall_seconds: float | None = DEFAULT_MAX_WALL_SECONDS,
+        parent_run_id: str | None = None,
+        max_depth: int = DEFAULT_MAX_DEPTH,
+        depth_budget_divisor: int = 3,
+        approval_id: str | None = None,
+        created_by: str = "operator",
+        stop_event: threading.Event | None = None,
+        read_only_only: bool = False,
+        approval_resolver: Callable[[str], bool] | None = None,
+        on_start: Callable[[AgentRun], None] | None = None,
+        specialization: AgentSpecialization = AgentSpecialization.GENERAL,
+        swarm_id: str | None = None,
+        workspace: str | None = None,
+        skill_names: Sequence[str] = (),
+        lease_seconds: int = 60,
+    ) -> AgentRun:
+        """Execute one claimed intent without planning or completing its task.
+
+        Every invocation is a new attempt worker. Durable intent checkpoints,
+        rather than the legacy fixed-step run checkpoints, are the only resume
+        mechanism. A stale lease is a worker-fatal fencing error, never model
+        feedback.
+        """
+        del depth_budget_divisor  # children keep the legacy run_task depth contract
+        if not candidates:
+            raise AgentError("agent run requires at least one model candidate")
+        if not 1 <= lease_seconds <= 3600:
+            raise AgentError("lease_seconds must be between 1 and 3600")
+        worker = _IntentWorker.from_claim(claim)
+        # The persisted claim is authoritative even for direct callers that
+        # omit the scheduler's redundant read_only_only argument.
+        read_only_only = read_only_only or claim.node.payload.get("read_only") is True
+        operation_id = worker.lease.operation_id
+        task = self._validate_intent_claim(claim)
+        task_id = task.id
+
+        depth = 0
+        if parent_run_id is not None:
+            parent = self.get_run(parent_run_id)
+            depth = parent.depth + 1
+            if depth > max_depth:
+                raise AgentDepthError(
+                    f"subagent depth {depth} exceeds max_depth {max_depth} "
+                    f"(parent run {parent_run_id})"
+                )
+        model, _ = self.models.resolve_model(candidates[0])
+        if not (model.capabilities & {ModelCapability.STRUCTURED_OUTPUT, ModelCapability.TOOLS}):
+            raise CapabilityError(model.id, ("structured-output", ModelCapability.TOOLS.value))
+        extra_context, memory_entry_ids, skill_ids, learned_skill_ids = self._resolve_context(
+            workspace,
+            skill_names,
+            str(claim.node.payload.get("next_test") or task.title),
+        )
+
+        if task.status is TaskStatus.PENDING:
+            self._assert_intent_lease(worker.lease)
+            self.kernel.start_task(operation_id, task_id)
+        elif task.status is not TaskStatus.IN_PROGRESS:
+            if claim.node.payload.get("kind") == IntentKind.VERIFICATION.value:
+                self.work.close_intent(
+                    worker.intent_id,
+                    "blocked",
+                    f"task {task_id} is {task.status.value}",
+                    lease=worker.lease,
+                )
+            raise AgentPlanError(f"task {task_id} cannot run from status {task.status.value}")
+
+        run = AgentRun(
+            operation_id=operation_id,
+            task_id=task_id,
+            parent_run_id=parent_run_id,
+            depth=depth,
+            swarm_id=swarm_id,
+            specialization=specialization,
+            workspace=workspace,
+            skills=tuple(skill_names),
+            model_route=tuple(candidates),
+            created_by=created_by,
+        )
+        persisted = False
+        model_approvals: dict[str, str] = {}
+        try:
+            self._assert_intent_lease(worker.lease)
+            self.runs.add(run)
+            persisted = True
+            self._append_intent_event(
+                worker,
+                "agent.run.start",
+                {
+                    "run_id": run.id,
+                    "task_id": task_id,
+                    "candidates": list(candidates),
+                    "depth": depth,
+                    "specialization": specialization.value,
+                    "swarm_id": swarm_id,
+                    "workspace": workspace,
+                    "skills": list(skill_names),
+                    "memory_entry_ids": list(memory_entry_ids),
+                    "skill_ids": list(skill_ids),
+                    "learned_skill_ids": list(learned_skill_ids),
+                },
+            )
+            if on_start is not None:
+                on_start(run)
+            self._save_intent_checkpoint(
+                worker,
+                self._intent_checkpoint_text(
+                    worker,
+                    f"claimed; next_test={claim.node.payload.get('next_test', '')}",
+                ),
+            )
+            if str(claim.node.payload.get("kind") or "") == IntentKind.VERIFICATION.value:
+                reason = self._execute_verification_intent(
+                    worker,
+                    run,
+                    approval_id,
+                    approval_resolver=approval_resolver,
+                    stop_event=stop_event,
+                    model_approvals=model_approvals,
+                    lease_seconds=lease_seconds,
+                    max_wall_seconds=max_wall_seconds,
+                )
+            else:
+                reason = self._execute_intent_steps(
+                    worker,
+                    run,
+                    approval_id,
+                    extra_context,
+                    max_steps=max_steps,
+                    max_wall_seconds=max_wall_seconds,
+                    stop_event=stop_event,
+                    read_only_only=read_only_only,
+                    approval_resolver=approval_resolver,
+                    model_approvals=model_approvals,
+                    lease_seconds=lease_seconds,
+                )
+            current = self.work.graph.get(worker.intent_id)
+            if current.state is NodeState.DONE:
+                # Intent success is deliberately not task/goal success and does
+                # not feed legacy skill extraction or graph-outcome learning.
+                self._finish_intent_run(
+                    run,
+                    worker,
+                    AgentRunStatus.COMPLETED,
+                    f"intent {worker.intent_id} done",
+                )
+            else:
+                reason = reason or (
+                    f"intent {worker.intent_id} is {current.state.value}, not done"
+                )
+                if current.state is NodeState.RUNNING:
+                    self._save_intent_checkpoint(
+                        worker,
+                        self._intent_checkpoint_text(worker, reason),
+                    )
+                self._finish_intent_run(run, worker, AgentRunStatus.FAILED, reason)
+        except BudgetExceededError as exc:
+            if not persisted:
+                raise
+            self._finish_intent_after_error(
+                run, worker, AgentRunStatus.BUDGET_EXCEEDED, str(exc)
+            )
+            return self.get_run(run.id)
+        except GraphConflictError as exc:
+            if persisted:
+                self._finish_intent_run(
+                    run,
+                    worker,
+                    AgentRunStatus.FAILED,
+                    f"intent lease fencing failed: {exc}",
+                )
+            raise
+        except ApprovalRequiredError as exc:
+            if persisted:
+                self._finish_intent_after_error(
+                    run,
+                    worker,
+                    AgentRunStatus.FAILED,
+                    f"approval-required:{exc.approval_id}",
+                )
+            raise
+        except (AgentOutputError, AgentError) as exc:
+            if not persisted:
+                raise
+            self._finish_intent_after_error(run, worker, AgentRunStatus.FAILED, str(exc))
+            return self.get_run(run.id)
+        except ModelError as exc:
+            if not persisted:
+                raise
+            reason = f"provider-error:{exc}"
+            self._finish_intent_after_error(run, worker, AgentRunStatus.FAILED, reason)
+            return self.get_run(run.id)
+        except Exception as exc:
+            # Includes non-GraphError heartbeat failures and host/adapter contract
+            # violations. They are fatal to this worker and must not be converted
+            # into corrective model feedback.
+            if persisted:
+                self._finish_intent_after_error(run, worker, AgentRunStatus.FAILED, str(exc))
+            raise
+        return self.get_run(run.id)
+
+    def _validate_intent_claim(self, claim: IntentClaim) -> Any:
+        lease = claim.lease
+        node = claim.node
+        if (
+            node.kind is not NodeKind.INTENT
+            or node.id != lease.intent_id
+            or node.operation_id != lease.operation_id
+        ):
+            raise GraphConflictError("claim node and lease do not identify the same intent")
+        writer = self.operations.exploration_writer(lease.operation_id)
+        if (
+            writer.exploration_mode is not ExplorationMode.ENGINE
+            or writer.writer_epoch != lease.writer_epoch
+        ):
+            raise GraphConflictError("claim does not belong to the current ENGINE writer")
+        persisted = self.work.graph.get(lease.intent_id)
+        if (
+            persisted.kind is not NodeKind.INTENT
+            or persisted.task_id != node.task_id
+            or persisted.operation_id != lease.operation_id
+            or persisted.payload.get("writer_epoch") != lease.writer_epoch
+            or node.payload.get("writer_epoch") != lease.writer_epoch
+        ):
+            raise GraphConflictError("claimed intent writer, epoch or task is stale")
+        self._assert_intent_lease(lease)
+        plan = self.kernel.get_current_plan(lease.operation_id)
+        if plan is None:
+            raise AgentPlanError(f"operation {lease.operation_id} has no current plan")
+        task = plan.task_by_id(node.task_id)
+        if task is None:
+            raise AgentPlanError(f"unknown task {node.task_id} in plan {plan.id}")
+        return task
+
+    def _execute_intent_steps(
+        self,
+        worker: _IntentWorker,
+        run: AgentRun,
+        approval_id: str | None,
+        extra_context: str,
+        *,
+        max_steps: int,
+        max_wall_seconds: float | None,
+        stop_event: threading.Event | None,
+        read_only_only: bool,
+        approval_resolver: Callable[[str], bool] | None,
+        model_approvals: dict[str, str],
+        lease_seconds: int,
+    ) -> str | None:
+        deadline_at = None if max_wall_seconds is None else time.monotonic() + max_wall_seconds
+        consecutive_rejects = 0
+        repeat_counts: dict[str, int] = {}
+        repeat_notes: list[str] = []
+        rejection_notes = ""
+        for turn in range(max_steps):
+            if stop_event is not None and stop_event.is_set():
+                return "cancelled by the operator"
+            if deadline_at is not None and time.monotonic() > deadline_at:
+                return "wall deadline reached"
+            current = self.work.graph.get(worker.intent_id)
+            if current.state is not NodeState.RUNNING:
+                return None
+            context = self.work.graph.get_intent_context(
+                worker.intent_id, continuation_limit=64
+            )
+            notes = extra_context
+            if repeat_notes:
+                notes = _repeat_block(repeat_notes) + notes
+                repeat_notes.clear()
+            with self._intent_heartbeat(worker, lease_seconds):
+                commands = self._execute_intent_prompt(
+                    worker,
+                    run,
+                    context,
+                    turn,
+                    approval_id,
+                    notes,
+                    approval_resolver=approval_resolver,
+                    model_approvals=model_approvals,
+                    stop_event=stop_event,
+                    rejection_notes=rejection_notes,
+                )
+            worker.turns += 1
+            rejects: list[str] = []
+            applied = 0
+            for command in commands:
+                if stop_event is not None and stop_event.is_set():
+                    return "cancelled by the operator"
+                self._note_repeat(
+                    run,
+                    command,
+                    repeat_counts,
+                    repeat_notes,
+                    intent_id=worker.intent_id,
+                    lease=worker.lease,
+                )
+                with self._intent_heartbeat(worker, lease_seconds):
+                    reason = self._apply_intent_command(
+                        worker,
+                        run,
+                        command,
+                        read_only_only=read_only_only,
+                        approval_resolver=approval_resolver,
+                        stop_event=stop_event,
+                    )
+                if reason is not None:
+                    rejects.append(reason)
+                    if not (
+                        approval_resolver is not None and reason.startswith("approval-required")
+                    ):
+                        consecutive_rejects += 1
+                    if consecutive_rejects > MAX_CONSECUTIVE_REJECTS:
+                        raise AgentError(
+                            "too many consecutive rejected commands "
+                            f"(>{MAX_CONSECUTIVE_REJECTS})"
+                        )
+                    continue
+                consecutive_rejects = 0
+                applied += 1
+                if self.work.graph.get(worker.intent_id).state is not NodeState.RUNNING:
+                    # A terminal CAS invalidates the lease, so no post-close
+                    # checkpoint is possible (and none is needed for resume).
+                    return None
+                self._remember_intent_work(worker, command)
+                self._save_intent_checkpoint(
+                    worker,
+                    self._intent_checkpoint_text(
+                        worker, f"turn {turn + 1}: applied {command.type}"
+                    ),
+                )
+            rejection_notes = (
+                _rejection_block(
+                    rejects,
+                    ", ".join(self.operations.get(run.operation_id).scope.includes),
+                )
+                if rejects
+                else ""
+            )
+            if not applied and self.work.graph.get(worker.intent_id).state is NodeState.RUNNING:
+                self._save_intent_checkpoint(
+                    worker,
+                    self._intent_checkpoint_text(
+                        worker, f"turn {turn + 1}: no durable command; {rejection_notes}"
+                    ),
+                )
+        return f"intent executor exhausted max_steps={max_steps} before completion"
+
+    def _execute_verification_intent(
+        self,
+        worker: _IntentWorker,
+        run: AgentRun,
+        approval_id: str | None,
+        *,
+        approval_resolver: Callable[[str], bool] | None,
+        stop_event: threading.Event | None,
+        model_approvals: dict[str, str],
+        lease_seconds: int,
+        max_wall_seconds: float | None,
+    ) -> str | None:
+        """Execute one system verification intent in its own run.
+
+        The planning model is consulted for a plan grounded in saved refs; the
+        verdict itself comes only from governed replay and the existing strict
+        validation/false-positive paths. This worker never closes the task.
+        """
+        operation_id = run.operation_id
+        intent = self.work.graph.get(worker.intent_id)
+        finding_id = str(intent.payload.get("finding_id") or "")
+        finding = self.kernel.kernel.get_finding(finding_id)
+        if finding is None or finding.operation_id != operation_id:
+            return self._block_verification_intent(
+                worker, run, f"verification finding {finding_id} is missing or foreign"
+            )
+        if stop_event is not None and stop_event.is_set():
+            return "cancelled by the operator"
+        deadline = (
+            None if max_wall_seconds is None else time.monotonic() + max_wall_seconds
+        )
+        try:
+            evidence = self.verification.evidence(operation_id, finding_id)
+        except (EvidenceResolutionError, KernelError, ArtifactError) as exc:
+            return self._block_verification_intent(
+                worker, run, f"verification evidence unavailable: {exc}"
+            )
+        planner = VerificationPlanner(
+            self._verification_complete(
+                worker,
+                run,
+                approval_id,
+                approval_resolver=approval_resolver,
+                stop_event=stop_event,
+                model_approvals=model_approvals,
+            )
+        )
+        proposal: VerificationProposal | None = None
+        proposal_error = ""
+        with self._intent_heartbeat(worker, lease_seconds):
+            try:
+                proposal = planner.propose(evidence)
+            except (VerificationRefusalError, VerificationProposalError) as exc:
+                proposal_error = str(exc)
+            except (CapabilityError, ModelRoutingError) as exc:
+                proposal_error = f"verification route unavailable: {exc}"
+        if stop_event is not None and stop_event.is_set():
+            return "cancelled by the operator"
+        if proposal is None:
+            return self._block_verification_intent(
+                worker, run, f"verification proposal: {proposal_error}"
+            )
+        if not proposal.verifiable or proposal.plan is None:
+            return self._block_verification_intent(
+                worker, run, f"verification blocked: {proposal.reason}"
+            )
+        if deadline is not None and time.monotonic() > deadline:
+            return "wall deadline reached"
+        plan = proposal.plan
+        result: VerificationResult | None = None
+        verify_error = ""
+        with self._intent_heartbeat(worker, lease_seconds):
+            try:
+                result = self.verification.verify(
+                    operation_id,
+                    plan,
+                    task_id=run.task_id,
+                    intent_id=worker.intent_id,
+                    approval_resolver=approval_resolver,
+                )
+            except ApprovalRequiredError as exc:
+                verify_error = f"verification approval required: {exc.approval_id}"
+            except ToolExecutionError as exc:
+                verify_error = failure_feedback(exc, self.redactor)
+        if stop_event is not None and stop_event.is_set():
+            return "cancelled by the operator"
+        if result is None:
+            return self._block_verification_intent(worker, run, verify_error)
+        self._append_intent_event(
+            worker,
+            "agent.step",
+            {
+                "run_id": run.id,
+                "step": "verification-verdict",
+                "finding_id": finding_id,
+                "verdict": result.verdict.value,
+                "verification_run_id": result.verification_run_id(),
+                "reason": result.reason[:500],
+            },
+        )
+        if result.verdict in (
+            VerificationVerdict.REPRODUCED,
+            VerificationVerdict.REFUTED,
+        ):
+            try:
+                with self._intent_heartbeat(worker, lease_seconds):
+                    self._apply_verification_verdict(worker, run, finding, result)
+            except GraphConflictError:
+                raise
+            except (
+                KernelError,
+                ArtifactError,
+                EvidenceResolutionError,
+                GraphError,
+                TrafficError,
+            ) as exc:
+                return self._block_verification_intent(
+                    worker, run, f"verification apply failed: {exc}"
+                )
+            self._record_verification_learning(run)
+            return None
+        return self._block_verification_intent(
+            worker, run, f"verification {result.verdict.value}: {result.reason}"
+        )
+
+    def _apply_verification_verdict(
+        self,
+        worker: _IntentWorker,
+        run: AgentRun,
+        finding: Any,
+        result: VerificationResult,
+    ) -> None:
+        operation_id = run.operation_id
+        if finding.status in (FindingStatus.CANDIDATE, FindingStatus.VALIDATING):
+            self.verification.apply(
+                operation_id,
+                finding.id,
+                result,
+                note=f"intent:{worker.intent_id}",
+            )
+        self._assert_intent_lease(worker.lease)
+        run_ids = tuple(
+            dict.fromkeys(
+                item
+                for item in (
+                    *(obs.run_id for obs in result.observations if obs.run_id),
+                    result.verification_run_id(),
+                )
+                if item
+            )
+        )[:8]
+        artifact_ids = tuple(
+            dict.fromkeys(
+                ref.id
+                for ref in result.evidence_refs
+                if ref.kind is EvidenceKind.ARTIFACT
+            )
+        )[:8]
+        summary = (
+            f"Independent verification {result.verdict.value} for finding "
+            f"{finding.id}: {result.reason}"
+        )[:2000]
+        self.work.record_fact(
+            worker.intent_id,
+            summary,
+            artifact_ids=artifact_ids,
+            run_ids=run_ids,
+            lease=worker.lease,
+        )
+        self._assert_intent_lease(worker.lease)
+        self.work.close_intent(worker.intent_id, "done", reason="", lease=worker.lease)
+
+    def _block_verification_intent(
+        self, worker: _IntentWorker, run: AgentRun, reason: str
+    ) -> str:
+        text = " ".join(reason.split())[:500] or "verification blocked"
+        self._append_intent_event(
+            worker,
+            "agent.step",
+            {
+                "run_id": run.id,
+                "step": "verification-blocked",
+                "reason": text,
+            },
+        )
+        self._assert_intent_lease(worker.lease)
+        self.work.close_intent(worker.intent_id, "blocked", text, lease=worker.lease)
+        return text
+
+    def _record_verification_learning(self, run: AgentRun) -> None:
+        if run.workspace is not None and self.learned_skills is not None:
+            try:
+                self.learned_skills.record_finding_outcomes(
+                    run.operation_id, run.workspace
+                )
+            except Exception:  # noqa: BLE001 - learning never changes the verdict
+                pass
+        self._record_graph_outcome(run)
+
+    def _verification_complete(
+        self,
+        worker: _IntentWorker,
+        run: AgentRun,
+        approval_id: str | None,
+        *,
+        approval_resolver: Callable[[str], bool] | None,
+        stop_event: threading.Event | None,
+        model_approvals: dict[str, str],
+    ) -> Callable[[ChatRequest], ChatResponse]:
+        def complete(request: ChatRequest) -> ChatResponse:
+            current_approval = approval_id or model_approvals.get("id")
+            while True:
+                if stop_event is not None and stop_event.is_set():
+                    raise AgentError("cancelled by the operator")
+                self._assert_intent_lease(worker.lease)
+                try:
+                    return self.models.chat(
+                        run.operation_id,
+                        run.model_route[0],
+                        request.messages,
+                        max_tokens=request.max_tokens,
+                        temperature=request.temperature,
+                        response_format=request.response_format,
+                        approval_id=current_approval,
+                        fallbacks=tuple(run.model_route[1:]),
+                        task_kind=ModelTaskKind.VERIFICATION,
+                        extra_payload={
+                            "agent_run_id": run.id,
+                            "intent_id": worker.intent_id,
+                            "verification": True,
+                        },
+                    )
+                except ApprovalRequiredError as exc:
+                    if approval_resolver is None:
+                        raise
+                    if not approval_resolver(exc.approval_id):
+                        raise AgentError(
+                            f"operator denied approval {exc.approval_id} for verification"
+                        ) from exc
+                    self._assert_intent_lease(worker.lease)
+                    self.kernel.approve(exc.approval_id, decided_by="subagent")
+                    current_approval = exc.approval_id
+                    model_approvals["id"] = current_approval
+                except ToolStateError as exc:
+                    # A rules-routed independent model has a different approval
+                    # action; retry once without binding the primary approval.
+                    if current_approval is not None and "action" in str(exc):
+                        current_approval = None
+                        continue
+                    raise
+
+        return complete
+
+    def _execute_intent_prompt(
+        self,
+        worker: _IntentWorker,
+        run: AgentRun,
+        context: IntentContext,
+        turn: int,
+        approval_id: str | None,
+        extra_context: str,
+        *,
+        approval_resolver: Callable[[str], bool] | None,
+        model_approvals: dict[str, str],
+        stop_event: threading.Event | None,
+        rejection_notes: str,
+    ) -> tuple[AgentCommand, ...]:
+        def build(level: int) -> str:
+            core = self.execution.context.core(run.operation_id, run.task_id)
+            tools = self._tools_excerpt(
+                run.operation_id, run, discovery_only=level >= 2
+            )
+            observations = self._observation_excerpt(
+                run.operation_id,
+                run,
+                str(context.intent.payload.get("next_test") or context.intent.text()),
+                _CONTEXT_LEVELS.get(level, 2),
+                intent_id=worker.intent_id,
+            )
+            blackboard = Blackboard.from_events(self.operations.events(run.operation_id))
+            visible = self._blackboard_excerpt(
+                blackboard, run.id, _CONTEXT_LEVELS.get(level, 2)
+            )
+            prompt = (
+                f"{_INTENT_EXECUTOR_INSTRUCTION}{profile_for(run.specialization).executor_focus}\n"
+                f"{core.content}\n{tools}\n{self._scope_notice(run.operation_id)}"
+                f"{self._render_intent_context(context, worker, level)}\n"
+                f"{rejection_notes}"
+                f"Blackboard:\n{visible or '(empty)'}\n"
+                f"Observations:\n{observations or '(empty)'}"
+            )
+            if extra_context:
+                prompt += f"\n\n{extra_context}"
+            if level:
+                prompt += f"\n\n[context trimmed to fit the window: level {level}]"
+            return prompt
+
+        commands = self._call_model(
+            run.operation_id,
+            run,
+            build(0),
+            parse_executor_output,
+            approval_id,
+            approval_resolver=approval_resolver,
+            model_approvals=model_approvals,
+            stop_event=stop_event,
+            rebuild=build,
+            intent_id=worker.intent_id,
+            intent_lease=worker.lease,
+        )
+        _ensure_complete_tool_calls(commands, self._stop_reasons.get(run.id, ""))
+        next_test = str(context.intent.payload.get("next_test") or context.intent.text())
+        self._append_intent_event(
+            worker,
+            "agent.step",
+            {
+                "run_id": run.id,
+                "step": turn,
+                "title": next_test,
+                "commands": [command_summary(command) for command in commands],
+            },
+        )
+        return commands
+
+    def _render_intent_context(
+        self, context: IntentContext, worker: _IntentWorker, level: int
+    ) -> str:
+        limit = _CONTEXT_LEVELS.get(level, 2)
+
+        def nodes(items: Sequence[Any], *, max_items: int | None = None) -> str:
+            if not items:
+                return "(none)"
+            values = list(items)
+            if max_items is not None:
+                values = values[:max_items]
+            return "\n".join(
+                f"- {item.id} [{item.state.value}] {item.text() or item.text('summary')}"
+                for item in values
+            )
+
+        payload = context.intent.payload
+        checkpoint = context.checkpoint or worker.checkpoint
+        completed = checkpoint.completed_work if checkpoint else tuple(worker.completed_work)
+        continuation_limit = None if level == 0 else limit
+        return (
+            f"Claimed intent: {context.intent.id}; attempt {worker.lease.attempt}; "
+            f"writer_epoch {worker.lease.writer_epoch}\n"
+            f"Title: {context.intent.text()}\n"
+            f"next_test: {payload.get('next_test', '')}\n"
+            f"stop_condition: {payload.get('stop_condition', '')}\n"
+            f"observation_scope: {json.dumps(payload.get('observation_scope'), sort_keys=True)}\n"
+            f"Parent facts:\n{nodes(context.parent_facts)}\n"
+            f"Prerequisites:\n{nodes(context.prerequisites)}\n"
+            f"Facts:\n{nodes(context.facts.items, max_items=limit)}\n"
+            f"Findings:\n{nodes(context.findings.items, max_items=limit)}\n"
+            f"Continuations:\n{nodes(context.continuations.items, max_items=continuation_limit)}\n"
+            f"Checkpoint: {checkpoint.checkpoint if checkpoint else '(none)'}\n"
+            f"Completed work: {json.dumps(list(completed), ensure_ascii=False)}\n"
+            f"Already-run ToolRun ids: {json.dumps(list(context.already_run))}"
+        )
+
+    @staticmethod
+    def _intent_checkpoint_text(worker: _IntentWorker, detail: str) -> str:
+        text = f"attempt={worker.lease.attempt}; turn={worker.turns}; {detail.strip()}"
+        return text[:4000] if text.strip() else "intent worker checkpoint"
+
+    def _save_intent_checkpoint(
+        self, worker: _IntentWorker, checkpoint: str
+    ) -> IntentCheckpoint:
+        expected_version = worker.checkpoint.version if worker.checkpoint is not None else 0
+        worker.checkpoint = self.work.graph.save_intent_checkpoint(
+            worker.lease,
+            checkpoint=checkpoint,
+            completed_work=tuple(worker.completed_work),
+            expected_version=expected_version,
+        )
+        return worker.checkpoint
+
+    def _checkpoint_intent_failure(self, worker: _IntentWorker, reason: str) -> None:
+        if self.work.graph.get(worker.intent_id).state is NodeState.RUNNING:
+            self._save_intent_checkpoint(
+                worker, self._intent_checkpoint_text(worker, f"worker stopped: {reason}")
+            )
+
+    def _finish_intent_after_error(
+        self,
+        run: AgentRun,
+        worker: _IntentWorker,
+        status: AgentRunStatus,
+        reason: str,
+    ) -> None:
+        try:
+            self._checkpoint_intent_failure(worker, reason)
+        except GraphConflictError as fence_error:
+            self._finish_intent_run(
+                run,
+                worker,
+                AgentRunStatus.FAILED,
+                f"intent lease fencing failed: {fence_error}",
+            )
+            raise
+        self._finish_intent_run(run, worker, status, reason)
+
+    def _remember_intent_work(self, worker: _IntentWorker, command: AgentCommand) -> None:
+        summary = json.dumps(command_summary(command), ensure_ascii=False, sort_keys=True)
+        summary = self.redactor.redact(summary).text
+        label = f"{command.type}: {summary}"[:200].strip()
+        if label:
+            worker.completed_work.append(label)
+            del worker.completed_work[:-64]
+
+    def _finish_intent_run(
+        self,
+        run: AgentRun,
+        worker: _IntentWorker,
+        status: AgentRunStatus,
+        reason: str,
+    ) -> None:
+        # AgentRun settlement is local worker bookkeeping. In particular, a
+        # stale lease must still leave a FAILED run instead of an immortal one.
+        if run.status is AgentRunStatus.RUNNING:
+            run.finish(status)
+            self.runs.finish(run)
+        self._append(
+            run.operation_id,
+            "agent.run.finish",
+            {
+                "run_id": run.id,
+                "intent_id": worker.intent_id,
+                "status": status.value,
+                "reason": reason,
+                "steps": worker.turns,
+            },
+        )
+
     def _settle_run(
         self,
         operation_id: str,
@@ -579,7 +1449,6 @@ class AgentOrchestrator:
         """
         status = self._task_status(operation_id, run.task_id)
         if status is TaskStatus.DONE:
-            self._record_graph_outcome(run)
             run.finish(AgentRunStatus.COMPLETED)
             self.runs.finish(run)
             self._append(
@@ -587,6 +1456,7 @@ class AgentOrchestrator:
                 "agent.run.finish",
                 {"run_id": run.id, "status": run.status.value, "steps": steps},
             )
+            self._record_graph_outcome(run)
             self._learn_from_run(operation_id, run, workspace, learned_skill_ids)
             return
         reached = status.value if status is not None else "missing"
@@ -598,47 +1468,11 @@ class AgentOrchestrator:
         self._finish_failed(run, AgentRunStatus.FAILED, reason)
 
     def _record_graph_outcome(self, run: AgentRun) -> None:
-        """Attribute the persisted run verdict to the graph-injected skills."""
+        """Attribute only independently verified finding verdicts to graph skills."""
         if self.skill_graph is None or self.learned_skills is None or run.workspace is None:
             return
         try:
-            events = self.operations.events(run.operation_id)
-            start = next(
-                (
-                    event
-                    for event in events
-                    if event.event_type == "agent.run.start"
-                    and event.payload.get("run_id") == run.id
-                ),
-                None,
-            )
-            if start is None:
-                return
-            skill_ids = tuple(str(item) for item in start.payload.get("learned_skill_ids", []))
-            if not skill_ids:
-                return
-            candidates = [
-                item
-                for item in self.learned_skills.tool_runs.list_runs(run.operation_id)
-                if item.task_id == run.task_id and item.created_at >= run.created_at
-            ]
-            if not candidates:
-                return
-            tool_run = candidates[-1]
-            finding = None
-            for event in events:
-                if event.event_type != "agent.step":
-                    continue
-                finding_id = event.payload.get("finding_id")
-                if not finding_id:
-                    continue
-                candidate = self.kernel.get_finding_by_id(str(finding_id))
-                if candidate.status.value in {"validated", "reported"}:
-                    finding = candidate
-            for skill_id in skill_ids:
-                self.skill_graph.record_observed_outcome(
-                    run.workspace, tool_run.id, skill_id, finding=finding
-                )
+            self.skill_graph.sync_finding_outcomes(run.operation_id, run.workspace)
         except Exception:  # noqa: BLE001 - learning must never change the run verdict
             return
 
@@ -662,28 +1496,21 @@ class AgentOrchestrator:
         if self.learned_skills is None or workspace is None:
             return
         try:
-            produced, invalid = self._run_outcome(operation_id, run.id)
+            invalid = self._invalid_action_count(operation_id, run.id)
             if learned_skill_ids:
                 self.learned_skills.record_reuse_outcome(
-                    learned_skill_ids, produced_finding=produced, invalid_actions=invalid
+                    learned_skill_ids, invalid_actions=invalid
                 )
             self.learned_skills.extract(operation_id, workspace, run.id)
         except Exception:  # noqa: BLE001 - learning never breaks a finished run
             return
 
-    def _run_outcome(self, operation_id: str, run_id: str) -> tuple[bool, int]:
-        """Did this run propose a finding, and how many commands were rejected?"""
-        produced = False
-        invalid = 0
-        for event in self.operations.events(operation_id):
-            payload = event.payload
-            if payload.get("run_id") != run_id:
-                continue
-            if event.event_type == "agent.command.rejected":
-                invalid += 1
-            elif event.event_type == "agent.step" and payload.get("step") == "finding-proposed":
-                produced = True
-        return produced, invalid
+    def _invalid_action_count(self, operation_id: str, run_id: str) -> int:
+        return sum(
+            event.event_type == "agent.command.rejected"
+            and event.payload.get("run_id") == run_id
+            for event in self.operations.events(operation_id)
+        )
 
     def repair_interrupted(self, run_id: str) -> AgentRun | None:
         """Settle an interrupted run without replaying any tool or remote action."""
@@ -779,53 +1606,6 @@ class AgentOrchestrator:
                     "operator instructions and current evidence):\n" + learned
                 )
         return "\n\n".join(sections), memory_entry_ids, skill_ids, learned_ids
-
-    def _plan(
-        self,
-        operation_id: str,
-        run: AgentRun,
-        task_title: str,
-        approval_id: str | None,
-        extra_context: str,
-        *,
-        approval_resolver: Callable[[str], bool] | None = None,
-        model_approvals: dict[str, str] | None = None,
-        stop_event: threading.Event | None = None,
-    ) -> tuple[str, ...]:
-        blackboard = Blackboard.from_events(self.operations.events(operation_id))
-        context = self._blackboard_excerpt(blackboard, run.id)
-        observations = self._observation_excerpt(
-            operation_id, run, task_title, _MAX_BLACKBOARD_ITEMS
-        )
-        core = self.execution.context.core(operation_id, run.task_id)
-        frontier = self.work.graph.frontier(run.task_id, operation_id)
-        prompt = (
-            f"{_PLANNER_INSTRUCTION}{profile_for(run.specialization).planner_focus}\n"
-            f"{core.content}\n"
-            f"Current work:\n{frontier or '(none)'}\n"
-            f"{self._genes_excerpt()}"
-            f"Task: {task_title}\n"
-            f"Blackboard:\n{context or '(empty)'}\n"
-            f"Observations:\n{observations or '(empty)'}"
-        )
-        if extra_context:
-            prompt += f"\n\n{extra_context}"
-        output = self._call_model(
-            operation_id,
-            run,
-            prompt,
-            parse_planner_output,
-            approval_id,
-            approval_resolver=approval_resolver,
-            model_approvals=model_approvals,
-            stop_event=stop_event,
-        )
-        self._append(
-            operation_id,
-            "agent.step",
-            {"run_id": run.id, "step": "plan", "steps": list(output.steps)},
-        )
-        return output.steps
 
     def _stop_requested(self, run: AgentRun, stop_event: threading.Event | None) -> bool:
         """Cooperative cancellation: the operator's stop wins over the budget."""
@@ -1171,6 +1951,7 @@ class AgentOrchestrator:
         notes: list[str] | None,
         *,
         intent_id: str | None = None,
+        lease: IntentLease | None = None,
     ) -> None:
         """The same semantic call earns a note, including after restart.
 
@@ -1202,6 +1983,8 @@ class AgentOrchestrator:
         if counts[key] != REPEAT_THRESHOLD:
             return
         described = command.model_dump().get("tool_id") or command.type
+        if lease is not None:
+            self._assert_intent_lease(lease)
         self.operations.repository.append_event(
             OperationEvent(
                 operation_id=run.operation_id,
@@ -1388,6 +2171,8 @@ class AgentOrchestrator:
         model_approvals: dict[str, str] | None = None,
         stop_event: threading.Event | None = None,
         rebuild: Callable[[int], str] | None = None,
+        intent_id: str | None = None,
+        intent_lease: IntentLease | None = None,
     ) -> _T:
         current = prompt
         level = 0
@@ -1397,6 +2182,13 @@ class AgentOrchestrator:
             if parse is parse_planner_output
             else ModelTaskKind.MECHANICAL_PROBE
         )
+        def record(event_type: str, payload: dict[str, Any]) -> None:
+            if intent_id is not None:
+                payload["intent_id"] = intent_id
+            if intent_lease is not None:
+                self._assert_intent_lease(intent_lease)
+            self._append(operation_id, event_type, payload)
+
         for attempt in range(MAX_PARSE_RETRIES + 1):
             try:
                 response = self._complete(
@@ -1408,19 +2200,19 @@ class AgentOrchestrator:
                     model_approvals=model_approvals,
                     stop_event=stop_event,
                     task_kind=task_kind,
+                    intent_id=intent_id,
+                    intent_lease=intent_lease,
                 )
             except ContextOverflowError as exc:
                 # shrinking beats dying: fewer blackboard entries, no optional blocks,
                 # and a marker so the model knows detail was cut rather than absent
                 overflows += 1
-                self._append(
-                    operation_id,
+                record(
                     "agent.context.overflow",
                     {"run_id": run.id, "level": level, "detail": str(exc)[:200]},
                 )
                 if rebuild is None or overflows > MAX_CONTEXT_RETRIES:
-                    self._append(
-                        operation_id,
+                    record(
                         "agent.context.exhausted",
                         {"run_id": run.id, "attempts": overflows},
                     )
@@ -1430,8 +2222,7 @@ class AgentOrchestrator:
                     ) from exc
                 level = overflows
                 current = rebuild(level)
-                self._append(
-                    operation_id,
+                record(
                     "agent.context.recovered",
                     {"run_id": run.id, "level": level},
                 )
@@ -1458,18 +2249,25 @@ class AgentOrchestrator:
         model_approvals: dict[str, str] | None = None,
         stop_event: threading.Event | None = None,
         task_kind: ModelTaskKind = ModelTaskKind.MECHANICAL_PROBE,
+        intent_id: str | None = None,
+        intent_lease: IntentLease | None = None,
     ) -> Any:
         while True:
             if approval_id is None and model_approvals:
                 approval_id = model_approvals.get("id")
             try:
+                if intent_lease is not None:
+                    self._assert_intent_lease(intent_lease)
+                extra_payload = {"agent_run_id": run.id}
+                if intent_id is not None:
+                    extra_payload["intent_id"] = intent_id
                 return self.models.complete(
                     operation_id,
                     run.model_route[0],
                     prompt,
                     fallbacks=tuple(run.model_route[1:]),
                     approval_id=approval_id,
-                    extra_payload={"agent_run_id": run.id},
+                    extra_payload=extra_payload,
                     task_kind=task_kind,
                 )
             except ModelError as exc:
@@ -1483,10 +2281,262 @@ class AgentOrchestrator:
                     if stop_event is not None and stop_event.is_set():
                         raise AgentError("cancelled by the operator") from exc
                     raise
+                if intent_lease is not None:
+                    self._assert_intent_lease(intent_lease)
                 self.kernel.approve(exc.approval_id, decided_by="subagent")
                 approval_id = exc.approval_id
                 if model_approvals is not None:
                     model_approvals["id"] = approval_id
+
+    def _assert_intent_lease(self, lease: IntentLease) -> None:
+        self.work.graph.graph.assert_lease(lease.intent_id, lease)
+
+    def _append_intent_event(
+        self,
+        worker: _IntentWorker,
+        event_type: str,
+        payload: dict[str, Any],
+    ) -> None:
+        self._assert_intent_lease(worker.lease)
+        self._append(
+            worker.lease.operation_id,
+            event_type,
+            {**payload, "intent_id": worker.intent_id},
+        )
+
+    @contextmanager
+    def _intent_heartbeat(
+        self, worker: _IntentWorker, lease_seconds: int
+    ) -> Iterator[None]:
+        """Renew a claim across one blocking wait and always join the thread."""
+        stop = threading.Event()
+        errors: list[Exception] = []
+        remaining = max(
+            0.05, (worker.lease.expires_at - datetime.now(UTC)).total_seconds()
+        )
+        # The caller may have claimed with a shorter lease than the renewal
+        # window. Always schedule the first heartbeat from the actual expiry.
+        interval = max(0.05, min(30.0, lease_seconds / 3, remaining / 3))
+
+        def heartbeat() -> None:
+            while not stop.wait(interval):
+                try:
+                    worker.lease = self.work.graph.heartbeat_intent(
+                        worker.lease, lease_seconds=lease_seconds
+                    )
+                except Exception as exc:  # the main thread re-raises after join
+                    errors.append(exc)
+                    return
+
+        thread = threading.Thread(
+            target=heartbeat,
+            name=f"intent-heartbeat-{worker.intent_id}",
+            daemon=True,
+        )
+        thread.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            thread.join()
+        if errors:
+            raise errors[0]
+
+    def _reject_intent(
+        self,
+        worker: _IntentWorker,
+        run: AgentRun,
+        command: AgentCommand,
+        reason: str,
+    ) -> str:
+        self._append_intent_event(
+            worker,
+            "agent.command.rejected",
+            {
+                "run_id": run.id,
+                "command": command_summary(command),
+                "reason": reason,
+            },
+        )
+        return reason
+
+    def _apply_intent_command(
+        self,
+        worker: _IntentWorker,
+        run: AgentRun,
+        command: AgentCommand,
+        *,
+        read_only_only: bool,
+        approval_resolver: Callable[[str], bool] | None,
+        stop_event: threading.Event | None,
+    ) -> str | None:
+        operation_id = run.operation_id
+        forbidden = (
+            OpenIntentCommand,
+            TestIntentCommand,
+            CompleteTaskCommand,
+            ValidateFindingCommand,
+        )
+        if isinstance(command, forbidden):
+            return self._reject_intent(
+                worker,
+                run,
+                command,
+                f"{command.type} is forbidden while executing a claimed intent",
+            )
+        if isinstance(command, (RecordFactCommand, CloseIntentCommand)) and (
+            command.intent_id != worker.intent_id
+        ):
+            return self._reject_intent(
+                worker,
+                run,
+                command,
+                f"{command.type} may target only claimed intent {worker.intent_id}",
+            )
+        try:
+            if isinstance(command, RequestToolProvisionCommand):
+                if read_only_only:
+                    return self._reject_intent(
+                        worker,
+                        run,
+                        command,
+                        "read-only intents cannot provision or install tools",
+                    )
+                self._command_tool_provision(
+                    operation_id, run, command, lease=worker.lease
+                )
+            elif isinstance(command, RequestToolRunCommand):
+                if run.parent_run_id is not None and self._privileged_child_tool(command.tool_id):
+                    return self._reject_intent(
+                        worker,
+                        run,
+                        command,
+                        "privileged execution belongs to the parent agent",
+                    )
+                if read_only_only and not self._is_read_only(command.tool_id):
+                    return self._reject_intent(
+                        worker,
+                        run,
+                        command,
+                        "plan mode allows read-only tool calls only",
+                    )
+                self._command_tool_run(
+                    operation_id,
+                    run,
+                    command,
+                    approval_resolver=approval_resolver,
+                    intent_id=worker.intent_id,
+                    lease=worker.lease,
+                    guard_unobserved_repeat=True,
+                )
+            elif isinstance(command, NoteCommand):
+                try:
+                    self._append_note(operation_id, run, command, lease=worker.lease)
+                except ValueError as exc:
+                    return self._reject_intent(
+                        worker, run, command, f"invalid note key: {exc}"
+                    )
+            elif isinstance(command, RecordFactCommand):
+                self._assert_intent_lease(worker.lease)
+                self.work.record_fact(
+                    command.intent_id,
+                    command.summary,
+                    artifact_ids=command.artifact_ids,
+                    run_ids=command.run_ids,
+                    negative=command.negative,
+                    oracle=command.oracle,
+                    lease=worker.lease,
+                    observation_scope=command.observation_scope,
+                )
+            elif isinstance(command, CloseIntentCommand):
+                self._assert_intent_lease(worker.lease)
+                self.work.close_intent(
+                    command.intent_id,
+                    command.outcome,
+                    command.reason,
+                    lease=worker.lease,
+                )
+            elif isinstance(command, ProposeFindingCommand):
+                self._command_propose_finding(
+                    operation_id, run, command, lease=worker.lease
+                )
+            elif isinstance(command, ProposeHypothesisCommand):
+                try:
+                    self._command_propose_hypothesis(
+                        operation_id, command, lease=worker.lease
+                    )
+                except ValueError as exc:
+                    return self._reject_intent(worker, run, command, str(exc))
+            elif isinstance(command, RecordImpactCommand):
+                self._command_record_impact(run, command, lease=worker.lease)
+            elif isinstance(command, AskOperatorCommand):
+                self._command_ask_operator(
+                    operation_id,
+                    run,
+                    command,
+                    stop_event,
+                    lease=worker.lease,
+                )
+            elif isinstance(command, FailCommand):
+                raise AgentError(f"agent requested failure: {command.reason}")
+            else:
+                raise AgentError(f"unsupported intent command type: {command!r}")
+        except ApprovalRequiredError as exc:
+            return self._reject_intent(
+                worker, run, command, f"approval-required:{exc.approval_id}"
+            )
+        except GraphConflictError:
+            # Fencing failures are worker-fatal and must escape the model's
+            # correctable GraphError/ToolExecutionError feedback paths.
+            raise
+        except CircuitBreakerOpenError as exc:
+            raise AgentError(f"process circuit open: {exc}") from exc
+        except ActionBudgetExceeded as exc:
+            reason = failure_feedback(exc, self.redactor)
+            self._append_intent_event(
+                worker,
+                "agent.hypothesis.budget-exhausted",
+                {
+                    "run_id": run.id,
+                    "reason": "replan-or-block",
+                    "failure_class": FailureClass.BUDGET.value,
+                },
+            )
+            return self._reject_intent(worker, run, command, reason)
+        except (ToolNotFoundError, ToolExecutionError) as exc:
+            return self._reject_intent(
+                worker, run, command, failure_feedback(exc, self.redactor)
+            )
+        except (KernelError, ArtifactError, GraphError) as exc:
+            return self._reject_intent(worker, run, command, str(exc))
+        except ImpactError as exc:
+            return self._reject_intent(worker, run, command, str(exc))
+        return None
+
+    def _validate_intent_finding_artifacts(
+        self, operation_id: str, intent_id: str, artifact_ids: tuple[str, ...]
+    ) -> None:
+        for artifact_id in artifact_ids:
+            artifact = self.kernel.kernel.get_artifact(artifact_id)
+            if artifact is None or artifact.operation_id != operation_id:
+                raise KernelError(f"unknown artifact {artifact_id} in this operation")
+            if not artifact.source_run_id:
+                raise KernelError(
+                    f"engine finding artifact {artifact_id} has no terminal ToolRun provenance"
+                )
+            source = self.execution.runs.get_run(artifact.source_run_id)
+            intent = self.work.graph.get(intent_id)
+            if (
+                source is None
+                or source.operation_id != operation_id
+                or source.task_id != intent.task_id
+                or source.intent_id != intent_id
+                or not run_is_proof(source, operation_id)
+            ):
+                raise KernelError(
+                    f"engine finding artifact {artifact_id} does not belong to a "
+                    "terminal ToolRun of the claimed intent"
+                )
 
     def _apply_command(
         self,
@@ -1540,6 +2590,7 @@ class AgentOrchestrator:
                     run_ids=command.run_ids,
                     negative=command.negative,
                     oracle=command.oracle,
+                    observation_scope=command.observation_scope,
                 )
             elif isinstance(command, CloseIntentCommand):
                 self.work.close_intent(command.intent_id, command.outcome, command.reason)
@@ -1632,11 +2683,15 @@ class AgentOrchestrator:
         run: AgentRun,
         command: AskOperatorCommand,
         stop_event: threading.Event | None,
+        *,
+        lease: IntentLease | None = None,
     ) -> None:
         """Ask the operator; the answer reaches the next step as a note."""
         if self.questions is None:
             raise AgentError("operator questions are not wired into this harness")
         try:
+            if lease is not None:
+                self._assert_intent_lease(lease)
             outcome = self.questions.ask(
                 operation_id,
                 run.id,
@@ -1647,16 +2702,26 @@ class AgentOrchestrator:
         except OperatorQuestionError as exc:
             raise AgentError(str(exc)) from exc
         key = "operator-question" if outcome.pending else "operator-answer"
-        self._append_note(
-            operation_id,
-            run,
-            NoteCommand(type="note", key=f"{key}.{outcome.call_id}", value=outcome.text),
+        note = NoteCommand(
+            type="note", key=f"{key}.{outcome.call_id}", value=outcome.text
         )
+        if lease is None:
+            self._append_note(operation_id, run, note)
+        else:
+            self._append_note(operation_id, run, note, lease=lease)
 
-    def _command_record_impact(self, run: AgentRun, command: RecordImpactCommand) -> None:
+    def _command_record_impact(
+        self,
+        run: AgentRun,
+        command: RecordImpactCommand,
+        *,
+        lease: IntentLease | None = None,
+    ) -> None:
         """The model proposes impact; only a verifier can confirm it."""
         if self.impact is None:
             raise AgentError("impact escalation is not wired into this harness")
+        if lease is not None:
+            self._assert_intent_lease(lease)
         self.work.record_impact(
             command.finding_id,
             command.level,
@@ -1666,18 +2731,18 @@ class AgentOrchestrator:
             outcome=command.outcome,
             actor="agent-proposal",
         )
-        self._append(
-            run.operation_id,
-            "agent.command.impact",
-            {
-                "run_id": run.id,
-                "finding_id": command.finding_id,
-                "level": command.level,
-                "outcome": "proposed",
-                "requested_outcome": command.outcome,
-                "proof_status": "proposed",
-            },
-        )
+        payload = {
+            "run_id": run.id,
+            "finding_id": command.finding_id,
+            "level": command.level,
+            "outcome": "proposed",
+            "requested_outcome": command.outcome,
+            "proof_status": "proposed",
+        }
+        if lease is not None:
+            self._assert_intent_lease(lease)
+            payload["intent_id"] = lease.intent_id
+        self._append(run.operation_id, "agent.command.impact", payload)
 
     def _is_read_only(self, tool_id: str) -> bool:
         try:
@@ -1692,16 +2757,37 @@ class AgentOrchestrator:
         command: RequestToolRunCommand,
         *,
         approval_resolver: Callable[[str], bool] | None = None,
+        intent_id: str | None = None,
+        lease: IntentLease | None = None,
+        guard_unobserved_repeat: bool = False,
     ) -> None:
         self.execution.registry.get(command.tool_id)
-        active = self._active_intent(operation_id, run.task_id)
+        active = (
+            None if intent_id is not None else self._active_intent(operation_id, run.task_id)
+        )
+        attributed_intent = intent_id or (active.id if active is not None else None)
+        if guard_unobserved_repeat:
+            normalized = self.execution.normalized_parameters(
+                command.tool_id, command.params
+            )
+            previous = self.execution.unobserved_parameter_repeat(
+                operation_id, command.tool_id, normalized
+            )
+            if previous is not None:
+                raise ToolStateError(
+                    f"{command.tool_id} previous run {previous.id} is "
+                    f"{previous.status.value}; reconcile the target before repeating "
+                    "identical parameters"
+                )
         try:
+            if lease is not None:
+                self._assert_intent_lease(lease)
             result = self.execution.run_tool(
                 operation_id,
                 command.tool_id,
                 command.params,
                 task_id=run.task_id,
-                intent_id=active.id if active is not None else None,
+                intent_id=attributed_intent,
                 approval_resolver=approval_resolver,
             )
         except MissingBinaryError as exc:
@@ -1713,7 +2799,12 @@ class AgentOrchestrator:
             raise AgentError("tool result has no persisted observation")
 
     def _command_tool_provision(
-        self, operation_id: str, run: AgentRun, command: RequestToolProvisionCommand
+        self,
+        operation_id: str,
+        run: AgentRun,
+        command: RequestToolProvisionCommand,
+        *,
+        lease: IntentLease | None = None,
     ) -> None:
         """Install from the catalogue, then let the model retry the run once.
 
@@ -1724,6 +2815,10 @@ class AgentOrchestrator:
         """
         if self.provisioner is None:
             raise ToolExecutionError("provisioning is not configured in this runner")
+        if lease is not None:
+            # Detection may invoke local binaries too; fencing precedes every
+            # provision-side effect, not only the final catalogue mutation.
+            self._assert_intent_lease(lease)
         adapter = self.execution.registry.get(command.tool_id)
         if (run.id, command.tool_id) not in self._missing_binary:
             raise ToolExecutionError(
@@ -1744,21 +2839,23 @@ class AgentOrchestrator:
             )
         self._provisioned.add(key)
         profile = self.provisioner.detector.detect(refresh=True)
+        if lease is not None:
+            self._assert_intent_lease(lease)
         result = self.provisioner.run(operation_id, command.tool_id, profile)
         if result.status.value != "ready":
             raise ToolExecutionError(
                 f"provision {command.tool_id} failed: {result.error or result.status.value}"
             )
         version = self.provisioner.state(command.tool_id).installed_version
-        self._append_note(
-            operation_id,
-            run,
-            NoteCommand(
-                type="note",
-                key=f"provisioned.{command.tool_id}",
-                value=(version or "ready")[:200],
-            ),
+        note = NoteCommand(
+            type="note",
+            key=f"provisioned.{command.tool_id}",
+            value=(version or "ready")[:200],
         )
+        if lease is None:
+            self._append_note(operation_id, run, note)
+        else:
+            self._append_note(operation_id, run, note, lease=lease)
 
     @staticmethod
     def _tool_present(adapter: Any) -> bool:
@@ -1767,28 +2864,47 @@ class AgentOrchestrator:
         return bool(probe()) if callable(probe) else False
 
     def _command_propose_finding(
-        self, operation_id: str, run: AgentRun, command: ProposeFindingCommand
+        self,
+        operation_id: str,
+        run: AgentRun,
+        command: ProposeFindingCommand,
+        *,
+        lease: IntentLease | None = None,
     ) -> None:
+        if lease is not None:
+            self._validate_intent_finding_artifacts(
+                operation_id, lease.intent_id, command.artifact_ids
+            )
+            self._assert_intent_lease(lease)
         finding = self.work.propose_finding(
             operation_id,
             title=command.title,
             severity=FindingSeverity(command.severity),
             summary=command.summary,
             artifact_ids=command.artifact_ids,
+            actor=command.actor,
+            proposed_by="agent-proposal",
+            asset=command.asset,
+            parameter=command.parameter,
+            root_cause=command.root_cause,
         )
-        self._append(
-            operation_id,
-            "agent.step",
-            {
-                "run_id": run.id,
-                "step": "finding-proposed",
-                "finding_id": finding.id,
-                "title": command.title,
-            },
-        )
+        payload = {
+            "run_id": run.id,
+            "step": "finding-proposed",
+            "finding_id": finding.id,
+            "title": command.title,
+        }
+        if lease is not None:
+            self._assert_intent_lease(lease)
+            payload["intent_id"] = lease.intent_id
+        self._append(operation_id, "agent.step", payload)
 
     def _command_propose_hypothesis(
-        self, operation_id: str, command: ProposeHypothesisCommand
+        self,
+        operation_id: str,
+        command: ProposeHypothesisCommand,
+        *,
+        lease: IntentLease | None = None,
     ) -> None:
         """A hypothesis lands on the hunt board; a bad category is a rejection."""
         if self.ctf is None:
@@ -1802,15 +2918,30 @@ class AgentOrchestrator:
                 raise ValueError(
                     f"unknown hypothesis category {command.category!r}; allowed: {allowed}"
                 ) from None
+        if lease is not None:
+            self._assert_intent_lease(lease)
         self.ctf.propose_hypothesis(
             operation_id, command.title, category=category, notes=command.notes
         )
 
-    def _append_note(self, operation_id: str, run: AgentRun, command: NoteCommand) -> None:
+    def _append_note(
+        self,
+        operation_id: str,
+        run: AgentRun,
+        command: NoteCommand,
+        *,
+        lease: IntentLease | None = None,
+    ) -> None:
         key = command.key
         if not key.startswith("shared.") and not key.startswith(f"run.{run.id}."):
             key = f"run.{run.id}.{key}"
-        self._append_event(make_note_event(operation_id, run.id, key, command.value, self.redactor))
+        event = make_note_event(operation_id, run.id, key, command.value, self.redactor)
+        if lease is not None:
+            self._assert_intent_lease(lease)
+            event = event.model_copy(
+                update={"payload": {**event.payload, "intent_id": lease.intent_id}}
+            )
+        self._append_event(event)
 
     def _reject(self, operation_id: str, run: AgentRun, command: AgentCommand, reason: str) -> None:
         self._append(
@@ -1969,9 +3100,15 @@ class AgentOrchestrator:
         run: AgentRun,
         text: str,
         limit: int,
+        *,
+        intent_id: str | None = None,
     ) -> str:
         scope = self.operations.get(operation_id).scope
-        active = self.execution.action_scheduler.active_intent(operation_id, run.task_id)
+        active = (
+            None
+            if intent_id is not None
+            else self.execution.action_scheduler.active_intent(operation_id, run.task_id)
+        )
         return self.execution.context.retrieve(
             ObservationQuery(
                 operation_id=operation_id,
@@ -1980,7 +3117,7 @@ class AgentOrchestrator:
                 text=text,
                 limit=limit,
             ),
-            intent_id=active.id if active is not None else None,
+            intent_id=intent_id or (active.id if active is not None else None),
         ).render()
 
     def _blackboard_excerpt(

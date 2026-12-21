@@ -256,6 +256,24 @@ class WebSessionService:
         self._require_open(session)
         return self._context(session, context_name).identity_id
 
+    def contexts(self, operation_id: str, session_id: str) -> tuple[tuple[str, str], ...]:
+        """Bounded role metadata for independent verification planning."""
+        session = self._get(operation_id, session_id)
+        return tuple(
+            sorted(
+                (name, context.identity_id)
+                for name, context in session.contexts.items()
+            )
+        )
+
+    def templates(
+        self, operation_id: str, session_id: str
+    ) -> tuple[RequestTemplate, ...]:
+        session = self._get(operation_id, session_id)
+        return tuple(
+            sorted(session.templates.values(), key=lambda item: (item.id, item.version))
+        )
+
     def auth_fingerprint(self, operation_id: str, session_id: str, context_name: str) -> str:
         session = self._get(operation_id, session_id)
         self._require_open(session)

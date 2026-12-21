@@ -23,6 +23,9 @@ from samurai_ai.tui.hunt import CATEGORIES, DONE_STATES, category_of
 
 class CoverageState(StrEnum):
     COVERED = "covered"
+    NEGATIVE = "negative"
+    WAITING = "waiting"
+    WAIVED = "waived"
     PENDING = "pending"
     NOT_APPLICABLE = "not-applicable"
     BLOCKED_SCOPE = "blocked-by-scope"
@@ -32,6 +35,9 @@ class CoverageState(StrEnum):
 
 MARKERS = {
     CoverageState.COVERED: "✓",
+    CoverageState.NEGATIVE: "⊘",
+    CoverageState.WAITING: "…",
+    CoverageState.WAIVED: "≈",
     CoverageState.PENDING: "·",
     CoverageState.NOT_APPLICABLE: "—",
     CoverageState.BLOCKED_SCOPE: "⇥",
@@ -112,6 +118,9 @@ def domain_rows(snapshot: CoverageSnapshot) -> list[CoverageRow]:
     for item in snapshot.items:
         states = {
             DomainCoverageStatus.COVERED: CoverageState.COVERED,
+            DomainCoverageStatus.NEGATIVE: CoverageState.NEGATIVE,
+            DomainCoverageStatus.WAITING: CoverageState.WAITING,
+            DomainCoverageStatus.WAIVED: CoverageState.WAIVED,
             DomainCoverageStatus.PENDING: CoverageState.PENDING,
             DomainCoverageStatus.STALE: CoverageState.STALE,
             DomainCoverageStatus.BLOCKED: CoverageState.BLOCKED_POLICY,

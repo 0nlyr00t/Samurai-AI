@@ -73,6 +73,9 @@ class SessionController:
         def _refresh_chrome(self) -> None: ...
         def _record_process_circuit_open(self, tool_name: str, error: Exception) -> None: ...
         def run_worker(self, *args: Any, **kwargs: Any) -> Any: ...
+        def _callback_current(
+            self, operation_id: str, generation: int | None = None
+        ) -> bool: ...
 
         # App methods with generic signatures: typed loosely so the mixin fits
         push_screen: Any
@@ -150,8 +153,9 @@ class SessionController:
         spawn = _Spawn(task_id=task_id, instruction=instruction)
         started = threading.Event()
         self._spawn = spawn
+        generation = getattr(self, "generation", 0)
         self.run_worker(
-            self._run_spawn(operation.id, spawn, specialization, started),
+            self._run_spawn(operation.id, spawn, specialization, started, generation),
             exclusive=False,
         )
         await asyncio.to_thread(started.wait, 30)
@@ -163,16 +167,19 @@ class SessionController:
         spawn: _Spawn,
         specialization: AgentSpecialization,
         started: threading.Event,
+        generation: int = 0,
     ) -> None:
         model_id = self.models.default_model()
         if not model_id:
             started.set()
-            self._session_finished(spawn, None, self.translator.t("subagent.no-model"))
+            if self._callback_current(operation_id, generation):
+                self._session_finished(spawn, None, self.translator.t("subagent.no-model"))
             return
 
         def on_start(run: AgentRun) -> None:
             spawn.run_id = run.id
-            self.call_from_thread(self._session_started, spawn)
+            if self._callback_current(operation_id, generation):
+                self.call_from_thread(self._session_started, spawn)
             started.set()
 
         try:
@@ -191,9 +198,11 @@ class SessionController:
             )
         except Exception as exc:  # noqa: BLE001 - reported to the operator
             started.set()
-            self._session_finished(spawn, None, self._spawn_error_text(exc))
+            if self._callback_current(operation_id, generation):
+                self._session_finished(spawn, None, self._spawn_error_text(exc))
             return
-        self._session_finished(spawn, run, "")
+        if self._callback_current(operation_id, generation):
+            self._session_finished(spawn, run, "")
 
     def _session_started(self, spawn: _Spawn) -> None:
         self._write_dim(self.translator.t("subagent.started", run=spawn.run_id, task=spawn.task_id))

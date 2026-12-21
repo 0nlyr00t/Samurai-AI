@@ -211,6 +211,35 @@ Native graph/finalization tools и JSON orchestrator используют оди
 WorkApplicationService. `record_impact` создаёт proposal без points и без
 подтверждённого level; independent validation не делегируется модели.
 
+## Engine-операции и общий completion
+
+Goal-driven ход persisted engine операции запускает `SwarmService.drive_engine` в
+worker thread, не блокируя event loop; legacy `_chat_loop` для такой операции не
+вызывается и mutating legacy writes не принимаются. Compatibility API
+`ChatController._chat_loop()` оставлен для persisted legacy/rollback операций и
+делегирует в `tui/legacy_chat.py` (окно поддержки — `md/compatibility.md`). Follow-up security текст создаёт
+operator intent через engine (кроме `continue`/текущей цели) и reopen-ит terminal/stalled
+planning state; `continue` возобновляет engine drive. Completion идёт через
+`CompletionPolicy.complete_if_proven`/`complete_goal`, а не прямой GoalService.complete.
+Runtime получает projection revisions через engine report callback и passive
+`ExplorationEngine.on_progress` observer (claim/settlement/failure/stale): скрытая
+вкладка только инкрементит revision/unread и сохраняет тот же cached progress без UI
+timer/widget writes, активная — инвалидирует chrome/hunt view. Engine продолжает
+работу в скрытой вкладке; лимит четырёх main turns, steer, pending prompts и
+close/delete semantics сохраняются.
+F2 Status/Usage Inspector и `/status` показывают engine mode/scheduler/epoch,
+state, reason, next wake, ready/running/failures/round, goals/gaps, round owner/lease,
+last result и updated/version/fingerprint из одного bounded чтения
+`operation_exploration` + `planning_progress`; status bar несёт компактный cached
+сегмент `engine state · wake · reason`. Planner/provider/heartbeat для этого не
+вызываются, strip не делает snapshot-запросов, а 60 active ticks и 100 strip
+refresh используют cache и дают 0 SQLite. Новые строки — RU/EN; SQLite observer
+классифицирует `planning_progress` чтения как `engine_status`.
+Новые операции, созданные из TUI (new-operation, первый chat или shell), один раз
+получают default из `agent.exploration_mode` (engine) / `agent.scheduler_mode`
+(shadow); rollback setting действует только на новые операции и не меняет writer
+или scheduler уже открытой.
+
 ## Параллельные операции
 
 Каждая открытая операция имеет собственный runtime: cwd, history, model route,
@@ -590,6 +619,179 @@ artifact=<kind>` проверяются детерминированно по х
 недоверенным, ответ принимается только целиком `STOP`/`CONTINUE`.
 `FinalizationService.missing_proof` — единственный ответ «чего не хватает» для
 чата, `/finalize` и `samurai eval readiness`.
+
+## Производительность и baseline T1
+
+`tui/perf.py` ведёт app-scoped потокобезопасные counters вокруг существующих
+seams без изменения поведения представления. Он считает token callbacks/reset,
+journal `update/mount/scroll` (включая hidden-состояние), live flushes и
+максимальную частоту за секунду, strip refresh/rebuild и создание/монтирование
+OperationTab, runtime/worker/timer handles, а также latency samples
+`token.visible`/`token.hidden` и `switch.warm`/`switch.cold`. Пассивный
+`Database.query_observer` классифицирует SQLite-чтения по categories
+`get`, `list_runs`, `settings`, `events`, `chat_tail`, `engine_status`; `resource_snapshot` и
+`tool_block_snapshot` дают handles/widgets/retained ToolBlock lines. Снимок
+метрик JSON-serialisable и не влияет на доменные события.
+
+Repeatable benchmark запускается отдельно от efficacy:
+`uv run python -m samurai_ai.tui.perf_bench --json report.json --markdown report.md`
+(`--quick` для короткого smoke). Он поднимает реальный `SamuraiApp` и сценарии
+8 idle tabs, 4 скрытых потока по 10k tokens, 100 переключений, 100 open/close
+циклов, 60 status ticks, stream reset/tool update/finalize и retained ToolBlock
+lines, записывая reference profile. Детерминированные counters проверяются в
+CI (`tests/tui/test_perf_metrics.py`); timing/RSS сравниваются на зафиксированном
+reference profile. T1 фиксирует baseline до T2–T4: скрытые вкладки ещё делают
+Rich updates, strip пересоздаёт tabs, warm switch превышает целевой p95; gates
+раздела 5 плана остаются критериями T2–T4.
+
+## Coalesced invalidation и keyed strip (T2)
+
+`OperationRuntime` разделяет domain state и view invalidation: dirty flags
+`journal`, `chrome`, `view`, `strip` копятся под lock, а `invalidate()` просит
+app о flush. `SamuraiApp` схлопывает любое число invalidation в один
+`call_after_refresh` callback (с передачей из worker thread через
+`call_from_thread`). Активный runtime дренирует свои flags один раз; скрытый
+runtime очищает только `strip`, а `chrome/view` сохраняет до активации. Поэтому
+скрытый specialized pane только помечается dirty и рендерится один раз при
+активации; повторный отложенный `TabActivated` для уже показанного pane не рендерит
+его второй раз.
+
+Operations strip хранит persistent keyed `OperationTab` виджеты, persistent draft и
+`OperationOverflow`; refresh больше не вызывает `remove_children()` и не пересоздаёт
+вкладки (`strip.rebuild` остаётся зарезервированным counter для fallback полного
+rebuild, сейчас 0). Компактный кэш хранит `name`, `cwd` и `agent_busy` по операции; cold
+snapshot заполняет их один раз (bounded recent list/opening operation), а dirty
+runtime или rename инвалидируют запись. `OperationTab.update_summary()` обновляет
+widget только когда изменились label/busy/current/approvals/unread/activity/notice,
+а tooltip — только при изменении текста. Resize/locale/Swarm пересчитывают
+visibility через display/order без remount и без второго pane store.
+
+1 Hz `_status_tick` больше не вызывает полный chrome refresh и не читает SQLite: он
+перерисовывает только активный elapsed/tool/notices через `_render_status_bar(tick=True)`
+из кэшированных mode/context-limit/autonomy/ascii и обновляет busy/activity keyed-вкладки
+активной операции через lightweight strip cache. Остальные HUD поля обновляются по
+событиям, а не тиком. 60 idle и 60 active ticks дают ноль chrome-related
+`get/list_runs/settings/events` queries; 100 strip refresh после cold snapshot дают
+ноль create/mount/update/rebuild и ноль SQLite-запросов. Journal writes помечают
+`journal` dirty и один раз обновляют queue/status без SQLite. Переключение на
+другую операцию в том же specialized pane рендерит pane заново по owner-паре
+`(pane, operation_id)`, поэтому содержимое всегда принадлежит активной операции.
+T2 результат сохранён в `.thinkrail/context/TUI-performance-T2.md` (+ JSON); T3.
+
+## Suspended journal, live projection и память (T3)
+
+`tui/live_projection.py` задаёт canonical live projection вне bounded UI queue:
+`LiveProjection` под lock хранит полный partial text, latest tool states (не более
+`MAX_LIVE_TOOL_STATES`), block/operation ID, generation, монотонный revision и
+bounded счётчик dirty revisions с overflow marker. `LiveSnapshot` и `LiveToolState`
+immutable; `STREAM_RESET` очищает text, finalize атомарно фиксирует final revision,
+acknowledge освобождает marker, а token после finalize отбрасывается. Worker thread
+обновляет только projection — без per-token app-thread hop и без Rich updates.
+
+`BlockJournal` имеет visible/suspended режимы. В suspended режиме `write`,
+`add_block`, `add_tool_block`, `add_notice`, `set_lines`, `clear` складывают
+ограниченную очередь UI-операций и не вызывают Rich `mount/update/scroll`;
+live-block widget создаётся один раз и монтируется при активации. Overflow очереди
+или projection оставляет resync marker до drain: `resync` восстанавливает
+finalized blocks из bounded persisted transcript (`chat_history.tail`, только как
+редкое исключение) и накладывает актуальный canonical live snapshot; deferred mount
+возвращает тот же live-block widget после prune. Warm switch не перечитывает
+transcript и не пересоздаёт runtime/live block. Скрытая вкладка сохраняет domain
+state/history и один canonical snapshot, поэтому 4×10k tokens дают ноль hidden
+update/mount/scroll и точный drain один раз.
+
+Активный runtime дренирует projection timer-ом каждые `LIVE_FLUSH_INTERVAL=0.06s`
+(≤20 Hz с запасом на final flush); visible latency измеряется от последнего token до
+UI apply. `_end_live_answer`/`_present_final_response` финализируют projection
+атомарно и для streamed ответа показывают final text в том же live block без
+дублирующего Markdown (streamed ответ остаётся plain Text; Markdown сохраняется для
+non-streamed ответа); follow-режим сохраняется (при follow off final text всё равно
+материализуется без scroll). `update_live_tool_state` подключён к `_thinking` и
+`_write_tool_block`: tool-state снимок переживает resync, а drain применяет/создаёт
+ToolBlock с тем же `block_id` и восстанавливает ссылку `_thinking_block`. Resync
+пропускает последний persisted assistant record, совпадающий с finalized live text
+(сравнение идёт по нормализованному `ChatHistoryService.stored_content`: redaction,
+8k truncation и tool-header collapse для `[tool `-префикса), чтобы ответ не дублировался; при queue-overflow resync skip также
+передаётся до `resume`. Persisted transcript bounded и tool-сообщения сохраняются как
+user-role строки, поэтому после редкого resync старые ToolBlock восстанавливаются как
+текст, а tool-result/nudge — как обычные блоки (cosmetic trade-off).
+
+`ToolBlock` удерживает bounded head/tail (120 + 119 строк, `_body` ≤239) и
+metadata: `run_id`, `block_id`, `artifact_ids`, `total_lines`. Полный output не
+хранится постоянно: он читается governed-путём (`kernel.read_artifact` с digest/
+ownership и `context.artifact.read`) только при expand (loader кэшируется лишь пока
+block expanded, collapse сбрасывает) или в Inspector. Windowing старых finalized
+blocks не добавляется: T1/T3 замеры показывают bounded retention. T3 отчёт
+`.thinkrail/context/TUI-performance-T3.md`: hidden streams 40k tokens — 0 hidden
+Rich ops, drain exact once, 4 resyncs; active 200 tokens — max 13 flush/s, visible
+p95 14ms; ToolBlock 20×1000 хранит 4780 строк (total metadata 20000); open/close
+100 cycles — tracemalloc delta 4.5 MiB. Warm switch p95 остаётся выше 50ms цели
+(≈160ms) и фиксируется как оставшийся timing gate. T3 gate tests —
+`tests/tui/test_suspended_journal.py` (14 tests).
+
+## Lifecycle, races и утечки (T4)
+
+`OperationRuntime` владеет lifecycle registry: `run_worker` регистрирует
+`main`/`auxiliary` Textual workers, `register_task` — asyncio задачи (`main`,
+`tool`, `auxiliary`), `set_interval`/`set_timer` — runtime timers. Title,
+reviewer и prefold идут как auxiliary tasks; governed shell-tool tasks и engine
+drive — как `tool`/`main`. `handle_snapshot()` отдаёт counts по kinds, generation
+и disposed без вмешательства в доменные события. Runtime `is_busy` включает
+main/tool workers/tasks, `_running_tools`, запущенный shell, subagent, pending
+prompts и открытые sessions; auxiliary работа закрытие не блокирует.
+
+Close (`Ctrl+W`, `/close`, меню) только выгружает runtime и сохраняет операцию;
+Delete — отдельное destructive действие с default Cancel. Обе операции требуют
+quiescent main/tool execution: busy-проверка стоит до открытия подтверждения и
+повторяется после него. Shell busy (`_shell_running`) выставляется синхронно
+до запуска worker, поэтому подтверждение Delete, пришедшее в том же кадре, видит
+shell task и не выгружает операцию.
+
+`dispose()` увеличивает `generation`, помечает runtime disposed, отменяет
+auxiliary tasks/workers, останавливает все runtime timers (включая live drain и
+thinking), очищает reviewer/prefold queues и разрешает pending futures; main/tool
+работа не отменяется молча. `_discard_runtime` затем снимает provisioner watch,
+detach'ит journal (late writes no-op), удаляет его, если остались открытые
+вкладки, либо переиспользует для draft с повторным bind, если закрыта последняя
+активная вкладка, и обнуляет `runtime.journal`; settled parked tool results перед
+close/delete дописываются в persisted transcript. Каждый late callback (title, reviewer note, prefold result,
+engine projection, parked tool result, terminal delivery, pending prompt, journal
+write/scroll, runtime invalidation) проверяет operation ID и generation; запись
+в удалённый journal не меняет его содержимое.
+
+T4 gate tests — `tests/tui/test_lifecycle.py` (7 tests: handle registry,
+auxiliary-only dispose, close blockers/aux cancel, synchronous shell busy and
+Delete recheck, late callbacks, settled parked result persistence, repeated
+open/close baseline). T4 report `.thinkrail/context/TUI-performance-T4.md`: 100
+open/close cycles — open runtime handles `0 → 0`, last closed runtime handles
+zero with `generation 1`/`disposed 1`, app handles before/after identical
+(`workers 0`, `timers 2`, `tasks 68`, `widgets 59`), tracemalloc delta `4.1 MB`,
+peak RSS `102.4 → 110.0 MB`.
+
+## Engine status в Inspector и Status (T5)
+
+`ExplorationEngine` принимает optional passive `on_progress(PlanningProgress)`:
+observer вызывается в engine thread после claim раунда и после settlement/failure
+(включая stale conflict), ошибки observer не ломают планирование. TUI передаёт его
+через `_create_tui_engine` в runtime; `_engine_progress_changed` проверяет operation
+ID/generation, обновляет per-runtime cache под dirty lock и вызывает существующий
+`_engine_projection_changed`, поэтому hidden/active runtime получают одинаковый
+persisted progress revision; активная вкладка сразу перерисовывает chrome, скрытая
+материализует представление при активации. Cache также засевается одним bounded
+чтением при создании runtime и в начале engine turn.
+
+`tui/engine_status.py` форматирует mode/scheduler/epoch, state, reason, next wake,
+counts, open goals/gaps/prerequisites, round owner/lease, last result и
+updated/version/fingerprint. F2 Status/Usage Inspector добавляет секцию Engine,
+`/status` печатает те же `[engine]` строки, а status bar показывает компактный
+сегмент по cached progress. Явное открытие F2 или `/status` делает одно
+`planning_progress` чтение (`engine_status` category) и не вызывает planner,
+provider, heartbeat или новые domain events. Operations strip остаётся на keyed
+summary cache: 100 refresh и 60 активных ticks с engine progress дают 0 SQLite;
+runtime-owned handles не растут. T5 gate tests — `tests/tui/test_engine_status.py`
+(4 tests: EN/RU F2 и `/status`, cache/zero-query strip+tick, hidden/active progress
+parity и materialization, narrow terminal permission-mode priority). Следующий TUI workstream stage — T5 завершает T1–T5;
+warm switch p95 остаётся отдельным timing gate.
 
 ## Граница
 

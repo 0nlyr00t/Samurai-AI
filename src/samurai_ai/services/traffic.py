@@ -105,10 +105,15 @@ class TrafficService:
         pair = self.get(traffic_id)
         if pair.operation_id != finding.operation_id:
             raise TrafficError(f"traffic {traffic_id} belongs to another operation")
+        if any(
+            binding.traffic_id == traffic_id
+            for binding in self.traffic.bindings(finding_id)
+        ):
+            return finding  # already bound, nothing moved
         if self.traffic.count_bindings(finding_id) >= MAX_BINDINGS:
             raise TrafficError(f"a finding takes at most {MAX_BINDINGS} traffic bindings")
         if not self.traffic.bind(finding_id, traffic_id, role, " ".join(note.split()), _now()):
-            return finding  # already bound, nothing moved
+            return finding
         return self._bump(finding_id)
 
     def unbind(self, finding_id: str, traffic_id: str) -> Finding:

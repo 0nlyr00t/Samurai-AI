@@ -416,6 +416,10 @@ eligible fact; record result → finding/evidence → close intent выполн�
 UnitOfWork с rollback. Завершение plan task запрещено с открытыми intents.
 `PlanTask.outcome=finding` сохраняет запрет `no_finding` при positive
 artifact-backed facts, чтобы подтверждённую уязвимость нельзя было стереть.
+Candidate сам по себе не закрывает такую задачу: нужен
+validated/reported/fixed finding на её artifacts; любой candidate при этом всё
+ещё противоречит `no_finding`. Goal completion использует ту же validated-family
+filtering, не лишая generic evidence goals confirmed facts/artifacts.
 `outcome=evidence` для document/recon требует тех же закрытых intents и bound
 evidence, но допускает ответ без vulnerability finding. `no_finding` означает
 отсутствие уязвимости, а не отсутствие результата; существующий finding

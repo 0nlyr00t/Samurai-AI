@@ -2,11 +2,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 
 from samurai_ai.domain.recovery import OperationSnapshot, PlanDiff, RecoveryReport
 from samurai_ai.services.execution import ToolExecutionService
 from samurai_ai.services.recovery import RecoveryService
-from samurai_ai.services.settings import SettingsService
+from samurai_ai.services.settings import (
+    EXPLORATION_MODE_SETTING,
+    SCHEDULER_MODE_SETTING,
+    SettingsService,
+)
 
 
 def register_recovery_commands(
@@ -34,6 +39,16 @@ def register_recovery_commands(
 
     lang = subcommands.add_parser("lang", help="Show or set the interface language")
     lang.add_argument("locale", nargs="?")
+
+    settings = subcommands.add_parser(
+        "settings", help="Show or set rollout settings for new operations"
+    )
+    settings_commands = settings.add_subparsers(dest="settings_command", required=True)
+    settings_get = settings_commands.add_parser("get", help="Read one setting")
+    settings_get.add_argument("key")
+    settings_set = settings_commands.add_parser("set", help="Persist one setting")
+    settings_set.add_argument("key")
+    settings_set.add_argument("value")
 
 
 def handle_recovery_command(
@@ -67,6 +82,8 @@ def handle_recovery_command(
         return 0
     if args.command == "lang":
         return _handle_lang(args, settings)
+    if args.command == "settings":
+        return _handle_settings(args, settings)
     return None
 
 
@@ -105,6 +122,45 @@ def _handle_snapshot(args: argparse.Namespace, recovery: RecoveryService) -> int
             f"{operation.id}\t{operation.mode.value}\t{operation.status.value}\t"
             f"{operation.name}"
         )
+    return 0
+
+
+def _handle_settings(args: argparse.Namespace, settings: SettingsService) -> int:
+    allowed = {
+        EXPLORATION_MODE_SETTING: ("legacy", "shadow", "engine"),
+        SCHEDULER_MODE_SETTING: ("shadow", "ranked"),
+    }
+    key = str(args.key).strip()
+    if key not in allowed:
+        print(
+            f"error: editable settings: {', '.join(sorted(allowed))}", file=sys.stderr
+        )
+        return 2
+    if args.settings_command == "set":
+        value = str(args.value).strip().lower()
+        if value not in allowed[key]:
+            print(
+                f"error: {key} must be one of {', '.join(allowed[key])}",
+                file=sys.stderr,
+            )
+            return 2
+        settings.set_value(key, value)
+        if args.json_output:
+            _print_json({key: value})
+        else:
+            print(f"{key}={value}")
+        return 0
+    stored = settings.get_value(key)
+    default = (
+        settings.exploration_mode_default().value
+        if key == EXPLORATION_MODE_SETTING
+        else settings.scheduler_mode_default().value
+    )
+    effective = stored if stored in allowed[key] else default
+    if args.json_output:
+        _print_json({"key": key, "value": stored, "effective": effective})
+    else:
+        print(f"{key}={effective}")
     return 0
 
 

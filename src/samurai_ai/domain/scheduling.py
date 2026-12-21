@@ -7,6 +7,7 @@ import json
 import math
 import re
 from collections import Counter
+from enum import StrEnum
 from typing import Any, Literal, cast
 from urllib.parse import urlsplit, urlunsplit
 
@@ -16,6 +17,13 @@ from samurai_ai.domain.kernel import RiskClass
 from samurai_ai.domain.permission import command_signature
 
 SCHEDULER_FORMULA_VERSION = "ev-ordinal-v1"
+
+
+class SchedulerMode(StrEnum):
+    """Shadow keeps legacy dispatch order; ranked only reorders existing ready intents."""
+
+    SHADOW = "shadow"
+    RANKED = "ranked"
 #: Cosmetic controls do not make a semantically new security attempt.
 _COSMETIC_KEYS = frozenset(
     {
@@ -201,6 +209,9 @@ class HypothesisBudget(BaseModel):
             attempts = max(1, min(1000, int(cast(Any, default_attempts))))
         except (TypeError, ValueError):
             attempts = 8
+        nested = payload.get("budget")
+        if isinstance(nested, dict):
+            return cls.model_validate(nested)
         values: dict[str, object] = {
             "max_attempts": payload.get("max_attempts", attempts),
             "max_seconds": payload.get("max_seconds", 900.0),

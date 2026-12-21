@@ -562,7 +562,7 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         ),
         "chat.queue-returned": "— {count} queued message(s) returned to the input —",
         "chat.ended-parked": "— turn stopped at a checkpoint —",
-        "chat.ended-needs-operator": "— turn stopped: a decision is needed —",
+        "chat.ended-needs_operator": "— turn stopped: a decision is needed —",
         "chat.ended-halted": "— turn stopped by the operator —",
         "chat.ended-failed": (
             "— turn failed: the model, a guard or the whole run broke; check the "
@@ -720,6 +720,20 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "status.inspector-title": "Status & usage",
         "status.inspector-operation": "Operation",
         "status.inspector-usage": "Usage & environment",
+        "status.inspector-engine": "Engine",
+        "engine.mode": "mode: {mode} · scheduler: {scheduler} · epoch: {epoch}",
+        "engine.no-progress": "no persisted engine progress",
+        "engine.state": "state: {state}",
+        "engine.reason": "reason: {reason}",
+        "engine.next-wake": "next wake: {when}",
+        "engine.counts": "ready {ready} · running {running} · failures {failures} · round {round}",
+        "engine.goals": "open goals {goals} · coverage gaps {gaps} · prerequisites {prerequisites}",
+        "engine.lease": "round owner: {owner} · lease: {lease}",
+        "engine.result": "last result: {result}",
+        "engine.updated": "updated: {when} · version {version} · fingerprint {fingerprint}",
+        "engine.bar": "engine {state}{wake}{reason}",
+        "engine.bar-wake": " · wake {when}",
+        "engine.bar-reason": " · {reason}",
         "next.label": "Next: {label}",
         "next.open-hint": "Click or Ctrl+Y to open; this never approves or advances anything",
         "next.none": "No pending operator action",
@@ -805,6 +819,9 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "rail.blocked-short": "blocked",
         "rail.missing-short": "missing",
         "cov.covered": "covered",
+        "cov.negative": "negative",
+        "cov.waiting": "waiting",
+        "cov.waived": "waived",
         "cov.pending": "pending",
         "cov.not-applicable": "n/a",
         "cov.blocked-by-scope": "out of scope",
@@ -977,6 +994,8 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "goal.adopted": "◎ goal taken from the task: {goal}",
         "chat.goal-hint": "Completion condition for this operation: {goal}",
         "chat.goal-met": "◎ the judge says the condition holds — finishing",
+        "chat.engine-start": "engine: driving persisted exploration in the background",
+        "chat.engine-result": "engine: {state} · steps={steps}{reason}",
         "chat.goal-not-met": "[goal] the judge says the condition is not met — continuing",
         "chat.goal-not-met-note": (
             "[harness] The goal condition is not met yet according to the judge. Keep "
@@ -1863,7 +1882,7 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         ),
         "chat.queue-returned": "— сообщений из очереди возвращено в строку: {count} —",
         "chat.ended-parked": "— ход остановлен на чекпоинте —",
-        "chat.ended-needs-operator": "— ход остановлен: нужно решение —",
+        "chat.ended-needs_operator": "— ход остановлен: нужно решение —",
         "chat.ended-halted": "— ход остановлен оператором —",
         "chat.ended-failed": (
             "— ход провален: отказ модели, guard или обвал прогона; проверь, что "
@@ -2015,6 +2034,25 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "status.inspector-title": "Статус и использование",
         "status.inspector-operation": "Операция",
         "status.inspector-usage": "Использование и окружение",
+        "status.inspector-engine": "Движок",
+        "engine.mode": "режим: {mode} · планировщик: {scheduler} · эпоха: {epoch}",
+        "engine.no-progress": "сохранённого прогресса движка нет",
+        "engine.state": "состояние: {state}",
+        "engine.reason": "причина: {reason}",
+        "engine.next-wake": "следующее пробуждение: {when}",
+        "engine.counts": (
+            "готово {ready} · выполняется {running} · ошибок {failures} · раунд {round}"
+        ),
+        "engine.goals": (
+            "открытых целей {goals} · пробелов покрытия {gaps} · "
+            "предпосылок {prerequisites}"
+        ),
+        "engine.lease": "владелец раунда: {owner} · аренда: {lease}",
+        "engine.result": "последний результат: {result}",
+        "engine.updated": "обновлено: {when} · версия {version} · отпечаток {fingerprint}",
+        "engine.bar": "движок {state}{wake}{reason}",
+        "engine.bar-wake": " · пробуждение {when}",
+        "engine.bar-reason": " · {reason}",
         "next.label": "Далее: {label}",
         "next.open-hint": "Click или Ctrl+Y — открыть; без approval или продвижения",
         "next.none": "Нет ожидающих действий оператора",
@@ -2100,6 +2138,9 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "rail.blocked-short": "блокер",
         "rail.missing-short": "нет док-ва",
         "cov.covered": "покрыто",
+        "cov.negative": "негативный результат",
+        "cov.waiting": "ожидание",
+        "cov.waived": "waived оператором",
         "cov.pending": "в ожидании",
         "cov.not-applicable": "н/п",
         "cov.blocked-by-scope": "вне скоупа",
@@ -2312,6 +2353,8 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "goal.adopted": "◎ цель взята из задачи: {goal}",
         "chat.goal-hint": "Условие готовности этой операции: {goal}",
         "chat.goal-met": "◎ оценщик считает условие выполненным — завершаю",
+        "chat.engine-start": "engine: постоянное исследование идёт в фоне",
+        "chat.engine-result": "engine: {state} · шагов={steps}{reason}",
         "chat.goal-not-met": "[цель] оценщик: условие не выполнено — продолжаю",
         "chat.goal-not-met-note": (
             "[harness] По мнению оценщика условие цели ещё не выполнено. Продолжай "

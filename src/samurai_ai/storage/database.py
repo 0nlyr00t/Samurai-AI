@@ -1,6 +1,6 @@
 import sqlite3
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -1517,6 +1517,101 @@ BEGIN SELECT RAISE(ABORT, 'verification plans are immutable'); END;
 """
 
 
+_MIGRATION_46 = """
+ALTER TABLE findings ADD COLUMN dedup_key TEXT NOT NULL DEFAULT '';
+ALTER TABLE learned_skills ADD COLUMN false_positives_after_reuse INTEGER NOT NULL DEFAULT 0;
+
+CREATE UNIQUE INDEX IF NOT EXISTS findings_operation_dedup
+ON findings(operation_id, dedup_key)
+WHERE dedup_key <> '';
+
+CREATE TABLE IF NOT EXISTS learned_skill_outcomes (
+    id TEXT PRIMARY KEY,
+    operation_id TEXT NOT NULL REFERENCES operations(id) ON DELETE CASCADE,
+    event_key TEXT NOT NULL,
+    finding_id TEXT NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
+    skill_id TEXT NOT NULL REFERENCES learned_skills(id) ON DELETE CASCADE,
+    outcome TEXT NOT NULL CHECK(outcome IN ('positive', 'negative')),
+    created_at TEXT NOT NULL,
+    UNIQUE(operation_id, finding_id, skill_id)
+);
+CREATE INDEX IF NOT EXISTS learned_skill_outcomes_finding
+ON learned_skill_outcomes(operation_id, finding_id, skill_id);
+"""
+
+
+_MIGRATION_48 = """
+ALTER TABLE operation_exploration ADD COLUMN scheduler_mode TEXT NOT NULL
+    DEFAULT 'shadow' CHECK(scheduler_mode IN ('shadow', 'ranked'));
+"""
+
+
+_MIGRATION_47 = """
+CREATE TABLE IF NOT EXISTS operation_exploration (
+    operation_id TEXT PRIMARY KEY REFERENCES operations(id) ON DELETE CASCADE,
+    exploration_mode TEXT NOT NULL CHECK(exploration_mode IN ('legacy', 'shadow', 'engine')),
+    writer_epoch INTEGER NOT NULL CHECK(writer_epoch >= 1),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+INSERT INTO operation_exploration(
+    operation_id, exploration_mode, writer_epoch, created_at, updated_at
+)
+SELECT id, 'legacy', 1, created_at, updated_at FROM operations;
+
+ALTER TABLE exploration_nodes ADD COLUMN dedup_key TEXT NOT NULL DEFAULT '';
+ALTER TABLE exploration_nodes ADD COLUMN writer_epoch INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE exploration_nodes ADD COLUMN planner_round_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE exploration_nodes ADD COLUMN lease_owner TEXT NOT NULL DEFAULT '';
+ALTER TABLE exploration_nodes ADD COLUMN lease_token TEXT NOT NULL DEFAULT '';
+ALTER TABLE exploration_nodes ADD COLUMN lease_expires_at TEXT;
+ALTER TABLE exploration_nodes ADD COLUMN attempt INTEGER NOT NULL DEFAULT 0;
+
+CREATE UNIQUE INDEX IF NOT EXISTS exploration_nodes_active_dedup
+ON exploration_nodes(operation_id, task_id, dedup_key)
+WHERE dedup_key <> '' AND state IN ('open', 'running', 'paused');
+CREATE INDEX IF NOT EXISTS exploration_nodes_claim
+ON exploration_nodes(operation_id, writer_epoch, state, priority, created_at, id);
+CREATE INDEX IF NOT EXISTS exploration_nodes_leases
+ON exploration_nodes(operation_id, state, lease_expires_at);
+
+CREATE TABLE IF NOT EXISTS intent_checkpoints (
+    intent_id TEXT PRIMARY KEY REFERENCES exploration_nodes(id) ON DELETE CASCADE,
+    operation_id TEXT NOT NULL REFERENCES operations(id) ON DELETE CASCADE,
+    attempt INTEGER NOT NULL CHECK(attempt >= 1),
+    writer_epoch INTEGER NOT NULL CHECK(writer_epoch >= 1),
+    version INTEGER NOT NULL CHECK(version >= 1),
+    data TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS intent_checkpoints_operation
+ON intent_checkpoints(operation_id, updated_at, intent_id);
+
+CREATE TABLE IF NOT EXISTS planning_progress (
+    operation_id TEXT PRIMARY KEY REFERENCES operations(id) ON DELETE CASCADE,
+    state TEXT NOT NULL CHECK(state IN (
+        'active', 'waiting', 'stalled', 'needs_attention', 'completed'
+    )),
+    fingerprint TEXT NOT NULL DEFAULT '',
+    next_wake_at TEXT,
+    writer_epoch INTEGER NOT NULL CHECK(writer_epoch >= 1),
+    round_number INTEGER NOT NULL DEFAULT 0,
+    round_id TEXT,
+    round_owner TEXT,
+    round_token TEXT,
+    round_lease_expires_at TEXT,
+    data TEXT NOT NULL,
+    version INTEGER NOT NULL CHECK(version >= 1),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS planning_progress_wake
+ON planning_progress(next_wake_at, operation_id);
+"""
+
+
 _MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, _MIGRATION_1),
     (2, _MIGRATION_2),
@@ -1563,6 +1658,9 @@ _MIGRATIONS: tuple[tuple[int, str], ...] = (
     (43, _MIGRATION_43),
     (44, _MIGRATION_44),
     (45, _MIGRATION_45),
+    (46, _MIGRATION_46),
+    (47, _MIGRATION_47),
+    (48, _MIGRATION_48),
 )
 
 
@@ -1572,6 +1670,9 @@ class Database:
         # Nested service calls join the active transaction only on the same
         # thread. Other threads still get independent SQLite connections.
         self._transaction_state = threading.local()
+        # Optional passive observer attached by the TUI performance collector;
+        # it sees statement text only and never changes query execution.
+        self.query_observer: Callable[[str], None] | None = None
 
     def backup(self, destination: str | Path) -> Path:
         target = Path(destination)
@@ -1652,6 +1753,9 @@ class Database:
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
         connection.execute("PRAGMA busy_timeout = 5000")
+        observer = self.query_observer
+        if observer is not None:
+            connection.set_trace_callback(observer)
         try:
             yield connection
         finally:

@@ -8,6 +8,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from samurai_ai import __version__
+from samurai_ai.agents.exploration_planner import ExplorationPlanner
 from samurai_ai.agents.orchestrator import AgentOrchestrator
 from samurai_ai.agents.registry import ModelRegistry
 from samurai_ai.cli_agents import handle_agent_command, register_agent_commands
@@ -65,7 +66,9 @@ from samurai_ai.domain.ctf import (
 )
 from samurai_ai.domain.eval import EvalError
 from samurai_ai.domain.execution import ToolExecutionError, ToolNotFoundError
+from samurai_ai.domain.exploration import ExplorationMode
 from samurai_ai.domain.goal import GoalError
+from samurai_ai.domain.graph import GraphError
 from samurai_ai.domain.kernel import KernelError
 from samurai_ai.domain.mcp import McpServerNotFoundError
 from samurai_ai.domain.memory import MemoryError, MemoryNotFoundError
@@ -101,8 +104,10 @@ from samurai_ai.execution.registry import default_registry
 from samurai_ai.self_update import run_update
 from samurai_ai.services.access import AccessService
 from samurai_ai.services.catalog import portability_scripts
+from samurai_ai.services.coverage import CoverageError, CoverageService
 from samurai_ai.services.ctf import CtfService
 from samurai_ai.services.execution import ToolExecutionService, ToolRunNotFoundError
+from samurai_ai.services.exploration_engine import ExplorationEngine
 from samurai_ai.services.exports import IntegrationExportService
 from samurai_ai.services.genes import GeneService, GeneStore
 from samurai_ai.services.goals import GoalNotFoundError, GoalService
@@ -114,6 +119,7 @@ from samurai_ai.services.memory import CampaignMemoryService
 from samurai_ai.services.models import ModelService
 from samurai_ai.services.operations import OperationNotFoundError, OperationService
 from samurai_ai.services.planning import PlanningService
+from samurai_ai.services.planning_context import PlanningContextService
 from samurai_ai.services.playbooks import PlaybookService, ProgramRulesNotFoundError
 from samurai_ai.services.provisioner import Provisioner
 from samurai_ai.services.questions import OperatorQuestionService
@@ -139,6 +145,7 @@ from samurai_ai.storage.ctf import CtfConflictError, CtfRepository
 from samurai_ai.storage.database import Database
 from samurai_ai.storage.execution import ToolRunConflictError, ToolRunRepository
 from samurai_ai.storage.goals import GoalConflictError, GoalRepository
+from samurai_ai.storage.graph import GraphRepository
 from samurai_ai.storage.kernel import KernelRepository
 from samurai_ai.storage.learned_skills import LearnedSkillRepository
 from samurai_ai.storage.mcp import McpServerConflictError, McpServerRepository
@@ -155,6 +162,7 @@ from samurai_ai.storage.models import (
 )
 from samurai_ai.storage.operations import OperationConflictError, OperationRepository
 from samurai_ai.storage.planning import PlanningConflictError, PlanningRepository
+from samurai_ai.storage.planning_progress import PlanningProgressRepository
 from samurai_ai.storage.playbooks import PlaybookConflictError, PlaybookRepository
 from samurai_ai.storage.questions import QuestionRepository
 from samurai_ai.storage.recovery import RecoveryConflictError, RecoveryRepository
@@ -163,6 +171,7 @@ from samurai_ai.storage.reports import ReportRepository
 from samurai_ai.storage.skill_gaps import SkillGapRepository
 from samurai_ai.storage.skillgraph import SkillGraphRepository
 from samurai_ai.storage.skills import SkillRepository
+from samurai_ai.storage.surface import SurfaceRepository
 from samurai_ai.storage.swarm import SwarmRunRepository
 from samurai_ai.storage.teamwork import TeamworkRepository
 from samurai_ai.storage.traffic import TrafficRepository
@@ -221,6 +230,18 @@ def build_parser() -> argparse.ArgumentParser:
     create.add_argument("name")
     create.add_argument("--mode", choices=[mode.value for mode in OperationMode], required=True)
     create.add_argument("--objective", default="")
+    create.add_argument(
+        "--exploration-mode",
+        choices=[mode.value for mode in ExplorationMode],
+        default=None,
+        help="new operation writer; defaults to agent.exploration_mode",
+    )
+    create.add_argument(
+        "--scheduler-mode",
+        choices=["shadow", "ranked"],
+        default=None,
+        help="scheduler mode for new engine operations (default: shadow)",
+    )
     create.add_argument("--include", action="append", dest="includes", required=True)
     create.add_argument("--exclude", action="append", dest="excludes", default=[])
     create.add_argument(
@@ -234,6 +255,20 @@ def build_parser() -> argparse.ArgumentParser:
     show = operation_commands.add_parser("show", help="Show an operation")
     show.add_argument("operation_id")
     show.add_argument("--events", action="store_true")
+
+    explore = operation_commands.add_parser(
+        "explore", help="Change exploration writer after stopping and draining work"
+    )
+    explore.add_argument("operation_id")
+    explore.add_argument("--to", required=True, choices=[mode.value for mode in ExplorationMode])
+    explore.add_argument("--expected-epoch", type=int, required=True)
+
+    waive = operation_commands.add_parser(
+        "waive-coverage", help="Record an explicit operator waiver for a coverage cell"
+    )
+    waive.add_argument("operation_id")
+    waive.add_argument("coverage_id")
+    waive.add_argument("--reason", required=True)
 
     transition = operation_commands.add_parser("transition", help="Change operation status")
     transition.add_argument("operation_id")
@@ -444,7 +479,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         gene_result = handle_gene_command(args)
         if gene_result is not None:
             return gene_result
-        discover_result = handle_discover_command(args, execution_service, operation_service)
+        discover_result = handle_discover_command(
+            args, execution_service, operation_service, settings_service
+        )
         if discover_result is not None:
             return discover_result
         offline_result = handle_offline_command(args, _SERVICES)
@@ -526,7 +563,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         swarm_result = handle_swarm_command(args, swarm_service, model_service)
         if swarm_result is not None:
             return swarm_result
-        goal_result = handle_goal_command(args, goal_service)
+        from samurai_ai.services.completion import CompletionPolicy
+
+        completion_policy = CompletionPolicy(
+            operation_service,
+            kernel_service,
+            agent_orchestrator.work.graph,
+            goal_service,
+            ctf=ctf_service,
+            execution=execution_service,
+            redteam=redteam_service,
+        )
+        goal_result = handle_goal_command(
+            args,
+            goal_service,
+            completion=lambda operation_id: completion_policy.complete_goal(operation_id),
+        )
         if goal_result is not None:
             return goal_result
         memory_result = handle_memory_command(args, memory_service)
@@ -549,7 +601,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             return eval_result
         if args.command == "operation":
             return _handle_operation(
-                args, operation_service, kernel_service, export_service, team_service
+                args,
+                operation_service,
+                kernel_service,
+                export_service,
+                team_service,
+                settings_service,
             )
         if args.command == "scope" and args.scope_command in {"add", "rm"}:
             code = _handle_scope_rules(args, operation_service)
@@ -593,6 +650,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         app.run()
         return 0
     except (
+        GraphError,
+        CoverageError,
         OperationNotFoundError,
         OperationTransitionError,
         OperationConflictError,
@@ -674,17 +733,38 @@ def _handle_operation(
     kernel: KernelService,
     exports: IntegrationExportService,
     team: TeamworkService,
+    settings: SettingsService | None = None,
 ) -> int:
     actor = _current_principal()
 
     if args.operation_command == "create":
         scope = ScopeContract(includes=tuple(args.includes), excludes=tuple(args.excludes))
+        try:
+            if settings is not None:
+                exploration_mode, scheduler_mode = settings.resolve_new_operation_modes(
+                    getattr(args, "exploration_mode", None),
+                    getattr(args, "scheduler_mode", None),
+                )
+            else:
+                exploration_mode = ExplorationMode(
+                    getattr(args, "exploration_mode", None) or "engine"
+                )
+                from samurai_ai.domain.scheduling import SchedulerMode
+
+                scheduler_mode = SchedulerMode(
+                    getattr(args, "scheduler_mode", None) or "shadow"
+                )
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
         operation = service.create(
             args.name,
             OperationMode(args.mode),
             scope,
             objective=args.objective,
             offline=args.offline,
+            exploration_mode=exploration_mode,
+            scheduler_mode=scheduler_mode,
         )
         if actor is not None:
             team.claim_owner(operation.id, actor)
@@ -722,6 +802,48 @@ def _handle_operation(
                         f"{event.id}\t{event.created_at.isoformat()}\t{event.event_type}\t"
                         f"{json.dumps(event.payload, ensure_ascii=False)}"
                     )
+        return 0
+
+    if args.operation_command == "explore":
+        target_mode = ExplorationMode(args.to)
+        if (
+            settings is not None
+            and target_mode is ExplorationMode.ENGINE
+            and settings.exploration_mode_default() is not ExplorationMode.ENGINE
+        ):
+            print(
+                "error: agent.exploration_mode rollback forbids new engine dispatch",
+                file=sys.stderr,
+            )
+            return 2
+        writer = service.change_exploration_mode(
+            args.operation_id,
+            target_mode,
+            expected_epoch=args.expected_epoch,
+        )
+        if args.json_output:
+            _print_json(writer.model_dump(mode="json"))
+        else:
+            print(
+                f"{writer.operation_id}\t{writer.exploration_mode.value}\t"
+                f"epoch={writer.writer_epoch}"
+            )
+        return 0
+
+    if args.operation_command == "waive-coverage":
+        coverage = CoverageService(
+            service,
+            kernel,
+            SurfaceRepository(service.repository.database),
+            GraphRepository(service.repository.database),
+        )
+        item = coverage.waive(
+            args.operation_id, args.coverage_id, args.reason, actor="operator"
+        )
+        if args.json_output:
+            _print_json(item.model_dump(mode="json"))
+        else:
+            print(f"{item.id}\t{item.state.value}\t{item.reason}")
         return 0
 
     if args.operation_command == "export":
@@ -994,6 +1116,53 @@ def _make_services(
     provisioner.watch(execution.registry)
     goals = GoalService(operations, GoalRepository(database))
     agents.goals = goals
+
+    graph = agents.work.graph
+    coverage = CoverageService(
+        operations,
+        kernel,
+        SurfaceRepository(database),
+        GraphRepository(database),
+    )
+    planning_progress = PlanningProgressRepository(database)
+
+    def engine_factory(
+        operation_id: str,
+        route: Sequence[str],
+        approval_id: str | None,
+    ) -> ExplorationEngine:
+        if not route:
+            raise SwarmError("exploration engine requires at least one model candidate")
+        plan = kernel.get_current_plan(operation_id)
+        if plan is None:
+            raise SwarmError(f"operation {operation_id} has no current plan")
+        # Planner drafts can only hang on persisted origins. This is deliberately
+        # idempotent so a daemon restart does not fork the graph lineage.
+        for task in plan.tasks:
+            graph.origin(operation_id, task.id, task.title)
+        context = PlanningContextService(
+            operations,
+            graph,
+            goals,
+            coverage,
+            agents.completion,
+        )
+        planner = ExplorationPlanner.for_model(
+            models,
+            operation_id=operation_id,
+            model_id=route[0],
+            fallbacks=tuple(route[1:]),
+            approval_id=approval_id,
+        )
+        return ExplorationEngine(
+            context,
+            planner,
+            operations,
+            graph,
+            planning_progress,
+        )
+
+    swarm.engine_factory = engine_factory
     exports = IntegrationExportService(operations, kernel, redteam, planning, vault)
     access = AccessService(
         settings,

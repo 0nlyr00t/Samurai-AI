@@ -6,7 +6,11 @@ import sys
 from typing import Any
 
 from samurai_ai.domain.kernel import ApprovalStatus
-from samurai_ai.domain.swarm import AgentSpecialization, SwarmError, SwarmRun
+from samurai_ai.domain.swarm import (
+    AgentSpecialization,
+    SwarmError,
+    SwarmRun,
+)
 from samurai_ai.services.models import ModelService
 from samurai_ai.services.swarm import SwarmService, always_approve
 
@@ -122,6 +126,45 @@ def handle_swarm_command(
                 )
                 return 2
             approval_id = approval.id
+        from samurai_ai.domain.exploration import ExplorationMode
+
+        if (
+            swarms.operations.exploration_writer(args.operation_id).exploration_mode
+            is ExplorationMode.ENGINE
+        ):
+            result = swarms.drive_engine(
+                args.operation_id,
+                route,
+                workers=args.workers,
+                specializations=specializations,
+                approval_id=approval_id,
+                approval_resolver=(always_approve if args.auto_approve else None),
+                workspace=args.workspace,
+                skill_names=tuple(args.skills),
+                task_ids=args.task_ids,
+            )
+            if args.json_output:
+                report = (
+                    swarms.report(result.swarm_ids[-1])
+                    if result.swarm_ids
+                    else {"operation_id": args.operation_id, "members": []}
+                )
+                report["batches"] = len(result.swarm_ids)
+                report["exploration_state"] = result.state.value
+                report["steps"] = result.steps
+                if result.reason:
+                    report["reason"] = result.reason
+                _print_json(report)
+            elif result.swarm_ids:
+                swarm = swarms.get_swarm(result.swarm_ids[-1])
+                _print_swarm(swarm)
+                print(f"exploration: {result.state.value}; batches={len(result.swarm_ids)}")
+            else:
+                print(f"exploration: {result.state.value}; batches=0")
+            if result.reason:
+                print(f"reason: {result.reason}")
+            return 0 if result.completed else 1
+
         swarm = swarms.start(
             args.operation_id,
             args.task_ids,

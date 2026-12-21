@@ -326,14 +326,18 @@ Samurai AI объединяет дисциплину DSH, инструмента
   перед следующим запросом с пометкой `(background)`; (4) служебные хосты
   (резолверы, платформенные API режима) не считаются целью: они на контракте
   (`infra`), проходят и адаптер, и гард, в `includes` не попадают.
-- **FR-118 — Закрытие вкладки удаляет операцию.** `Ctrl+W`, `/close` и пункт
-  меню вкладки не прячут вкладку, а удаляют операцию целиком: её события,
-  запуски, артефакты, находки и переписка уходят каскадом (журнал событий
-  append-only, поэтому триггеры на время удаления снимаются и возвращаются в
-  той же транзакции); секреты, принадлежащие операции, чистятся отдельно.
-  Во время прогона закрытие отклоняется с подсказкой. Запуск TUI без явного
-  id открывает пустой экран с приветствием, а не `latest()` — иначе закрытая
-  вкладка воскресала после перезапуска.
+- **FR-118 — Закрытие вкладки выгружает операцию.** `Ctrl+W`, `/close` и пункт
+  меню вкладки закрывают вкладку без удаления: runtime выгружается только при
+  quiescent main/tool execution (auxiliary title/reviewer/prefold отменяются),
+  generation инвалидирует late callbacks, timers/aux tasks останавливаются,
+  journal отвязывается; operation, события, запуски, артефакты, находки, transcript
+  и cwd сохраняются для reopen. Delete — отдельное destructive действие с default
+  Cancel и повторной busy-проверкой после подтверждения; только оно удаляет
+  операцию каскадом (журнал событий append-only, поэтому триггеры на время удаления
+  снимаются и возвращаются в той же транзакции), а её секреты чистятся отдельно.
+  Во время прогона закрытие и Delete отклоняются с подсказкой. Запуск TUI без
+  явного id открывает пустой экран с приветствием, а не `latest()` — иначе
+  закрытая вкладка воскресала после перезапуска.
 - **FR-119 — Живой бенчмарк чат-петли и публичная метрика.** `samurai eval
   bench <сьют> --host …` гоняет **чат-петлю** (не оркестратор):
   доктрина, судья, гард, параллель и фон — то, что видит оператор. Цель и
@@ -674,7 +678,7 @@ PLAN | ASK | R1 PASSIVE | TASKS:2 | COST:0.84 | /help
 
 - **FR-150 — Structured parsers и correlation до LLM [MVP].** Closed versioned registry покрывает nmap, nuclei, ffuf, httpx, dnsx, subfinder, WPScan, Shodan/Censys и research без model/embedding calls. Parser результат содержит typed Observations, parse issues, parser version, raw source-run artifact и metrics total/parsed/malformed/suppressed/duplicates/observations. Target/template/matcher/service/version/endpoint/severity нормализуются как source claims с confidence; asset correlation и semantic dedup выполняются до prompt. Unsupported schema и truncation fail-closed, malformed records не становятся positive evidence. Nuclei/WPScan — candidate Observations, не findings; WP10 остаётся verification boundary. Большой output заменяется bounded digest с полным raw artifact.
 
-- **FR-151 — Expected-value shadow scheduler и anti-repeat [MVP].** Общий ActionScheduler ранжирует существующие intents по versioned ordinal impact + information gain − model/tool/time cost − risk − repetition/staleness. Ranking учитывает evidence-backed facts, coverage prerequisites и journaled capabilities; TUI и shadow executor используют один результат. Semantic fingerprint учитывает tool, canonical target, technique, auth, payload class и relevant parameters без raw secrets/targets в журнале. ToolRun связывается с validated intent; attempts/time/cost-unit/request budgets восстанавливаются после restart, а exhaustion требует replan/blocked до нового adapter call. Shadow events и aggregate metrics сохраняют legacy/recommended/actual IDs, score components и regret. Autonomous selection не включается без измеренного holdout; scope, approvals и evidence authority не меняются.
+- **FR-151 — Expected-value shadow scheduler и anti-repeat [MVP].** Общий ActionScheduler ранжирует существующие intents по versioned ordinal impact + information gain − model/tool/time cost − risk − repetition/staleness. Ranking учитывает evidence-backed facts, coverage prerequisites и journaled capabilities; TUI и shadow executor используют один результат. Semantic fingerprint учитывает tool, canonical target, technique, auth, payload class и relevant parameters без raw secrets/targets в журнале. ToolRun связывается с validated intent; attempts/time/cost-unit/request budgets восстанавливаются после restart, а exhaustion требует replan/blocked до нового adapter call. Shadow events и aggregate metrics сохраняют legacy/recommended/actual IDs, score components и regret. Engine A/B допускает opt-in ranked `scheduler_mode`: scheduler только переупорядочивает уже готовые существующие intents, не создавая и не исполняя работу, а production default остаётся shadow до измеренного holdout. Scope, approvals и evidence authority не меняются.
 
 - **FR-152 — Task-aware routing и independent verification [MVP].** Typed ModelTaskKind различает extraction, parsing, summary, mechanical probe, planning, exploit debug, conflict resolution и verification. Static остаётся default, shadow не меняет вызов, rules-v1 — versioned operator opt-in с configured cheap/strong routes, bounded failure escalation и stable-success de-escalation. ModelService журналирует route reason/features/candidates, actual model, fallback, cost и latency без prompt. Required tools/vision capabilities сохраняются. Verification при independent policy использует только explicit independent route/fallbacks и никогда не fallback-ится на primary; missing/invalid route отклоняется до provider/approval без verdict. Routing не меняет scope, tool authority или evidence gates, а adaptive default требует WP24 holdout.
 

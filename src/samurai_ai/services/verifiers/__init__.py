@@ -173,6 +173,15 @@ class DifferentialCanaryVerifier(Verifier):
         )
 
 
+class GovernedReplayVerifier(DifferentialCanaryVerifier):
+    """Class-independent replay fallback when no specific verifier is registered.
+
+    It still requires stable repeated control/probe responses and an explicit
+    oracle absent from the benign control; an unsupported class is never an
+    automatic success.
+    """
+
+
 _REGISTRY: tuple[Verifier, ...] = (AuthzMatrixVerifier(), DifferentialCanaryVerifier())
 
 
@@ -186,6 +195,7 @@ def verifier_for(hypothesis_class: HypothesisClass) -> Verifier:
 __all__ = [
     "AuthzMatrixVerifier",
     "DifferentialCanaryVerifier",
+    "GovernedReplayVerifier",
     "ObservedResponse",
     "Verifier",
     "VerifierDecision",

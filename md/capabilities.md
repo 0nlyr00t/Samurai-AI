@@ -60,13 +60,97 @@
   wall time, interventions, invalid actions и false positives из журнала
   событий, сравнение с baseline для регрессий (`eval run`, `eval compare`),
   smoke-сьют `evals/smoke.json` в CI;
+- воспроизводимый live baseline: автоматический launch/teardown loopback
+  vulnerable/patched targets с verified snapshot, dev/holdout split, seed и
+  фактическими model settings; ground truth по independent proof artifacts;
+  paired CLI/TUI reports с validated recall/precision, first-proof cost,
+  coverage/stalls/repeats, failure stages и `eval bench-compare` rollout gates
+  (`md/harness-benchmark.md`);
+- proof correctness: candidate не закрывает vulnerability task/goal, строгий
+  proof требует independent actor и отдельный verification ToolRun; canonical
+  dedup по asset/parameter/root cause/actor, SQLite migration 46, идемпотентные
+  positive/negative learning outcomes только по journaled verdicts;
+- persistent exploration foundation: strict bounded Planner/IntentDraft contracts,
+  admission/dedup/serial prerequisites, scoped negative и evidence-based reopen,
+  atomic worker leases/checkpoints, paginated IntentContext и CAS PlanningProgress;
+  migration 47 фиксирует per-operation writer. Structured Planner и single-flight
+  ExplorationEngine поддерживают coalesced wake, trailing replan и bounded recovery;
+  shadow-private telemetry не создаёт domain mutations. A5 добавляет fenced
+  `run_intent`, normalized UNKNOWN replay guard и CLI/headless/daemon/Swarm intent
+  dispatch за явным `--exploration-mode engine`; A8 подключает TUI/Bench, A9 делает
+  engine+shadow default для новых операций с persisted writer/scheduler и rollback setting.
+  A6 добавляет автоматическую verification queue: finding.created создаёт system
+  `kind=verification` intent, отдельный worker run с `verifier:<verification_run_id>`
+  исполняет governed replay или VerificationService и применяет только строгий
+  validated/false-positive/blocked outcome с идемпотентным learning reward;
+- coverage и completion gate (A7): применимые methodology cells различают covered,
+  exact scoped negative, reasoned not-applicable, waiting и explicit operator waiver
+  (`coverage.waived`); клетку закрывают covered, exact scoped negative или waiver,
+  reasoned `not-applicable` исключён из denominator, а waiting/blocked/exhausted/stale
+  остаются unresolved; Planner выбирает drafts в пределах `MAX_OPEN_INTENTS`, а
+  engine completion блокируется pending coverage, candidate findings, open work,
+  executions/approvals, missing proof и projection issues. Worker получает все parent
+  facts и continuations через пагинацию, не увеличивая 1200-символьный frontier;
+- единый production path (A8): goal-driven TUI engine операции вызывает
+  `SwarmService.drive_engine` в worker thread, legacy loop остаётся для persisted legacy,
+  follow-up создаёт operator intent и reopen-ит terminal planning state, скрытая вкладка
+  работает без UI timer и получает projection revisions. `CompletionPolicy` — единый
+  владелец guarded/operator GoalService.complete; `eval bench` выбирает CLI/TUI adapter и
+  `--exploration-mode legacy|engine` и `--scheduler-mode shadow|ranked`, CLI/TUI scripted
+  engine scenarios дают одинаковую последовательность доменных событий. A8T decision
+  gate отложил пять условных tooling-расширений до paired tool-specific evidence; A9
+  добавил короткие doctrines и A/B `legacy`/`Planner-only`/`Planner + scheduler`;
+- TUI performance baseline (T1): app-scoped thread-safe counters для token callbacks,
+  journal update/mount/scroll (visible и hidden), live flush rate, strip refresh/rebuild
+  и OperationTab creation/mount, SQLite `get/list_runs/settings/events/chat_tail`,
+  switch/token latency, runtime/worker/timer/widget handles и retained ToolBlock lines;
+  repeatable `python -m samurai_ai.tui.perf_bench` сценарии с reference profile и
+  JSON/Markdown отчётом; детерминированные counters проверяются в CI (`tests/tui/test_perf_metrics.py`),
+  а T2–T4 gates используют baseline как before;
+- coalesced invalidation и keyed strip (T2): runtime dirty flags `journal/chrome/view/strip`
+  схлопываются в один Textual callback; persistent keyed `OperationTab`/draft/overflow
+  обновляют только изменившиеся поля через compact summary cache, без `remove_children()`
+  и без SQLite на каждый refresh; 1 Hz tick перерисовывает только активный elapsed/status
+  без chrome SQLite; hidden specialized panes остаются dirty до активации; resize/locale/
+  Swarm меняют visibility без remount. T2 benchmark: 100 strip refresh — 0 create/mount/
+  rebuild и 0 SQLite, 60 idle/active ticks — 0 chrome SQLite;
+- suspended journal и ограниченная память (T3): canonical `LiveProjection` под lock
+  хранит полный partial text, latest tool states, block/operation/generation/revision и
+  bounded overflow marker; worker не делает per-token UI hop, активный журнал дренирует
+  ≤20 Hz, скрытый не выполняет Rich update/mount/scroll и дренирует точно один раз при
+  активации, overflow-resync восстанавливает persisted blocks и накладывает live snapshot;
+  atomic `STREAM_RESET`/finalize и concurrent drain не теряют/дублируют текст. ToolBlock
+  хранит bounded head/tail + run/artifact metadata, полный output читается governed
+  artifact read только при expand/Inspector. T3 report: hidden 40k tokens — 0 hidden Rich
+  ops и exact drain; active max 13 flush/s, visible p95 14ms; retained 4780 из 20000 lines;
+  100 open/close tracemalloc delta 4.5 MiB;
+- TUI lifecycle, races и утечки (T4): runtime registry для main/tool/auxiliary workers,
+  asyncio tasks и timers; close/delete разрешены только при quiescent main/tool
+  execution, auxiliary title/reviewer/prefold отменяются при dispose; generation
+  fences late callbacks, removed journal не принимает writes, shell busy выставляется
+  синхронно, Delete повторно проверяет busy после подтверждения. Close выгружает
+  runtime, Delete отдельно удаляет операцию (FR-118 исправлен). T4 report: 100 open/close
+  cycles — open runtime handles 0→0, last closed runtime handles zero at generation 1/
+  disposed 1, app handles baseline (0 workers, 2 timers, 68 tasks, 59 widgets),
+  tracemalloc delta 4.1 MB, peak RSS 102.4→110.0 MB;
+- TUI engine status (T5): passive `ExplorationEngine.on_progress` observer + per-runtime
+  cache дают hidden/active вкладкам одинаковый persisted planning progress без polling
+  planner/heartbeat/provider; F2 Status/Usage Inspector, `/status` и status bar показывают
+  engine state/reason/next wake и counts из bounded `planning_progress` чтения; strip/tick
+  остаются на cache (0 SQLite). Новые строки RU/EN, SQLite category `engine_status`;
+- A10 cleanup legacy planning loop: production `AgentOrchestrator._plan()` удалён, старый
+  goal-driven TUI loop вынесен в `tui/legacy_chat.py`; compatibility API `run_task`,
+  `resume`, `repair_interrupted`, `_chat_loop` работают через `agents/legacy_planner.py` и
+  `tui/legacy_chat.py` для persisted legacy/rollback операций до 0.21.x
+  (`md/compatibility.md`), engine path их не вызывает; recovery drill и отчёт —
+  `.thinkrail/context/A10-cleanup-report.md`;
 - режимы разрешений `ask`/`yolo`/`never` с переиспользованием approval и бейджами чувствительных путей, plan mode (`Shift-Tab`) по признаку `read_only`, goal mode с бюджетом шагов и времени, steering `Ctrl-S`, shell-режим `!`, `/undo` и `/compact`;
 - три темы (тёмная, светлая, высокий контраст) и свои файлы тем, перебиндинг глобальных клавиш;
 - доски плана и находок (`/tasks`, `/findings`) с действиями и деталями;
 - сессии субагентов `/subagent` и `Ctrl-G`: субагент берёт задачу плана, работает в фоне, виден, останавливается;
 - палитра всех действий `Ctrl-P`, оверлей клавиш `?`, инспектор запуска (`/inspect`, `Ctrl-I`) на восемь групп с пере-проверкой scope, экран приветствия и пустые состояния;
 - RU/EN first-run выбор языка и переключение через `/lang`;
-- SQLite migrations v1–v17, append-only events и optimistic concurrency;
+- SQLite migrations v1–v48, append-only events и optimistic concurrency;
 - CLI и TUI с реальными kernel/recovery/tool/agent/playbook-представлениями;
 - Kill Chain HUD на доказанном состоянии: состояния фаз с критериями из gates и
   артефактов, LOOT со ссылкой на источник, гипотезы с evidence и планом
@@ -129,6 +213,7 @@ samurai run "Lab" --mode ctf-htb --include 192.0.2.1 \
 
 - `samurai finding impact attempt <id> <read|write|auth-bypass|data-export|rce> --evidence <id> [--rollback "…"]` — поднять импакт находки; `finding impact grade <id>` показывает уровень, баллы, порог отчётности и бюджет.
 - `samurai gene list|add|fitness|promote|rollback` — пул эволюционирующих подсказок: ген рождается в тени, фитнес берётся из отчёта eval (`--report`), в промпт идут только активные.
+- `samurai settings get|set <key> <value>` — rollout defaults для новых операций: `agent.exploration_mode=legacy|shadow|engine`, `agent.scheduler_mode=shadow|ranked`.
 - `samurai rules list|add|rm` — поаргументные правила `allow|ask|deny`.
 - `samurai tool install <file> --trusted` и `tool manifests` — инструменты манифестами, правка после установки видна как `tampered`.
 - `samurai sandbox verify` — сходится ли подпись профилей, без записи.

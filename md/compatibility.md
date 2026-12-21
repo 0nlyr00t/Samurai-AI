@@ -25,6 +25,20 @@
   eval suite/report JSON — версионируются полем `version`/`suite_version`;
   reader старой версии формата не обязан читать новую.
 
+## Legacy planning compatibility (A10)
+
+- Production-планирование новых операций идёт через `ExplorationEngine` и
+  `AgentOrchestrator.run_intent()`. Compatibility API для persisted `legacy`
+  операций и rollback `agent.exploration_mode=legacy|shadow`:
+  `AgentOrchestrator.run_task()`, `resume()`, `repair_interrupted()`,
+  `ChatController._chat_loop()`, CLI `agent run` и legacy path `SwarmService`.
+- `_plan()` больше не метод production orchestrator: fixed-step planning живёт в
+  `agents/legacy_planner.py`; старый goal-driven TUI loop — в
+  `tui/legacy_chat.py` за тонким делегатом `_chat_loop()`.
+- Окно поддержки: legacy compatibility API сохраняются через `0.21.x`
+  (включительно); удаление возможно не раньше `0.22.0` и только с записью в
+  changelog. Persisted `legacy` операции продолжают исполняться в этом окне.
+
 ## База данных (SQLite)
 
 - Миграции только вперёд и применяются автоматически при открытии БД

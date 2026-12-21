@@ -11,8 +11,9 @@ from samurai_ai.domain.coverage import (
     MethodologyRule,
     coverage_id,
 )
+from samurai_ai.domain.exploration import ObservationScope
 from samurai_ai.domain.graph import GraphNode, NodeKind, NodeState
-from samurai_ai.domain.hypotheses import hypothesis_coverage
+from samurai_ai.domain.operations import OperationEvent
 from samurai_ai.domain.surface import (
     SurfaceEdge,
     SurfaceKind,
@@ -56,6 +57,7 @@ class CoverageService:
             for node in self.graph.for_operation(operation_id)
             if node.kind is NodeKind.INTENT
         ]
+        waivers = self._waivers(operation_id)
         items: list[CoverageItem] = []
         for node in nodes:
             for rule in self.rules:
@@ -86,23 +88,19 @@ class CoverageService:
                     state = CoverageStatus.NOT_APPLICABLE
                     reason = "prerequisite not observed: " + ", ".join(missing)
                     blocker = "evidence"
-                elif any(
-                    intent.id in hypothesis_coverage([intent]).tested_ids for intent in linked
-                ):
-                    state = CoverageStatus.COVERED
-                    reason = "closed with resolved work evidence"
-                    blocker = ""
-                elif any(intent.state in _OPEN_STATES for intent in linked):
-                    state = CoverageStatus.PENDING
-                    reason = "linked hypothesis is not closed"
-                    blocker = ""
-                elif linked:
-                    state = CoverageStatus.BLOCKED
-                    reason = _terminal_reason(linked)
-                    blocker = "policy"
                 else:
-                    state = CoverageStatus.PENDING
-                    reason = "applicable check is not in the plan"
+                    state, reason, blocker = _linked_outcome(linked, self.graph)
+                waiver = waivers.get(item_id)
+                if (
+                    waiver is not None
+                    and state not in {
+                        CoverageStatus.NOT_APPLICABLE,
+                        CoverageStatus.COVERED,
+                        CoverageStatus.NEGATIVE,
+                    }
+                ):
+                    state = CoverageStatus.WAIVED
+                    reason = f"operator waived: {waiver}"[:500]
                     blocker = ""
                 items.append(
                     CoverageItem(
@@ -121,8 +119,11 @@ class CoverageService:
             CoverageStatus.STALE: 0,
             CoverageStatus.BLOCKED: 1,
             CoverageStatus.PENDING: 2,
-            CoverageStatus.COVERED: 3,
-            CoverageStatus.NOT_APPLICABLE: 4,
+            CoverageStatus.WAITING: 3,
+            CoverageStatus.NEGATIVE: 4,
+            CoverageStatus.COVERED: 5,
+            CoverageStatus.WAIVED: 6,
+            CoverageStatus.NOT_APPLICABLE: 7,
         }
         items.sort(
             key=lambda item: (
@@ -135,12 +136,83 @@ class CoverageService:
         )
         return CoverageSnapshot(operation_id=operation_id, items=tuple(items))
 
-    def drafts(self, operation_id: str) -> tuple[HypothesisDraft, ...]:
+    def drafts(
+        self, operation_id: str, *, snapshot: CoverageSnapshot | None = None
+    ) -> tuple[HypothesisDraft, ...]:
+        """Only pending cells that are not already represented by an intent."""
+        current = snapshot or self.snapshot(operation_id)
         return tuple(
             self._draft(item)
-            for item in self.snapshot(operation_id).items
-            if item.state is CoverageStatus.PENDING
+            for item in current.items
+            if item.state is CoverageStatus.PENDING and not item.linked_intent_ids
         )
+
+    def waive(
+        self,
+        operation_id: str,
+        coverage_id_value: str,
+        reason: str,
+        *,
+        actor: str = "operator",
+    ) -> CoverageItem:
+        """Record an explicit operator waiver for one applicable cell."""
+        if actor != "operator":
+            raise CoverageError("a coverage waiver belongs to the operator")
+        reason = reason.strip()
+        if not reason:
+            raise CoverageError("a coverage waiver needs a reason")
+        item = self.snapshot(operation_id).get(coverage_id_value)
+        if item is None:
+            raise CoverageError("coverage item is unavailable")
+        if item.state is CoverageStatus.NOT_APPLICABLE:
+            raise CoverageError("not-applicable coverage item needs no waiver")
+        if item.state in {
+            CoverageStatus.WAIVED,
+            CoverageStatus.COVERED,
+            CoverageStatus.NEGATIVE,
+        }:
+            return item
+        with self.operations.repository.database.transaction():
+            self.operations.repository.append_event(
+                OperationEvent(
+                    operation_id=operation_id,
+                    event_type="coverage.waived",
+                    payload={
+                        "coverage_id": item.id,
+                        "rule_id": item.rule.id,
+                        "rule_version": item.rule.version,
+                        "surface_node_id": item.node.id,
+                        "reason": reason[:500],
+                        "actor": actor,
+                    },
+                )
+            )
+            graph = GraphService(self.operations, self.kernel, self.graph)
+            for intent in self.graph.for_operation(operation_id):
+                if (
+                    intent.kind is NodeKind.INTENT
+                    and intent.payload.get("coverage_id") == item.id
+                    and intent.state in _TERMINAL_STATES
+                    and intent.payload.get("operator_decision") != "allowed"
+                ):
+                    graph.allow_blocker(intent.id, f"coverage waived: {reason}")
+        updated = self.snapshot(operation_id).get(coverage_id_value)
+        if updated is None:
+            raise CoverageError("coverage item disappeared")
+        return updated
+
+    def _waivers(self, operation_id: str) -> dict[str, str]:
+        waived: dict[str, str] = {}
+        for payload in self.operations.repository.events_of_type(
+            operation_id, "coverage.waived"
+        ):
+            if payload.get("actor") != "operator":
+                continue
+            coverage_id_value = str(payload.get("coverage_id") or "")
+            reason = str(payload.get("reason") or "")
+            if coverage_id_value and reason:
+                waived[coverage_id_value] = reason
+        return waived
 
     def create_hypothesis(
         self, operation_id: str, task_id: str, coverage_id_value: str
@@ -212,6 +284,92 @@ class CoverageService:
 
 _OPEN_STATES = frozenset({NodeState.OPEN, NodeState.RUNNING, NodeState.PAUSED})
 _TERMINAL_STATES = frozenset({NodeState.BLOCKED, NodeState.EXHAUSTED, NodeState.DELETED})
+
+
+def _linked_outcome(
+    linked: tuple[GraphNode, ...], graph: GraphRepository
+) -> tuple[CoverageStatus, str, str]:
+    if not linked:
+        return CoverageStatus.PENDING, "applicable check is not in the plan", ""
+    outcomes = [
+        _intent_outcome(intent, graph.targets(intent.id, "yields"))
+        for intent in linked
+    ]
+    rank = {
+        CoverageStatus.COVERED: 0,
+        CoverageStatus.NEGATIVE: 1,
+        CoverageStatus.WAITING: 2,
+        CoverageStatus.PENDING: 3,
+        CoverageStatus.BLOCKED: 4,
+    }
+    return min(outcomes, key=lambda outcome: rank[outcome[0]])
+
+
+def _intent_outcome(
+    intent: GraphNode, facts: list[GraphNode]
+) -> tuple[CoverageStatus, str, str]:
+    confirmed = [
+        fact
+        for fact in facts
+        if fact.kind is NodeKind.FACT and fact.state is NodeState.CONFIRMED
+    ]
+    if intent.state is NodeState.DONE:
+        if not confirmed:
+            return CoverageStatus.BLOCKED, "closed without confirmed work evidence", "evidence"
+        if any(fact.payload.get("result") != "negative" for fact in confirmed):
+            return CoverageStatus.COVERED, "closed with resolved work evidence", ""
+        if any(_scoped_negative(fact, intent) for fact in confirmed):
+            return CoverageStatus.NEGATIVE, "closed with scoped negative evidence", ""
+        return (
+            CoverageStatus.BLOCKED,
+            "negative evidence lacks an exact observation scope",
+            "evidence",
+        )
+    if intent.state in _OPEN_STATES:
+        if _is_waiting(intent):
+            return (
+                CoverageStatus.WAITING,
+                f"waiting for prerequisite; revisit: {intent.text('revisit_condition')}"[:500],
+                "",
+            )
+        return CoverageStatus.PENDING, "linked hypothesis is not closed", ""
+    if intent.state in _TERMINAL_STATES:
+        if _is_waiting(intent):
+            return (
+                CoverageStatus.WAITING,
+                f"waiting for prerequisite; revisit: {intent.text('revisit_condition')}"[:500],
+                "",
+            )
+        return CoverageStatus.BLOCKED, _terminal_reason((intent,)), "policy"
+    return CoverageStatus.PENDING, "linked hypothesis is not closed", ""
+
+
+def _is_waiting(intent: GraphNode) -> bool:
+    payload = intent.payload
+    revisit = str(payload.get("revisit_condition") or "").strip()
+    if not revisit:
+        return False
+    prerequisites = payload.get("prerequisite_ids")
+    not_before = payload.get("not_before")
+    return bool(prerequisites) or bool(not_before)
+
+
+def _scoped_negative(fact: GraphNode, intent: GraphNode) -> bool:
+    raw = fact.payload.get("observation_scope")
+    if not isinstance(raw, dict) or not raw:
+        return False
+    try:
+        scope = ObservationScope.model_validate(raw)
+    except ValueError:
+        return False
+    raw_intent = intent.payload.get("observation_scope")
+    if isinstance(raw_intent, dict) and raw_intent:
+        try:
+            intended = ObservationScope.model_validate(raw_intent)
+        except ValueError:
+            return False
+        return scope.same_boundaries(intended)
+    return True
 
 
 def _scope_target(node: SurfaceNode) -> str:

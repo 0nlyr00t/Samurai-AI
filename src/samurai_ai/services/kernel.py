@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import sqlite3
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from typing import Any
@@ -9,6 +10,7 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict
 
 from samurai_ai.domain.evidence import (
+    PROOF_RUN_STATUSES,
     EvidenceKind,
     EvidenceRef,
     EvidenceRole,
@@ -17,7 +19,10 @@ from samurai_ai.domain.evidence import (
     fact_has_artifacts,
     fact_is_positive,
     fact_is_proven,
+    is_independent_actor,
 )
+from samurai_ai.domain.exploration import ExplorationMode
+from samurai_ai.domain.finding_identity import FindingIdentity, finding_dedup_key
 from samurai_ai.domain.graph import NodeKind
 from samurai_ai.domain.hypotheses import hypothesis_coverage
 from samurai_ai.domain.kernel import (
@@ -45,6 +50,7 @@ from samurai_ai.domain.kernel import (
 )
 from samurai_ai.domain.operations import Operation, OperationEvent, OperationStatus
 from samurai_ai.services.operations import OperationService
+from samurai_ai.storage.execution import ToolRunRepository
 from samurai_ai.storage.graph import GraphRepository
 from samurai_ai.storage.kernel import KernelConflictError, KernelRepository
 
@@ -65,6 +71,13 @@ class ApprovalNotFoundError(LookupError):
 
 class FindingNotFoundError(LookupError):
     pass
+
+
+class DuplicateFindingError(KernelError):
+    def __init__(self, dedup_key: str, existing_finding_id: str) -> None:
+        self.dedup_key = dedup_key
+        self.existing_finding_id = existing_finding_id
+        super().__init__(f"finding duplicates {existing_finding_id} by canonical identity")
 
 
 class KernelSummary(BaseModel):
@@ -222,7 +235,7 @@ class KernelService:
             raise TaskEvidenceError(
                 f"task {task_id} has unapproved blockers: " + ", ".join(coverage.unapproved_ids)
             )
-        if no_finding.strip() and self._task_has_finding(operation_id, task_id):
+        if no_finding.strip() and self._task_has_any_finding(operation_id, task_id):
             raise TaskEvidenceError(
                 f"task {task_id} already has a finding; no_finding contradicts it"
             )
@@ -230,6 +243,7 @@ class KernelService:
             no_finding.strip()
             and task.outcome is TaskOutcomeKind.FINDING
             and self._task_has_positive_facts(operation_id, task_id)
+            and not self._task_has_false_positive_finding(operation_id, task_id)
         ):
             raise TaskEvidenceError(
                 f"task {task_id} has positive artifact-backed facts; "
@@ -246,10 +260,12 @@ class KernelService:
             # An evidence-backed answer or recon map is a complete result even
             # when it contains no vulnerability finding.
             return
-        if not no_finding.strip() and not self._task_has_finding(operation_id, task_id):
+        if not no_finding.strip() and not self._task_has_validated_finding(
+            operation_id, task_id
+        ):
             raise TaskEvidenceError(
-                f"task {task_id} produced no finding: propose_finding with an artifact "
-                "id, or close it with the reason explicitly — "
+                f"task {task_id} produced no finding with validated proof: "
+                "propose and independently validate a finding, or close it explicitly — "
                 '{"type":"complete_task","no_finding":"<why>"}'  # noqa: E501
             )
 
@@ -265,17 +281,47 @@ class KernelService:
             for node in self.graph.for_task(task_id, operation_id)
         )
 
-    def _task_has_finding(self, operation_id: str, task_id: str) -> bool:
-        """A finding proven by one of this task's own artifacts."""
+    def _task_has_any_finding(self, operation_id: str, task_id: str) -> bool:
+        """Any unresolved or validated finding contradicts a negative verdict."""
+        return any(
+            finding.status is not FindingStatus.FALSE_POSITIVE
+            for finding in self._task_findings(operation_id, task_id)
+        )
+
+    def _task_has_false_positive_finding(
+        self, operation_id: str, task_id: str
+    ) -> bool:
+        """An independently refuted finding is the proven no-vulnerability reason."""
+        return any(
+            finding.status is FindingStatus.FALSE_POSITIVE
+            for finding in self._task_findings(operation_id, task_id)
+        )
+
+    def _task_has_validated_finding(self, operation_id: str, task_id: str) -> bool:
+        """Only an independently reviewed finding can close vulnerability work."""
+        from samurai_ai.services.proof import ProofVerifier
+
+        verified_ids = {
+            proof.finding.id
+            for proof in ProofVerifier(self.operations, self).verified_findings(operation_id)
+        }
+        return any(
+            finding.id in verified_ids
+            for finding in self._task_findings(operation_id, task_id)
+        )
+
+    def _task_findings(self, operation_id: str, task_id: str) -> tuple[Finding, ...]:
         own = {
             artifact.id
             for artifact in self.kernel.list_artifacts(operation_id)
             if artifact.task_id == task_id
         }
         if not own:
-            return False
-        return any(
-            own & set(finding.evidence_ids) for finding in self.kernel.list_findings(operation_id)
+            return ()
+        return tuple(
+            finding
+            for finding in self.kernel.list_findings(operation_id)
+            if own & set(finding.evidence_ids)
         )
 
     def _task_has_evidence(self, operation_id: str, task_id: str) -> bool:
@@ -533,22 +579,94 @@ class KernelService:
         severity: FindingSeverity = FindingSeverity.INFO,
         summary: str = "",
         remediation: str = "",
+        *,
+        proposed_by: str = "system",
+        proposing_run_ids: Iterable[str] = (),
+        identity: FindingIdentity | None = None,
+        enforce_dedup: bool = True,
+        verification_task_id: str | None = None,
+        verification_parent_fact_id: str | None = None,
     ) -> Finding:
         self.operations.get(operation_id)
+        proposal_runs = tuple(
+            dict.fromkeys(run_id.strip() for run_id in proposing_run_ids if run_id.strip())
+        )[-64:]
         finding = Finding(
             operation_id=operation_id,
             title=title,
             severity=severity,
             summary=summary,
             remediation=remediation,
+            proposed_by=proposed_by.strip()[:200] or "system",
+            proposing_run_ids=proposal_runs,
+            asset=identity.asset if identity is not None else "",
+            parameter=identity.parameter if identity is not None else "",
+            root_cause=identity.root_cause if identity is not None else "",
+            actor=identity.actor if identity is not None else "",
+            evidence_hash=identity.evidence_hash if identity is not None else "",
+            dedup_key=identity.key if identity is not None and enforce_dedup else "",
         )
+        existing = self.find_finding_duplicate(operation_id, finding.dedup_key)
+        if existing is not None:
+            raise DuplicateFindingError(finding.dedup_key, existing.id)
         event = OperationEvent(
             operation_id=operation_id,
             event_type="finding.created",
-            payload={"finding_id": finding.id, "severity": severity.value},
+            payload={
+                "finding_id": finding.id,
+                "severity": severity.value,
+                "proposed_by": finding.proposed_by,
+                "proposing_run_ids": list(proposal_runs),
+                "dedup_key": finding.dedup_key,
+            },
         )
-        self.kernel.add_finding(finding, event)
+        with self.kernel.database.transaction():
+            try:
+                self.kernel.add_finding(finding, event)
+            except sqlite3.IntegrityError:
+                existing = self.find_finding_duplicate(operation_id, finding.dedup_key)
+                if existing is None:
+                    raise
+                raise DuplicateFindingError(finding.dedup_key, existing.id) from None
+            self._ensure_verification_intent(
+                finding,
+                task_id=verification_task_id,
+                parent_fact_id=verification_parent_fact_id,
+            )
         return finding
+
+    def _ensure_verification_intent(
+        self,
+        finding: Finding,
+        *,
+        task_id: str | None = None,
+        parent_fact_id: str | None = None,
+    ) -> None:
+        writer = self.operations.exploration_writer(finding.operation_id)
+        if writer.exploration_mode is not ExplorationMode.ENGINE:
+            return
+        # Local import avoids a service-layer cycle: GraphService needs this
+        # KernelService for evidence and plan invariants.
+        from samurai_ai.services.graph import GraphService
+
+        GraphService(self.operations, self, self.graph).ensure_verification_intent(
+            finding.operation_id,
+            finding.id,
+            task_id=task_id,
+            parent_fact_id=parent_fact_id,
+        )
+
+    def find_finding_duplicate(self, operation_id: str, dedup_key: str) -> Finding | None:
+        if not dedup_key:
+            return None
+        return next(
+            (
+                finding
+                for finding in self.kernel.list_findings(operation_id)
+                if finding_dedup_key(finding) == dedup_key
+            ),
+            None,
+        )
 
     def mark_fixed(self, finding_id: str) -> Finding:
         finding = self._get_finding(finding_id)
@@ -576,13 +694,30 @@ class KernelService:
         self.kernel.save_finding(finding, expected_version, event)
         return finding
 
-    def attach_evidence(self, finding_id: str, artifact_id: str) -> Finding:
+    def attach_evidence(
+        self, finding_id: str, artifact_id: str, *, proposal: bool = True
+    ) -> Finding:
         finding = self._get_finding(finding_id)
         if finding.status not in (FindingStatus.CANDIDATE, FindingStatus.VALIDATING):
             raise FindingStateError(
                 f"finding {finding_id} cannot accept unresolved evidence in {finding.status.value}"
             )
-        return self._attach_artifact(finding, artifact_id, bump_version=False)
+        return self._attach_artifact(
+            finding, artifact_id, bump_version=False, proposal=proposal
+        )
+
+    def merge_finding_evidence(
+        self, finding_id: str, artifact_ids: Iterable[str]
+    ) -> Finding:
+        """Fold new proof into a canonical duplicate without creating a second row."""
+        finding = self._get_finding(finding_id)
+        if finding.status not in (FindingStatus.CANDIDATE, FindingStatus.VALIDATING):
+            # A duplicate proposal is not independent verification of new evidence.
+            return finding
+        for artifact_id in artifact_ids:
+            if artifact_id not in finding.evidence_ids:
+                finding = self.attach_evidence(finding_id, artifact_id)
+        return finding
 
     def attach_resolved_evidence(self, finding_id: str, artifact_id: str) -> Finding:
         """Attach resolver-checked evidence after validation and invalidate old reports."""
@@ -601,7 +736,12 @@ class KernelService:
         return self._attach_artifact(finding, artifact_id, bump_version=True)
 
     def _attach_artifact(
-        self, finding: Finding, artifact_id: str, *, bump_version: bool
+        self,
+        finding: Finding,
+        artifact_id: str,
+        *,
+        bump_version: bool,
+        proposal: bool = False,
     ) -> Finding:
         artifact = self.kernel.get_artifact(artifact_id)
         if artifact is None or artifact.operation_id != finding.operation_id:
@@ -611,6 +751,10 @@ class KernelService:
         expected_version = finding.version
         is_new = artifact_id not in finding.evidence_ids
         finding.attach_evidence(artifact_id)
+        if proposal and artifact.source_run_id:
+            finding.proposing_run_ids = tuple(
+                dict.fromkeys((*finding.proposing_run_ids, artifact.source_run_id))
+            )[-64:]
         if bump_version and is_new:
             finding.evidence_version += 1
         event = OperationEvent(
@@ -620,6 +764,7 @@ class KernelService:
                 "finding_id": finding.id,
                 "artifact_id": artifact_id,
                 "evidence_version": finding.evidence_version,
+                "proposing_run_ids": list(finding.proposing_run_ids),
             },
         )
         self.kernel.save_finding(finding, expected_version, event)
@@ -639,6 +784,27 @@ class KernelService:
             raise ArtifactError("finding validation requires an independent verifier or operator")
         selected = proof or self._infer_finding_proof(finding)
         resolved = EvidenceResolver(self.operations, self).validate_finding(finding, selected)
+        independent = is_independent_actor(verifier)
+        distinct_runs = bool(finding.proposing_run_ids) and (
+            selected.source.id not in finding.proposing_run_ids
+        )
+        if not independent or not distinct_runs:
+            raise ArtifactError(
+                "finding validation requires a verification ToolRun distinct from "
+                "every proposing ToolRun"
+            )
+        runs = ToolRunRepository(self.kernel.database)
+        for proposing_run_id in finding.proposing_run_ids:
+            proposing_run = runs.get_run(proposing_run_id)
+            if (
+                proposing_run is None
+                or proposing_run.operation_id != finding.operation_id
+                or proposing_run.status not in PROOF_RUN_STATUSES
+            ):
+                raise ArtifactError(
+                    "finding proposal lineage contains a missing, foreign or "
+                    "non-terminal ToolRun"
+                )
         expected_version = finding.version
         if finding.status == FindingStatus.CANDIDATE:
             finding.begin_validation()
@@ -650,6 +816,9 @@ class KernelService:
                 "finding_id": finding_id,
                 "verifier": verifier.strip()[:200],
                 "proof_status": "verified",
+                "proposed_by": finding.proposed_by,
+                "proposing_run_ids": list(finding.proposing_run_ids),
+                "verification_run_id": selected.source.id,
                 "evidence_refs": [item.ref.model_dump(mode="json") for item in resolved],
                 "expected_failure": (
                     selected.oracle.model_dump(mode="json") if selected.oracle is not None else None
@@ -660,33 +829,97 @@ class KernelService:
         return finding
 
     def _infer_finding_proof(self, finding: Finding) -> FindingProof:
+        candidates: list[Artifact] = []
         for artifact_id in finding.evidence_ids:
             artifact = self.kernel.get_artifact(artifact_id)
-            if artifact is None or artifact.operation_id != finding.operation_id:
-                continue
-            if artifact.source_run_id:
-                return FindingProof(
-                    source=EvidenceRef(
-                        kind=EvidenceKind.RUN,
-                        id=artifact.source_run_id,
-                        role=EvidenceRole.SOURCE,
-                    ),
-                    reproduction=EvidenceRef(
-                        kind=EvidenceKind.ARTIFACT,
-                        id=artifact.id,
-                        role=EvidenceRole.REPRODUCTION,
-                    ),
-                )
+            if (
+                artifact is not None
+                and artifact.operation_id == finding.operation_id
+                and artifact.source_run_id
+            ):
+                candidates.append(artifact)
+        # Verification evidence is attached after proposal evidence. Prefer a
+        # genuinely separate ToolRun instead of turning the proposal into proof.
+        candidates.sort(key=lambda item: item.source_run_id in finding.proposing_run_ids)
+        for artifact in candidates:
+            assert artifact.source_run_id is not None
+            return FindingProof(
+                source=EvidenceRef(
+                    kind=EvidenceKind.RUN,
+                    id=artifact.source_run_id,
+                    role=EvidenceRole.SOURCE,
+                ),
+                reproduction=EvidenceRef(
+                    kind=EvidenceKind.ARTIFACT,
+                    id=artifact.id,
+                    role=EvidenceRole.REPRODUCTION,
+                ),
+            )
         raise ArtifactError(f"finding {finding.id} needs a source run and bound reproduction proof")
 
-    def mark_false_positive(self, finding_id: str) -> Finding:
+    def mark_false_positive(
+        self, finding_id: str, *, verifier: str = "operator"
+    ) -> Finding:
         finding = self._get_finding(finding_id)
         expected_version = finding.version
         finding.mark_false_positive()
         event = OperationEvent(
             operation_id=finding.operation_id,
             event_type="finding.marked-false-positive",
-            payload={"finding_id": finding_id},
+            payload={
+                "finding_id": finding_id,
+                "verifier": verifier.strip()[:200] or "operator",
+            },
+        )
+        self.kernel.save_finding(finding, expected_version, event)
+        return finding
+
+    def reopen_finding(
+        self,
+        finding_id: str,
+        artifact_ids: Iterable[str],
+        *,
+        proposing_run_ids: Iterable[str] = (),
+    ) -> Finding:
+        """A new proposal after independent refutation gets fresh evidence."""
+        finding = self._get_finding(finding_id)
+        artifacts = tuple(dict.fromkeys(artifact_ids))
+        expected_version = finding.version
+        finding.reopen_candidate()
+        for artifact_id in artifacts:
+            artifact = self.kernel.get_artifact(artifact_id)
+            if artifact is None or artifact.operation_id != finding.operation_id:
+                raise ArtifactError(
+                    f"evidence artifact {artifact_id} not found in operation "
+                    f"{finding.operation_id}"
+                )
+            finding.attach_evidence(artifact_id)
+        source_runs = []
+        for artifact_id in artifacts:
+            artifact = self.kernel.get_artifact(artifact_id)
+            if artifact is not None and artifact.source_run_id:
+                source_runs.append(artifact.source_run_id)
+        runs = tuple(
+            dict.fromkeys(
+                run_id
+                for run_id in (*proposing_run_ids, *source_runs)
+                if run_id
+            )
+        )
+        if runs:
+            finding.proposing_run_ids = tuple(
+                dict.fromkeys((*finding.proposing_run_ids, *runs))
+            )[-64:]
+        finding.evidence_version += 1
+        event = OperationEvent(
+            operation_id=finding.operation_id,
+            event_type="finding.reopened",
+            payload={
+                "finding_id": finding_id,
+                "artifact_ids": list(artifacts),
+                "proposing_run_ids": list(runs),
+                "evidence_version": finding.evidence_version,
+            },
         )
         self.kernel.save_finding(finding, expected_version, event)
         return finding
@@ -767,6 +1000,11 @@ class KernelService:
         ]
         if open_findings:
             raise KernelPreconditionError(f"findings not resolved: {', '.join(open_findings)}")
+
+    def complete_exploration_operation(self, operation_id: str) -> Operation:
+        """Apply the normal completion gate plus an atomic all-goals guard."""
+        self._validate_complete(operation_id)
+        return self.operations.complete_exploration(operation_id)
 
     def summary(self, operation_id: str) -> KernelSummary:
         self.operations.get(operation_id)

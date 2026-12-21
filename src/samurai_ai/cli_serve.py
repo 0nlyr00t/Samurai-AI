@@ -200,8 +200,52 @@ def _build_methods(database_path: Path | None) -> tuple[RpcServer, Any]:
 
     waiter = ApprovalWaiter(still_pending)
 
-    async def work(handle: RunHandle) -> None:
-        """Work the plan: each swarm only reaches the tasks ready when it starts."""
+    async def work(handle: RunHandle) -> Any:
+        """Drive the operation's persisted writer, never a process-global mode."""
+        from samurai_ai.domain.exploration import ExplorationMode
+        from samurai_ai.domain.swarm import SwarmStatus
+
+        if (
+            operations.exploration_writer(handle.operation_id).exploration_mode
+            is ExplorationMode.ENGINE
+        ):
+            # Structured planning requires an existing approved model call. Ask
+            # before constructing an engine or invoking its Planner, and keep the
+            # wait bounded and cancellable like the rest of the daemon run.
+            approval = await asyncio.to_thread(
+                swarm_service.prepare_model_approval,
+                handle.operation_id,
+                handle.route,
+            )
+            waited = 0.0
+            while still_pending(approval.id):
+                if handle.stop_event.is_set() or waited >= waiter.wait_seconds:
+                    return SwarmStatus.FAILED
+                await asyncio.sleep(waiter.poll_seconds)
+                waited += waiter.poll_seconds
+            decided = kernel_service.kernel.get_approval(approval.id)
+            if (
+                handle.stop_event.is_set()
+                or decided is None
+                or decided.status is not ApprovalStatus.APPROVED
+            ):
+                return SwarmStatus.FAILED
+            result = await asyncio.to_thread(
+                swarm_service.drive_engine,
+                handle.operation_id,
+                handle.route,
+                created_by=handle.created_by,
+                approval_id=approval.id,
+                approval_resolver=waiter,
+                stop_event=handle.stop_event,
+                task_ids=handle.task_ids,
+            )
+            if result.reason:
+                handle.detail = result.reason
+            return result.outcome
+
+        # Legacy behavior is intentionally unchanged: each swarm reaches only
+        # the tasks ready when it starts, and no engine limits/waits leak in.
         while not handle.stop_event.is_set():
             candidates = swarm_service.ready_tasks(handle.operation_id)
             ready = [
@@ -210,7 +254,7 @@ def _build_methods(database_path: Path | None) -> tuple[RpcServer, Any]:
                 if handle.task_ids is None or task.id in set(handle.task_ids)
             ]
             if not ready:
-                return
+                return None
             await asyncio.to_thread(
                 swarm_service.start,
                 handle.operation_id,
@@ -220,6 +264,7 @@ def _build_methods(database_path: Path | None) -> tuple[RpcServer, Any]:
                 approval_resolver=waiter,
                 stop_event=handle.stop_event,
             )
+        return None
 
     runs = RunRegistry(work, journal)
     _reconcile_interrupted(services, journal, repository)
@@ -265,6 +310,13 @@ def _build_methods(database_path: Path | None) -> tuple[RpcServer, Any]:
             raise MethodError("missing", "model_id is required")
         route += [str(item) for item in (params.get("fallbacks") or []) if item]
         task_ids = params.get("task_ids")
+        from samurai_ai.domain.exploration import ExplorationMode
+
+        writer = operations.exploration_writer(operation.id)
+        if task_ids is not None and writer.exploration_mode is ExplorationMode.ENGINE:
+            tasks = [str(task) for task in task_ids]
+            if len(set(tasks)) != len(tasks):
+                raise MethodError("invalid-selection", "duplicate task ids in selection")
         try:
             handle = runs.start(
                 operation.id,
