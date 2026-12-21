@@ -1,4 +1,4 @@
-"""Compatibility adapter for the pre-engine fixed-step task planner.
+"""Compatibility adapter for the pre-engine fixed-step task master.
 
 ``AgentOrchestrator.run_task`` and ``resume`` remain supported compatibility
 APIs for persisted legacy operations and rollout rollback. New production work
@@ -13,14 +13,14 @@ import threading
 from typing import Any, cast
 
 from samurai_ai.agents.blackboard import Blackboard
-from samurai_ai.agents.parser import parse_planner_output
+from samurai_ai.agents.parser import parse_master_output
 from samurai_ai.agents.specializations import profile_for
 from samurai_ai.domain.agents import AgentRun
 
 LEGACY_MAX_BLACKBOARD_ITEMS = 20
 
-PLANNER_INSTRUCTION = (
-    "You are the planner of a governed security operation. Decompose the "
+MASTER_INSTRUCTION = (
+    "You are the master of a governed security operation. Decompose the "
     "task into at most 4 concrete steps. Respond with exactly one JSON "
     'object: {"steps": ["step one", "step two"]}. No prose.'
 )
@@ -47,7 +47,7 @@ def plan_legacy_task(
     core = orchestrator.execution.context.core(operation_id, run.task_id)
     frontier = orchestrator.work.graph.frontier(run.task_id, operation_id)
     prompt = (
-        f"{PLANNER_INSTRUCTION}{profile_for(run.specialization).planner_focus}\n"
+        f"{MASTER_INSTRUCTION}{profile_for(run.specialization).master_focus}\n"
         f"{core.content}\n"
         f"Current work:\n{frontier or '(none)'}\n"
         f"{orchestrator._genes_excerpt()}"
@@ -61,7 +61,7 @@ def plan_legacy_task(
         operation_id,
         run,
         prompt,
-        parse_planner_output,
+        parse_master_output,
         approval_id,
         approval_resolver=approval_resolver,
         model_approvals=model_approvals,
@@ -75,4 +75,4 @@ def plan_legacy_task(
     return cast("tuple[str, ...]", output.steps)
 
 
-__all__ = ["LEGACY_MAX_BLACKBOARD_ITEMS", "PLANNER_INSTRUCTION", "plan_legacy_task"]
+__all__ = ["LEGACY_MAX_BLACKBOARD_ITEMS", "MASTER_INSTRUCTION", "plan_legacy_task"]

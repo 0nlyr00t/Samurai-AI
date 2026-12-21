@@ -1546,6 +1546,11 @@ ALTER TABLE operation_exploration ADD COLUMN scheduler_mode TEXT NOT NULL
 """
 
 
+_MIGRATION_49 = """
+ALTER TABLE exploration_nodes RENAME COLUMN planner_round_id TO master_round_id;
+"""
+
+
 _MIGRATION_47 = """
 CREATE TABLE IF NOT EXISTS operation_exploration (
     operation_id TEXT PRIMARY KEY REFERENCES operations(id) ON DELETE CASCADE,
@@ -1661,6 +1666,7 @@ _MIGRATIONS: tuple[tuple[int, str], ...] = (
     (46, _MIGRATION_46),
     (47, _MIGRATION_47),
     (48, _MIGRATION_48),
+    (49, _MIGRATION_49),
 )
 
 

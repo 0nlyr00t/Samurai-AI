@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import threading
+import time
 from collections.abc import Iterable
 from typing import Any
 
@@ -15,6 +17,38 @@ BUDGET_KEY_PREFIX = "budget."
 class BudgetExceededError(ModelError):
     failure_class = FailureClass.BUDGET
     external_outcome = ExternalOutcome.NOT_ATTEMPTED
+
+
+class SharedStepBudget:
+    """Thread-safe step and wall-deadline budget shared by one engine batch."""
+
+    def __init__(
+        self, max_steps: int | None, *, deadline_monotonic: float | None = None
+    ) -> None:
+        if max_steps is not None and max_steps < 0:
+            raise ValueError("shared step budget cannot be negative")
+        self._remaining = max_steps
+        self.deadline_monotonic = deadline_monotonic
+        self._lock = threading.Lock()
+
+    def reserve(self) -> bool:
+        """Atomically take one turn; false when steps or wall time are spent."""
+        with self._lock:
+            if (
+                self.deadline_monotonic is not None
+                and time.monotonic() > self.deadline_monotonic
+            ):
+                return False
+            if self._remaining is not None:
+                if self._remaining <= 0:
+                    return False
+                self._remaining -= 1
+            return True
+
+    @property
+    def remaining(self) -> int | None:
+        with self._lock:
+            return self._remaining
 
 
 class ModelBudget(BaseModel):

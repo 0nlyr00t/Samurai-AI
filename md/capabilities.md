@@ -22,7 +22,7 @@
 - prompt-injection warnings и `untrusted-external` trust label;
 - LLM provider abstraction (openai-compatible, anthropic, gemini, ollama),
   ModelRouter с retry/fallback, per-operation budgets и оркестратор
-  Planner/Executor/Parser/Verifier с закрытой command schema;
+  Master/Executor/Parser/Verifier с закрытой command schema;
 - Bug Bounty playbook: program rules, scope-enforced asset ledger с diff,
   dedup находок по fingerprint, governed gates;
 - отчеты (Markdown/JSON) только из validated findings, evidence package
@@ -70,10 +70,10 @@
   proof требует independent actor и отдельный verification ToolRun; canonical
   dedup по asset/parameter/root cause/actor, SQLite migration 46, идемпотентные
   positive/negative learning outcomes только по journaled verdicts;
-- persistent exploration foundation: strict bounded Planner/IntentDraft contracts,
+- persistent exploration foundation: strict bounded Master/IntentDraft contracts,
   admission/dedup/serial prerequisites, scoped negative и evidence-based reopen,
   atomic worker leases/checkpoints, paginated IntentContext и CAS PlanningProgress;
-  migration 47 фиксирует per-operation writer. Structured Planner и single-flight
+  migration 47 фиксирует per-operation writer. Structured Master и single-flight
   ExplorationEngine поддерживают coalesced wake, trailing replan и bounded recovery;
   shadow-private telemetry не создаёт domain mutations. A5 добавляет fenced
   `run_intent`, normalized UNKNOWN replay guard и CLI/headless/daemon/Swarm intent
@@ -87,7 +87,7 @@
   exact scoped negative, reasoned not-applicable, waiting и explicit operator waiver
   (`coverage.waived`); клетку закрывают covered, exact scoped negative или waiver,
   reasoned `not-applicable` исключён из denominator, а waiting/blocked/exhausted/stale
-  остаются unresolved; Planner выбирает drafts в пределах `MAX_OPEN_INTENTS`, а
+  остаются unresolved; Master выбирает drafts в пределах `MAX_OPEN_INTENTS`, а
   engine completion блокируется pending coverage, candidate findings, open work,
   executions/approvals, missing proof и projection issues. Worker получает все parent
   facts и continuations через пагинацию, не увеличивая 1200-символьный frontier;
@@ -99,7 +99,7 @@
   `--exploration-mode legacy|engine` и `--scheduler-mode shadow|ranked`, CLI/TUI scripted
   engine scenarios дают одинаковую последовательность доменных событий. A8T decision
   gate отложил пять условных tooling-расширений до paired tool-specific evidence; A9
-  добавил короткие doctrines и A/B `legacy`/`Planner-only`/`Planner + scheduler`;
+  добавил короткие doctrines и A/B `legacy`/`Master-only`/`Master + scheduler`;
 - TUI performance baseline (T1): app-scoped thread-safe counters для token callbacks,
   journal update/mount/scroll (visible и hidden), live flush rate, strip refresh/rebuild
   и OperationTab creation/mount, SQLite `get/list_runs/settings/events/chat_tail`,
@@ -135,12 +135,12 @@
   tracemalloc delta 4.1 MB, peak RSS 102.4→110.0 MB;
 - TUI engine status (T5): passive `ExplorationEngine.on_progress` observer + per-runtime
   cache дают hidden/active вкладкам одинаковый persisted planning progress без polling
-  planner/heartbeat/provider; F2 Status/Usage Inspector, `/status` и status bar показывают
+  master/heartbeat/provider; F2 Status/Usage Inspector, `/status` и status bar показывают
   engine state/reason/next wake и counts из bounded `planning_progress` чтения; strip/tick
   остаются на cache (0 SQLite). Новые строки RU/EN, SQLite category `engine_status`;
 - A10 cleanup legacy planning loop: production `AgentOrchestrator._plan()` удалён, старый
   goal-driven TUI loop вынесен в `tui/legacy_chat.py`; compatibility API `run_task`,
-  `resume`, `repair_interrupted`, `_chat_loop` работают через `agents/legacy_planner.py` и
+  `resume`, `repair_interrupted`, `_chat_loop` работают через `agents/legacy_master.py` и
   `tui/legacy_chat.py` для persisted legacy/rollback операций до 0.21.x
   (`md/compatibility.md`), engine path их не вызывает; recovery drill и отчёт —
   `.thinkrail/context/A10-cleanup-report.md`;

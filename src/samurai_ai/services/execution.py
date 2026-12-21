@@ -48,7 +48,11 @@ from samurai_ai.services.context import ContextService
 from samurai_ai.services.execution_scheduler import ExecutionScheduler
 from samurai_ai.services.exploits import ExploitArtifactStore
 from samurai_ai.services.fuzzing import FuzzingService
-from samurai_ai.services.kernel import ApprovalNotFoundError, KernelService
+from samurai_ai.services.kernel import (
+    ApprovalNotFoundError,
+    KernelPreconditionError,
+    KernelService,
+)
 from samurai_ai.services.killchain import KillchainService
 from samurai_ai.services.observations import ObservationService
 from samurai_ai.services.operations import OperationService
@@ -182,7 +186,7 @@ class ToolExecutionService:
         return self.runs.list_runs(operation_id, status)
 
     def reconcile_runs(self, operation_id: str, actor: str = "operator") -> list[str]:
-        """Mark queued/running runs as failed after a crash; never retried."""
+        """Settle queued/running runs after a crash without replaying either."""
         self.operations.get(operation_id)
         return self.runs.mark_in_flight_failed(operation_id, actor)
 
@@ -270,6 +274,10 @@ class ToolExecutionService:
                 ),
             )
         operation = self.operations.get(operation_id)
+        try:
+            self.kernel.require_executable_plan(operation_id, required=False)
+        except KernelPreconditionError as exc:
+            raise ToolStateError(str(exc)) from exc
         if intent_id is not None:
             if task_id is None:
                 raise ActionAttributionError("intent attribution requires a task")
@@ -312,6 +320,18 @@ class ToolExecutionService:
         secret_validator = getattr(adapter, "validate_secrets", None)
         if callable(secret_validator):
             secret_validator(validated)
+        # The operator's answer comes before any vault read or adapter preflight:
+        # a denied call must not resolve secrets, and a resolved secret must be
+        # registered in the redactor before parameters are recorded.
+        approval = self._resolve_approval(
+            operation_id,
+            definition,
+            task_id,
+            approval_id,
+            approval_resolver,
+            allowed_by_rule=decision is not None and decision.is_allowed,
+            rule_label=(decision.rule.format() if decision is not None and decision.rule else ""),
+        )
         resolved_secrets: list[str] = []
         resolved = self._resolve_params(
             validated,
@@ -337,15 +357,6 @@ class ToolExecutionService:
             # the tool builds its own env at invoke time, so the injected values
             # travel with the parameters rather than in a local copy
             resolved[SECRET_ENV_KEY] = injected
-        approval = self._resolve_approval(
-            operation_id,
-            definition,
-            task_id,
-            approval_id,
-            approval_resolver,
-            allowed_by_rule=decision is not None and decision.is_allowed,
-            rule_label=(decision.rule.format() if decision is not None and decision.rule else ""),
-        )
         redacted_params, _ = self._redact_params(validated)
 
         run = ToolRun(

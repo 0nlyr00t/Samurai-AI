@@ -36,7 +36,8 @@ from samurai_ai.domain.exploration import (
     ObservationScope,
     PlanningWait,
     intent_dedup_key,
-)
+    intent_direction_key,
+ )
 from samurai_ai.domain.graph import (
     FACT_SUMMARY_MAX,
     FRONTIER_MAX_CHARS,
@@ -419,9 +420,9 @@ class GraphService:
         round_token: str,
         now: datetime | None = None,
     ) -> GraphNode:
-        """Validate and persist one planner draft without enabling legacy execution."""
+        """Validate and persist one master draft without enabling legacy execution."""
         if not round_id.strip():
-            raise GraphInvariantError("an admitted intent needs a planner round id")
+            raise GraphInvariantError("an admitted intent needs a master round id")
         draft = self._bind_coverage(operation_id, draft)
         database = self.operations.repository.database
         with database.transaction():
@@ -463,9 +464,20 @@ class GraphService:
                 if prerequisite.state in (NodeState.DELETED, NodeState.DISMISSED):
                     raise GraphInvariantError(f"prerequisite {prerequisite_id} is deleted")
             dedup_key = intent_dedup_key(draft)
+            direction_key = intent_direction_key(
+                draft.title,
+                kind=draft.kind.value,
+                goal_id=draft.goal_id,
+                coverage_id=draft.coverage_id,
+                observation_scope=draft.observation_scope,
+            )
             for existing in self.graph.for_task(draft.task_id, operation_id):
                 if existing.kind is not NodeKind.INTENT:
                     continue
+                if existing.open and (
+                    _node_direction_key(existing) == direction_key
+                ):
+                    raise GraphInvariantError(f"active duplicate of intent {existing.id}")
                 if existing.payload.get("dedup_key") != dedup_key:
                     continue
                 if existing.open:
@@ -488,7 +500,7 @@ class GraphService:
                     dedup_key, writer_epoch=writer_epoch, round_id=round_id
                 ),
                 priority=draft.priority,
-                created_by="system" if draft.kind is IntentKind.VERIFICATION else "planner",
+                created_by="system" if draft.kind is IntentKind.VERIFICATION else "master",
             )
             self.graph.add(node)
             event_time = _now()
@@ -569,7 +581,7 @@ class GraphService:
     ) -> GraphNode | None:
         """Queue the system verification intent for an engine finding.
 
-        It is deliberately outside the planner's direction caps and dedup: a
+        It is deliberately outside the master's direction caps and dedup: a
         finding must always be verifiable even when attack-direction work is
         full or already describes the same test. Legacy and shadow operations
         keep their existing inactive-verification behaviour.
@@ -1009,6 +1021,26 @@ class GraphService:
                     f"intent {node.id} has no fact yet — record one before closing it as done"
                 )
             if not any(fact.state is NodeState.CONFIRMED for fact in facts):
+                inherited_from, runs, artifacts = self._inherited_parent_evidence(node)
+                if runs or artifacts:
+                    for fact in facts:
+                        if fact.state is not NodeState.CLAIMED:
+                            continue
+                        payload = dict(fact.payload)
+                        payload["run_ids"] = list(runs)
+                        payload["artifact_ids"] = list(artifacts)
+                        payload["accepted_artifact_ids"] = list(artifacts)
+                        payload["inherited_from"] = list(inherited_from)
+                        now = _now()
+                        self.graph.set_payload(fact.id, payload, now=now)
+                        self.graph.transition(
+                            fact.id,
+                            NodeState.CLAIMED,
+                            NodeState.CONFIRMED,
+                            now=now,
+                        )
+                    facts = self.graph.targets(node.id, EdgeRel.YIELDS.value)
+            if not any(fact.state is NodeState.CONFIRMED for fact in facts):
                 raise GraphInvariantError(
                     f"intent {node.id} has only claimed facts — record one that cites the "
                     "run_ids or artifact_ids proving it, or close it as blocked/exhausted "
@@ -1090,12 +1122,15 @@ class GraphService:
                     if observation_scope is None:
                         raise GraphInvariantError("an engine negative needs an exact scope")
                     raw_scope = intent.payload.get("observation_scope")
-                    if isinstance(raw_scope, dict) and raw_scope:
-                        intended = ObservationScope.model_validate(raw_scope)
-                        if not observation_scope.same_boundaries(intended):
-                            raise GraphInvariantError(
-                                "negative evidence must match the intent observation scope"
-                            )
+                    if not isinstance(raw_scope, dict) or not raw_scope:
+                        raise GraphInvariantError(
+                            "an engine negative needs an intent observation scope"
+                        )
+                    intended = ObservationScope.model_validate(raw_scope)
+                    if not observation_scope.same_boundaries(intended):
+                        raise GraphInvariantError(
+                            "negative evidence must match the intent observation scope"
+                        )
             return self._record_fact(
                 node_id,
                 summary,
@@ -1148,6 +1183,16 @@ class GraphService:
             artifact.id: artifact
             for artifact in self.kernel.kernel.list_artifacts(intent.operation_id)
         }
+        inherited_runs: tuple[str, ...] = ()
+        inherited_artifacts: tuple[str, ...] = ()
+        inherited_from: tuple[str, ...] = ()
+        if engine and not negative:
+            inherited_from, inherited_runs, inherited_artifacts = (
+                self._inherited_parent_evidence(intent)
+            )
+            if (inherited_runs or inherited_artifacts) and not run_ids and not artifact_ids:
+                run_ids = inherited_runs
+                artifact_ids = inherited_artifacts
         unknown = [artifact_id for artifact_id in artifact_ids if artifact_id not in known]
         if unknown:
             raise GraphInvariantError(f"unknown artifacts: {', '.join(unknown)}")
@@ -1160,7 +1205,13 @@ class GraphService:
                     {"run_id": run_id, "reason": "no such run in this operation"}
                 )
                 continue
-            if engine and (run.task_id != intent.task_id or run.intent_id != intent.id):
+            if engine and (
+                run.task_id != intent.task_id
+                or (
+                    run.intent_id != intent.id
+                    and run_id not in inherited_runs
+                )
+            ):
                 rejected_runs.append(
                     {
                         "run_id": run_id,
@@ -1203,7 +1254,7 @@ class GraphService:
                         {"artifact_id": artifact_id, "reason": "artifact is not bound"}
                     )
                 continue
-            if engine and artifact.source_run_id:
+            if engine and artifact.source_run_id and artifact_id not in inherited_artifacts:
                 source_run = self.runs.get_run(artifact.source_run_id)
                 if (
                     source_run is None
@@ -1261,6 +1312,7 @@ class GraphService:
                 # intent anyway
                 "rejected_runs": rejected_runs,
                 "rejected_artifacts": rejected_artifacts,
+                "inherited_from": list(inherited_from),
                 "expected_failure": (
                     oracle.model_dump(mode="json") if oracle is not None else None
                 ),
@@ -1276,6 +1328,48 @@ class GraphService:
         )
         self._event(intent.operation_id, "graph.fact.recorded", node)
         return node
+
+    def _inherited_parent_evidence(
+        self, intent: GraphNode
+    ) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+        parent_facts: dict[str, GraphNode] = {}
+        for parent in (
+            *self.graph.sources(intent.id, EdgeRel.SPAWNS.value),
+            *self.graph.sources(intent.id, EdgeRel.DERIVED_FROM.value),
+        ):
+            if parent.kind is NodeKind.FACT and parent.state is NodeState.CONFIRMED:
+                parent_facts[parent.id] = parent
+        for parent_id in (
+            *_string_ids(intent.payload.get("parent_fact_ids", ())),
+            *_string_ids(intent.payload.get("consumes", ())),
+        ):
+            if parent_id in parent_facts:
+                continue
+            found = self.graph.get(parent_id)
+            if (
+                found is not None
+                and found.operation_id == intent.operation_id
+                and found.kind is NodeKind.FACT
+                and found.state is NodeState.CONFIRMED
+            ):
+                parent_facts[found.id] = found
+        if not parent_facts:
+            return (), (), ()
+        runs = tuple(
+            dict.fromkeys(
+                run_id
+                for parent in parent_facts.values()
+                for run_id in _string_ids(parent.payload.get("run_ids", ()))
+            )
+        )
+        artifacts = tuple(
+            dict.fromkeys(
+                artifact_id
+                for parent in parent_facts.values()
+                for artifact_id in _string_ids(parent.payload.get("artifact_ids", ()))
+            )
+        )
+        return tuple(sorted(parent_facts)), runs, artifacts
 
     def attach_finding(self, fact_id: str, finding_id: str) -> GraphNode:
         """A finding proves a fact, and only a fact with an artifact can carry it."""
@@ -1388,6 +1482,26 @@ class GraphService:
 def _node_epoch(node: GraphNode) -> int:
     value = node.payload.get("writer_epoch", 0)
     return int(value) if isinstance(value, (str, int)) else 0
+
+
+def _node_direction_key(node: GraphNode) -> str:
+    raw_scope = node.payload.get("observation_scope")
+    scope = (
+        ObservationScope.model_validate(raw_scope)
+        if isinstance(raw_scope, dict) and raw_scope
+        else None
+    )
+    return intent_direction_key(
+        node.text(),
+        kind=str(node.payload.get("kind", "exploration")),
+        goal_id=(
+            str(node.payload["goal_id"]) if node.payload.get("goal_id") else None
+        ),
+        coverage_id=(
+            str(node.payload["coverage_id"]) if node.payload.get("coverage_id") else None
+        ),
+        observation_scope=scope,
+    )
 
 
 def _string_ids(value: object) -> tuple[str, ...]:

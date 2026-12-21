@@ -297,7 +297,7 @@ def _swarm_until_done(
         and operations.exploration_writer(operation_id).exploration_mode
         is ExplorationMode.ENGINE
     ):
-        # The structured Planner cannot request its own approval. Inline `run` is
+        # The structured Master cannot request its own approval. Inline `run` is
         # already unattended, so only this engine branch approves the model call
         # it just prepared; legacy approval behavior remains unchanged.
         approval = swarms.kernel.kernel.get_approval(approval_id)

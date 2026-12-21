@@ -41,5 +41,14 @@ ASCII = {
 }
 
 
+SPINNER_UNICODE = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+SPINNER_ASCII = "|/-\\"
+
+
 def glyph(name: str, *, ascii_only: bool) -> str:
     return (ASCII if ascii_only else UNICODE)[name]
+
+
+def spinner(frame: int, *, ascii_only: bool) -> str:
+    frames = SPINNER_ASCII if ascii_only else SPINNER_UNICODE
+    return frames[frame % len(frames)]

@@ -221,7 +221,7 @@ class ExecutorOutput(BaseModel):
     commands: tuple[AgentCommand, ...] = Field(min_length=1, max_length=16)
 
 
-class PlannerOutput(BaseModel):
+class MasterOutput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     steps: tuple[str, ...] = Field(min_length=1, max_length=16)

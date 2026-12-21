@@ -615,6 +615,7 @@ class EvalService:
                 ],
                 [],
             )
+            stack.kernel.approve_plan(operation.id)
             approval = stack.kernel.request_approval(
                 operation.id, f"model.call {scenario.model_id}", RiskClass.R2
             )
@@ -734,6 +735,7 @@ class EvalService:
             ],
             [],
         )
+        stack.kernel.approve_plan(operation.id)
         approval = stack.kernel.request_approval(
             operation.id, f"model.call {target.model}", RiskClass.R2
         )

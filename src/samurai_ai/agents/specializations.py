@@ -1,6 +1,6 @@
 """Prompt profiles for specialized swarm members.
 
-A specialization changes only the planner/executor instruction focus. The
+A specialization changes only the master/executor instruction focus. The
 command whitelist, governance, budgets, approvals and scope enforcement are
 identical for every specialization — differentiation is prompt-level, never
 policy-level.
@@ -15,17 +15,17 @@ from samurai_ai.domain.swarm import AgentSpecialization
 
 @dataclass(frozen=True)
 class SpecializationProfile:
-    planner_focus: str
+    master_focus: str
     executor_focus: str
 
 
 PROFILES: dict[AgentSpecialization, SpecializationProfile] = {
     AgentSpecialization.GENERAL: SpecializationProfile(
-        planner_focus="",
+        master_focus="",
         executor_focus="",
     ),
     AgentSpecialization.RECON: SpecializationProfile(
-        planner_focus=(
+        master_focus=(
             " Focus on discovery and enumeration steps: identify assets, services, "
             "endpoints and versions."
         ),
@@ -35,7 +35,7 @@ PROFILES: dict[AgentSpecialization, SpecializationProfile] = {
         ),
     ),
     AgentSpecialization.TESTING: SpecializationProfile(
-        planner_focus=(
+        master_focus=(
             " Focus on verification steps: turn each hypothesis into a concrete, tool-backed test."
         ),
         executor_focus=(
@@ -44,7 +44,7 @@ PROFILES: dict[AgentSpecialization, SpecializationProfile] = {
         ),
     ),
     AgentSpecialization.ANALYSIS: SpecializationProfile(
-        planner_focus=(
+        master_focus=(
             " Focus on consolidation steps: correlate existing evidence and "
             "summarize what is proven."
         ),
@@ -54,7 +54,7 @@ PROFILES: dict[AgentSpecialization, SpecializationProfile] = {
         ),
     ),
     AgentSpecialization.STRATEGIST: SpecializationProfile(
-        planner_focus=(
+        master_focus=(
             " Think like an offensive strategist: read the blackboard and the "
             "graph, name the attack vectors the evidence points to, and rank them "
             "by expected value — hypothesis-driven testing over checklist grinding. "
@@ -73,7 +73,7 @@ PROFILES: dict[AgentSpecialization, SpecializationProfile] = {
         ),
     ),
     AgentSpecialization.RESEARCHER: SpecializationProfile(
-        planner_focus=(
+        master_focus=(
             " You are the intelligence desk: for every service, version, product "
             "or technology the blackboard names, plan a lookup — known CVEs, "
             "public exploits, default credentials, vendor advisories, common "

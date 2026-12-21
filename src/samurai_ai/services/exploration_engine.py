@@ -12,24 +12,27 @@ from uuid import uuid4
 
 from pydantic import StringConstraints
 
-from samurai_ai.agents.exploration_planner import (
-    ExplorationPlanner,
-    PlannerRefusalError,
-    PlannerResponseError,
+from samurai_ai.agents.master import (
+    Master,
+    MasterRefusalError,
+    MasterResponseError,
 )
 from samurai_ai.domain.execution import ApprovalRequiredError, redact_failure_detail
 from samurai_ai.domain.exploration import (
     ExplorationMode,
     IntentDraft,
-    PlannerDecision,
+    MasterDecision,
     PlanningProgress,
     PlanningRoundResult,
     PlanningState,
     StrictModel,
     intent_dedup_key,
+    intent_direction_key,
+    intent_semantic_key,
+    intent_semantic_key_from_item,
     new_round_id,
-)
-from samurai_ai.domain.graph import MAX_OPEN_INTENTS, GraphError
+ )
+from samurai_ai.domain.graph import MAX_OPEN_INTENTS, GraphError, GraphInvariantError
 from samurai_ai.domain.models import CapabilityError, ModelRoutingError
 from samurai_ai.domain.operations import OperationEvent
 from samurai_ai.services.graph import GraphService
@@ -93,10 +96,12 @@ class _RoundOutcome:
 @dataclass(frozen=True)
 class _Application:
     created_intent_ids: tuple[str, ...] = ()
+    closed_hypothesis_ids: tuple[str, ...] = ()
     baseline_fingerprint: str | None = None
     proposed_count: int = 0
     wait_accepted: bool = False
     errors: tuple[str, ...] = ()
+    rejected_intents: tuple[str, ...] = ()
     fingerprint_changed: bool = False
 
 
@@ -106,7 +111,7 @@ class ExplorationEngine:
     def __init__(
         self,
         context: PlanningContextService,
-        planner: ExplorationPlanner,
+        master: Master,
         operations: OperationService,
         graph: GraphService,
         progress: PlanningProgressRepository,
@@ -119,11 +124,11 @@ class ExplorationEngine:
         on_progress: Callable[[PlanningProgress], None] | None = None,
     ) -> None:
         self.context = context
-        self.planner = planner
+        self.master = master
         self.operations = operations
         self.graph = graph
         self.progress = progress
-        self.owner_id = owner_id.strip() or f"planner_{uuid4().hex[:12]}"
+        self.owner_id = owner_id.strip() or f"master_{uuid4().hex[:12]}"
         self.round_lease_seconds = round_lease_seconds
         self.available_capabilities = available_capabilities
         self.busy_resources = busy_resources
@@ -228,12 +233,24 @@ class ExplorationEngine:
                     flight.pending.clear()
                     recovery_errors = flight.recovery_errors
                     flight.recovery_errors = ()
-                latest = self._run_round(
-                    flight,
-                    reasons=reasons,
-                    recovery_errors=recovery_errors,
-                    now=now,
-                )
+                try:
+                    latest = self._run_round(
+                        flight,
+                        reasons=reasons,
+                        recovery_errors=recovery_errors,
+                        now=now,
+                    )
+                except PlanningConflictError:
+                    progress = self.status(flight.operation_id)
+                    with self._guard:
+                        flight.active = False
+                    return WakeOutcome(
+                        operation_id=flight.operation_id,
+                        rounds=rounds,
+                        result=progress.last_result if progress else None,
+                        created_intent_ids=tuple(created),
+                        progress=progress,
+                    )
                 rounds += 1
                 created.extend(latest.created_intent_ids)
                 with self._guard:
@@ -336,7 +353,7 @@ class ExplorationEngine:
                 reasons=reasons,
                 before=before,
                 after=before,
-                decision=PlannerDecision(),
+                decision=MasterDecision(),
                 application=_Application(),
                 error=None,
             )
@@ -345,7 +362,7 @@ class ExplorationEngine:
                 result=PlanningRoundResult.COMPLETED,
             )
 
-        decision = PlannerDecision()
+        decision = MasterDecision()
         application = _Application()
         after = before
         episode_errors = recovery_errors
@@ -404,12 +421,19 @@ class ExplorationEngine:
                 break
             if application.fingerprint_changed:
                 break
-            episode_errors = application.errors or ("planner returned no actionable work",)
+            episode_errors = application.errors or ("master returned no actionable work",)
             reasons = (*reasons, WakeReason.EMPTY_RECOVERY.value)
         result = self._classify(after, application)
         baseline = application.baseline_fingerprint or before.fingerprint
         trailing = after.fingerprint != baseline
         next_wake = self._wait_deadline(decision, after, application, now)
+        if (
+            result is PlanningRoundResult.STALLED
+            and (application.errors or application.rejected_intents)
+        ):
+            # Admission/validation refusal is recoverable: let the driver wake
+            # the Master again instead of ending the headless process.
+            next_wake = now + timedelta(seconds=5)
         try:
             settled = self._settle(
                 writer.exploration_mode,
@@ -461,10 +485,10 @@ class ExplorationEngine:
         reasons: tuple[str, ...],
         recovery_errors: tuple[str, ...],
         now: datetime,
-    ) -> PlannerDecision:
+    ) -> MasterDecision:
         writer = self.operations.exploration_writer(before.operation_id)
         if writer.exploration_mode is ExplorationMode.SHADOW:
-            return self.planner.decide(
+            return self.master.decide(
                 before,
                 wake_reasons=reasons,
                 recovery_errors=recovery_errors,
@@ -496,12 +520,12 @@ class ExplorationEngine:
 
         thread = threading.Thread(
             target=heartbeat,
-            name=f"planner-heartbeat-{before.operation_id}",
+            name=f"master-heartbeat-{before.operation_id}",
             daemon=True,
         )
         thread.start()
         try:
-            response = self.planner.decide(
+            response = self.master.decide(
                 before,
                 wake_reasons=reasons,
                 recovery_errors=recovery_errors,
@@ -518,7 +542,7 @@ class ExplorationEngine:
         mode: ExplorationMode,
         current: PlanningProgress,
         before: PlanningSnapshot,
-        decision: PlannerDecision,
+        decision: MasterDecision,
         now: datetime,
     ) -> _Application:
         if mode is ExplorationMode.SHADOW:
@@ -526,17 +550,16 @@ class ExplorationEngine:
         return self._apply_engine(current, before, decision, now)
 
     def _validate_shadow(
-        self, before: PlanningSnapshot, decision: PlannerDecision, now: datetime
+        self, before: PlanningSnapshot, decision: MasterDecision, now: datetime
     ) -> _Application:
-        errors: list[str] = []
-        if decision.close_hypotheses:
-            errors.append("close_hypotheses is not supported by this planning round")
+        errors: list[str] = list(_hypothesis_close_errors(before, decision))
         by_id = {item.id: item for item in before.intents}
         facts = {item.id: item for item in before.facts}
-        existing_keys = {item.dedup_key for item in before.intents if item.dedup_key}
-        batch_keys: set[str] = set()
-        errors.extend(_coverage_draft_errors(before, decision.intents))
-        for draft in decision.intents:
+        unique_intents, rejected_intents = _dedupe_intent_drafts(
+            before, decision.intents
+        )
+        errors.extend(_coverage_draft_errors(before, tuple(unique_intents)))
+        for draft in unique_intents:
             if not draft.parent_fact_ids:
                 errors.append(f"intent has no parent: {draft.title}")
             if draft.task_id not in before.task_ids:
@@ -566,10 +589,6 @@ class ExplorationEngine:
                     errors.append(f"cross-task prerequisite: {prerequisite_id}")
                 elif fact is not None and fact.task_id != draft.task_id:
                     errors.append(f"cross-task prerequisite: {prerequisite_id}")
-            key = intent_dedup_key(draft)
-            if key in existing_keys or key in batch_keys:
-                errors.append(f"duplicate intent: {draft.title}")
-            batch_keys.add(key)
         for reopen in decision.reopen_hypotheses:
             intent = by_id.get(reopen.intent_id)
             if intent is None or intent.state not in {"done", "blocked", "exhausted", "deleted"}:
@@ -592,17 +611,22 @@ class ExplorationEngine:
             errors.append("wait has no blocking valid prerequisites")
         return _Application(
             proposed_count=(
-                len(decision.intents) + len(decision.reopen_hypotheses) if not errors else 0
+                len(unique_intents)
+                + len(decision.reopen_hypotheses)
+                + len(decision.close_hypotheses)
+                if not errors
+                else 0
             ),
             wait_accepted=wait_accepted,
             errors=tuple(errors[:MAX_ROUND_ERRORS]),
+            rejected_intents=tuple(rejected_intents[:MAX_ROUND_ERRORS]),
         )
 
     def _apply_engine(
         self,
         current: PlanningProgress,
         before: PlanningSnapshot,
-        decision: PlannerDecision,
+        decision: MasterDecision,
         now: datetime,
     ) -> _Application:
         if current.round_id is None or current.round_token is None:
@@ -610,8 +634,12 @@ class ExplorationEngine:
         database = self.operations.repository.database
         moment = self._fresh(now)
         prepared, coverage_errors = _prepare_engine_intents(before, decision)
-        if coverage_errors:
-            return _Application(errors=tuple(coverage_errors[:MAX_ROUND_ERRORS]))
+        close_errors = _hypothesis_close_errors(before, decision)
+        if coverage_errors or close_errors:
+            return _Application(
+                errors=tuple((*coverage_errors, *close_errors)[:MAX_ROUND_ERRORS])
+            )
+        prepared, rejected_intents = _dedupe_intent_drafts(before, prepared)
         try:
             with database.transaction():
                 live = self._load(before.operation_id, moment)
@@ -624,10 +652,7 @@ class ExplorationEngine:
                 )
                 if live.fingerprint != before.fingerprint:
                     return _Application(fingerprint_changed=True)
-                if decision.close_hypotheses:
-                    return _Application(
-                        errors=("close_hypotheses is not supported by this planning round",)
-                    )
+                closed_hypotheses = self._close_hypotheses(before, decision)
                 created: list[str] = []
                 deferred: list[str] = []
                 open_counts: dict[str, int] = {}
@@ -640,16 +665,25 @@ class ExplorationEngine:
                             if node.open
                         )
                     if open_counts[task] >= MAX_OPEN_INTENTS:
-                        deferred.append(f"open intent cap reached for task {task}")
+                        rejected_intents.append(
+                            f"open intent cap reached for task {task}: {draft.title}"
+                        )
                         continue
-                    node = self.graph.admit_intent(
-                        before.operation_id,
-                        draft,
-                        writer_epoch=current.writer_epoch,
-                        round_id=current.round_id,
-                        round_token=current.round_token,
-                        now=moment,
-                    )
+                    try:
+                        node = self.graph.admit_intent(
+                            before.operation_id,
+                            draft,
+                            writer_epoch=current.writer_epoch,
+                            round_id=current.round_id,
+                            round_token=current.round_token,
+                            now=moment,
+                        )
+                    except GraphError as exc:
+                        message = str(exc)
+                        if "duplicate" not in message and "already exists" not in message:
+                            raise
+                        rejected_intents.append(f"{draft.title}: {message}")
+                        continue
                     created.append(node.id)
                     open_counts[task] += 1
                 for reopen in decision.reopen_hypotheses:
@@ -688,12 +722,36 @@ class ExplorationEngine:
                 applied = self._load(before.operation_id, self._fresh(now))
                 return _Application(
                     created_intent_ids=tuple(created),
+                    closed_hypothesis_ids=closed_hypotheses,
                     baseline_fingerprint=applied.fingerprint,
+                    proposed_count=len(created) + len(closed_hypotheses),
                     wait_accepted=wait_accepted,
-                    errors=tuple(deferred[:MAX_ROUND_ERRORS]),
+                    errors=(),
+                    rejected_intents=tuple(
+                        (*rejected_intents, *deferred)[:MAX_ROUND_ERRORS]
+                    ),
                 )
         except GraphError as exc:
             return _Application(errors=(str(exc)[:500],))
+
+    def _close_hypotheses(
+        self, before: PlanningSnapshot, decision: MasterDecision
+    ) -> tuple[str, ...]:
+        if not decision.close_hypotheses:
+            return ()
+        ctf = getattr(self.context, "ctf", None)
+        if ctf is None:
+            raise GraphInvariantError("hypothesis registry is unavailable to the master")
+        closed: list[str] = []
+        for hypothesis_id in dict.fromkeys(decision.close_hypotheses):
+            ctf.update_hypothesis(
+                hypothesis_id,
+                "abandon",
+                "closed by exploration master",
+                actor="master",
+            )
+            closed.append(hypothesis_id)
+        return tuple(closed)
 
     def _failure(
         self,
@@ -705,12 +763,12 @@ class ExplorationEngine:
         before: PlanningSnapshot | None,
         after: PlanningSnapshot | None,
         now: datetime,
-        decision: PlannerDecision | None = None,
+        decision: MasterDecision | None = None,
         application: _Application | None = None,
     ) -> _RoundOutcome:
         now = self._fresh(now)
         failure_count = min(MAX_PROVIDER_FAILURES, current.failure_count + 1)
-        refusal = isinstance(error, PlannerRefusalError)
+        refusal = isinstance(error, MasterRefusalError)
         operator_error = isinstance(
             error,
             (ApprovalRequiredError, CapabilityError, ModelRoutingError),
@@ -767,7 +825,7 @@ class ExplorationEngine:
             error=reason,
         )
         with self._guard:
-            if isinstance(error, PlannerResponseError):
+            if isinstance(error, MasterResponseError):
                 flight.recovery_errors = (reason,)
         return _RoundOutcome(
             progress=settled,
@@ -855,7 +913,7 @@ class ExplorationEngine:
 
     def _wait_deadline(
         self,
-        decision: PlannerDecision,
+        decision: MasterDecision,
         after: PlanningSnapshot,
         application: _Application,
         now: datetime,
@@ -867,11 +925,14 @@ class ExplorationEngine:
     @staticmethod
     def _reason(result: PlanningRoundResult, application: _Application) -> str:
         if result is PlanningRoundResult.STALLED:
-            return "; ".join(application.errors) or "no actionable planner decision"
+            return (
+                "; ".join((*application.errors, *application.rejected_intents))
+                or "no actionable master decision"
+            )
         if result is PlanningRoundResult.WAITING:
             return "waiting for blocking prerequisites"
         if result is PlanningRoundResult.DISPATCHED:
-            return "planner proposed or admitted work"
+            return "master proposed or admitted work"
         return ""
 
     def _load(self, operation_id: str, now: datetime) -> PlanningSnapshot:
@@ -896,7 +957,7 @@ class ExplorationEngine:
         reasons: tuple[str, ...],
         before: PlanningSnapshot | None,
         after: PlanningSnapshot | None,
-        decision: PlannerDecision | None,
+        decision: MasterDecision | None,
         application: _Application,
         error: str | None,
     ) -> None:
@@ -914,6 +975,8 @@ class ExplorationEngine:
                     "result": progress.last_result.value if progress.last_result else None,
                     "proposed_intents": application.proposed_count,
                     "admitted_intent_ids": list(application.created_intent_ids),
+                    "rejected_intents": list(application.rejected_intents),
+                    "closed_hypothesis_ids": list(application.closed_hypothesis_ids),
                     "would_dispatch": shadow and application.proposed_count > 0,
                     "errors": list(application.errors),
                     "error": error[:500] if error else None,
@@ -1027,8 +1090,93 @@ def _coverage_draft_errors(
     return tuple(errors)
 
 
+def _hypothesis_close_errors(
+    before: PlanningSnapshot, decision: MasterDecision
+) -> tuple[str, ...]:
+    if not decision.close_hypotheses:
+        return ()
+    hypotheses = {item.id: item for item in before.hypotheses}
+    intents = {item.id: item for item in before.intents}
+    errors: list[str] = []
+    seen: set[str] = set()
+    for hypothesis_id in decision.close_hypotheses:
+        if hypothesis_id in seen:
+            errors.append(f"duplicate hypothesis close: {hypothesis_id}")
+            continue
+        seen.add(hypothesis_id)
+        hypothesis = hypotheses.get(hypothesis_id)
+        if hypothesis is None:
+            errors.append(f"unknown hypothesis: {hypothesis_id}")
+            continue
+        if hypothesis.status not in {"open", "testing"}:
+            errors.append(
+                f"hypothesis is not open or testing: {hypothesis_id} ({hypothesis.status})"
+            )
+            continue
+        if hypothesis.intent_id:
+            intent = intents.get(hypothesis.intent_id)
+            if intent is None or intent.state not in {"blocked", "exhausted", "deleted"}:
+                errors.append(
+                    f"hypothesis {hypothesis_id} is linked to a non-terminal intent"
+                )
+    return tuple(errors)
+
+
+def _dedupe_intent_drafts(
+    before: PlanningSnapshot, drafts: tuple[IntentDraft, ...] | list[IntentDraft]
+) -> tuple[list[IntentDraft], list[str]]:
+    """Drop active/semantic duplicates without rejecting the whole decision."""
+    existing_keys = {item.dedup_key for item in before.intents if item.dedup_key}
+    existing_directions = {
+        intent_direction_key(
+            item.title,
+            kind=item.kind,
+            goal_id=item.goal_id,
+            coverage_id=item.coverage_id,
+            observation_scope=item.observation_scope,
+        )
+        for item in before.intents
+        if item.state in {"open", "running", "paused"}
+    }
+    existing_semantic = {
+        intent_semantic_key_from_item(item)
+        for item in before.intents
+        if item.state in {"open", "running", "paused"}
+    }
+    batch_keys: set[str] = set()
+    batch_directions: set[str] = set()
+    batch_semantic: set[str] = set()
+    accepted: list[IntentDraft] = []
+    rejected: list[str] = []
+    for draft in drafts:
+        key = intent_dedup_key(draft)
+        direction_key = intent_direction_key(
+            draft.title,
+            kind=draft.kind.value,
+            goal_id=draft.goal_id,
+            coverage_id=draft.coverage_id,
+            observation_scope=draft.observation_scope,
+        )
+        semantic_key = intent_semantic_key(draft)
+        if (
+            key in existing_keys
+            or key in batch_keys
+            or direction_key in existing_directions
+            or direction_key in batch_directions
+            or semantic_key in existing_semantic
+            or semantic_key in batch_semantic
+        ):
+            rejected.append(f"duplicate intent skipped: {draft.title}")
+            continue
+        accepted.append(draft)
+        batch_keys.add(key)
+        batch_directions.add(direction_key)
+        batch_semantic.add(semantic_key)
+    return accepted, rejected
+
+
 def _prepare_engine_intents(
-    before: PlanningSnapshot, decision: PlannerDecision
+    before: PlanningSnapshot, decision: MasterDecision
 ) -> tuple[list[IntentDraft], tuple[str, ...]]:
     errors = _coverage_draft_errors(before, decision.intents)
     if errors:
@@ -1056,9 +1204,9 @@ def _utc(value: datetime) -> datetime:
 
 
 def _error_reason(error: Exception) -> str:
-    if isinstance(error, PlannerRefusalError):
+    if isinstance(error, MasterRefusalError):
         return "provider refusal; operator attention required"
-    if isinstance(error, PlannerResponseError):
+    if isinstance(error, MasterResponseError):
         return str(error)[:500]
     detail = redact_failure_detail(str(error))[:400]
     return f"{type(error).__name__}: {detail}"[:500]

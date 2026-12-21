@@ -1,4 +1,4 @@
-"""Planner/Executor/Parser/Verifier orchestration for governed agent runs.
+"""Master/Executor/Parser/Verifier orchestration for governed agent runs.
 
 The model never touches state directly: it may only emit structured command
 JSON from a closed whitelist, and every command is validated and executed
@@ -14,6 +14,7 @@ not implemented).
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 from collections import deque
@@ -24,8 +25,8 @@ from datetime import UTC, datetime
 from typing import Any, TypeVar
 
 from samurai_ai.agents.blackboard import Blackboard, make_note_event
-from samurai_ai.agents.budgets import BudgetExceededError
-from samurai_ai.agents.legacy_planner import (
+from samurai_ai.agents.budgets import BudgetExceededError, SharedStepBudget
+from samurai_ai.agents.legacy_master import (
     LEGACY_MAX_BLACKBOARD_ITEMS,
     plan_legacy_task,
 )
@@ -33,12 +34,12 @@ from samurai_ai.agents.parser import (
     MAX_PARSE_RETRIES,
     corrective_prompt,
     parse_executor_output,
-    parse_planner_output,
+    parse_master_output,
 )
 from samurai_ai.agents.provider import ChatRequest, ChatResponse
 from samurai_ai.agents.specializations import profile_for
-from samurai_ai.agents.verification_planner import (
-    VerificationPlanner,
+from samurai_ai.agents.verification_master import (
+    VerificationMaster,
     VerificationProposalError,
     VerificationRefusalError,
 )
@@ -125,7 +126,7 @@ from samurai_ai.services.execution import ToolExecutionService
 from samurai_ai.services.genes import GeneService
 from samurai_ai.services.goals import GoalService
 from samurai_ai.services.impact import ImpactService
-from samurai_ai.services.kernel import KernelService
+from samurai_ai.services.kernel import KernelPreconditionError, KernelService
 from samurai_ai.services.learned_skills import LearnedSkillService
 from samurai_ai.services.memory import CampaignMemoryService
 from samurai_ai.services.models import ModelService
@@ -316,8 +317,12 @@ _INTENT_EXECUTOR_INSTRUCTION = (
     "close_intent must name the claimed intent only. A negative record_fact must "
     "include observation_scope exactly matching the claimed intent. close_intent "
     "as done only after confirmed evidence; otherwise use blocked/exhausted with "
-    "a reason. Never emit open_intent, test_intent, complete_task or "
-    "validate_finding. UNKNOWN and TIMEOUT tool runs are unobserved: never repeat "
+    "a reason. Naming an artifact or run only in a fact summary does not confirm it: "
+    "list its id in artifact_ids or run_ids. When a rejection reports budget "
+    "exhausted, stop requesting tools and close_intent as done if evidence is "
+    "confirmed, otherwise exhausted with a reason. Never emit open_intent, "
+    "test_intent, complete_task or validate_finding. UNKNOWN and TIMEOUT tool "
+    "runs are unobserved: never repeat "
     "a mutating request with identical parameters. No prose."
 )
 
@@ -538,9 +543,11 @@ class AgentOrchestrator:
         if not candidates:
             raise AgentError("agent run requires at least one model candidate")
         operation = self.operations.get(operation_id)
-        plan = self.kernel.get_current_plan(operation_id)
-        if plan is None:
-            raise AgentPlanError(f"operation {operation_id} has no current plan")
+        try:
+            plan = self.kernel.require_executable_plan(operation_id, required=True)
+        except KernelPreconditionError as exc:
+            raise AgentPlanError(str(exc)) from exc
+        assert plan is not None
         task = plan.task_by_id(task_id)
         if task is None:
             raise AgentPlanError(f"unknown task {task_id} in plan {plan.id}")
@@ -664,6 +671,8 @@ class AgentOrchestrator:
         workspace: str | None = None,
         skill_names: Sequence[str] = (),
         lease_seconds: int = 60,
+        step_budget: SharedStepBudget | None = None,
+        wall_deadline: float | None = None,
     ) -> AgentRun:
         """Execute one claimed intent without planning or completing its task.
 
@@ -770,6 +779,8 @@ class AgentOrchestrator:
                     model_approvals=model_approvals,
                     lease_seconds=lease_seconds,
                     max_wall_seconds=max_wall_seconds,
+                    step_budget=step_budget,
+                    wall_deadline=wall_deadline,
                 )
             else:
                 reason = self._execute_intent_steps(
@@ -784,6 +795,8 @@ class AgentOrchestrator:
                     approval_resolver=approval_resolver,
                     model_approvals=model_approvals,
                     lease_seconds=lease_seconds,
+                    step_budget=step_budget,
+                    wall_deadline=wall_deadline,
                 )
             current = self.work.graph.get(worker.intent_id)
             if current.state is NodeState.DONE:
@@ -875,9 +888,11 @@ class AgentOrchestrator:
         ):
             raise GraphConflictError("claimed intent writer, epoch or task is stale")
         self._assert_intent_lease(lease)
-        plan = self.kernel.get_current_plan(lease.operation_id)
-        if plan is None:
-            raise AgentPlanError(f"operation {lease.operation_id} has no current plan")
+        try:
+            plan = self.kernel.require_executable_plan(lease.operation_id, required=True)
+        except KernelPreconditionError as exc:
+            raise AgentPlanError(str(exc)) from exc
+        assert plan is not None
         task = plan.task_by_id(node.task_id)
         if task is None:
             raise AgentPlanError(f"unknown task {node.task_id} in plan {plan.id}")
@@ -897,13 +912,30 @@ class AgentOrchestrator:
         approval_resolver: Callable[[str], bool] | None,
         model_approvals: dict[str, str],
         lease_seconds: int,
+        step_budget: SharedStepBudget | None = None,
+        wall_deadline: float | None = None,
     ) -> str | None:
-        deadline_at = None if max_wall_seconds is None else time.monotonic() + max_wall_seconds
+        deadline_at = wall_deadline
+        if deadline_at is None and max_wall_seconds is not None:
+            deadline_at = time.monotonic() + max_wall_seconds
         consecutive_rejects = 0
         repeat_counts: dict[str, int] = {}
+        budget_rejects = 0
+        claimed_close_rejects = 0
         repeat_notes: list[str] = []
-        rejection_notes = ""
-        for turn in range(max_steps):
+        initial_rejection = str(
+            self.work.graph.get(worker.intent_id).payload.get("last_rejection") or ""
+        )
+        rejection_notes = (
+            _rejection_block(
+                [initial_rejection],
+                ", ".join(self.operations.get(run.operation_id).scope.includes),
+            )
+            if initial_rejection
+            else ""
+        )
+        turn = 0
+        while True:
             if stop_event is not None and stop_event.is_set():
                 return "cancelled by the operator"
             if deadline_at is not None and time.monotonic() > deadline_at:
@@ -911,6 +943,12 @@ class AgentOrchestrator:
             current = self.work.graph.get(worker.intent_id)
             if current.state is not NodeState.RUNNING:
                 return None
+            if step_budget is not None:
+                if not step_budget.reserve():
+                    return "intent executor exhausted shared step budget before completion"
+            elif turn >= max_steps:
+                return f"intent executor exhausted max_steps={max_steps} before completion"
+            worker.turns += 1
             context = self.work.graph.get_intent_context(
                 worker.intent_id, continuation_limit=64
             )
@@ -931,7 +969,6 @@ class AgentOrchestrator:
                     stop_event=stop_event,
                     rejection_notes=rejection_notes,
                 )
-            worker.turns += 1
             rejects: list[str] = []
             applied = 0
             for command in commands:
@@ -956,6 +993,58 @@ class AgentOrchestrator:
                     )
                 if reason is not None:
                     rejects.append(reason)
+                    if "failure_class=budget" in reason:
+                        budget_rejects += 1
+                        if (
+                            budget_rejects >= 2
+                            and self.work.graph.get(worker.intent_id).state
+                            is NodeState.RUNNING
+                        ):
+                            facts = self.work.graph.facts_of(worker.intent_id)
+                            close = CloseIntentCommand(
+                                type="close_intent",
+                                intent_id=worker.intent_id,
+                                outcome=(
+                                    "done"
+                                    if any(
+                                        fact.state is NodeState.CONFIRMED
+                                        for fact in facts
+                                    )
+                                    else "exhausted"
+                                ),
+                                reason="budget exhausted; tool calls refused",
+                            )
+                            self._apply_intent_command(
+                                worker,
+                                run,
+                                close,
+                                read_only_only=read_only_only,
+                                approval_resolver=approval_resolver,
+                                stop_event=stop_event,
+                            )
+                            return "intent budget exhausted"
+                    if "has only claimed facts" in reason:
+                        claimed_close_rejects += 1
+                        if (
+                            claimed_close_rejects >= 2
+                            and self.work.graph.get(worker.intent_id).state
+                            is NodeState.RUNNING
+                        ):
+                            close = CloseIntentCommand(
+                                type="close_intent",
+                                intent_id=worker.intent_id,
+                                outcome="exhausted",
+                                reason="claimed facts only; no bound evidence to close done",
+                            )
+                            self._apply_intent_command(
+                                worker,
+                                run,
+                                close,
+                                read_only_only=read_only_only,
+                                approval_resolver=approval_resolver,
+                                stop_event=stop_event,
+                            )
+                            return "intent closed exhausted: claimed facts only"
                     if not (
                         approval_resolver is not None and reason.startswith("approval-required")
                     ):
@@ -967,6 +1056,7 @@ class AgentOrchestrator:
                         )
                     continue
                 consecutive_rejects = 0
+                budget_rejects = 0
                 applied += 1
                 if self.work.graph.get(worker.intent_id).state is not NodeState.RUNNING:
                     # A terminal CAS invalidates the lease, so no post-close
@@ -994,7 +1084,7 @@ class AgentOrchestrator:
                         worker, f"turn {turn + 1}: no durable command; {rejection_notes}"
                     ),
                 )
-        return f"intent executor exhausted max_steps={max_steps} before completion"
+            turn += 1
 
     def _execute_verification_intent(
         self,
@@ -1007,6 +1097,8 @@ class AgentOrchestrator:
         model_approvals: dict[str, str],
         lease_seconds: int,
         max_wall_seconds: float | None,
+        step_budget: SharedStepBudget | None = None,
+        wall_deadline: float | None = None,
     ) -> str | None:
         """Execute one system verification intent in its own run.
 
@@ -1024,16 +1116,25 @@ class AgentOrchestrator:
             )
         if stop_event is not None and stop_event.is_set():
             return "cancelled by the operator"
-        deadline = (
-            None if max_wall_seconds is None else time.monotonic() + max_wall_seconds
-        )
+        deadline = wall_deadline
+        if deadline is None and max_wall_seconds is not None:
+            deadline = time.monotonic() + max_wall_seconds
+        if step_budget is not None:
+            if not step_budget.reserve():
+                return "intent executor exhausted shared step budget before completion"
+            worker.turns += 1
         try:
             evidence = self.verification.evidence(operation_id, finding_id)
         except (EvidenceResolutionError, KernelError, ArtifactError) as exc:
             return self._block_verification_intent(
                 worker, run, f"verification evidence unavailable: {exc}"
             )
-        planner = VerificationPlanner(
+        preflight = self.verification.preflight(evidence)
+        if preflight is not None:
+            return self._block_verification_intent(
+                worker, run, f"verification preflight: {preflight}"
+            )
+        master = VerificationMaster(
             self._verification_complete(
                 worker,
                 run,
@@ -1047,7 +1148,7 @@ class AgentOrchestrator:
         proposal_error = ""
         with self._intent_heartbeat(worker, lease_seconds):
             try:
-                proposal = planner.propose(evidence)
+                proposal = master.propose(evidence)
             except (VerificationRefusalError, VerificationProposalError) as exc:
                 proposal_error = str(exc)
             except (CapabilityError, ModelRoutingError) as exc:
@@ -2179,7 +2280,7 @@ class AgentOrchestrator:
         overflows = 0
         task_kind = (
             ModelTaskKind.PLANNING
-            if parse is parse_planner_output
+            if parse is parse_master_output
             else ModelTaskKind.MECHANICAL_PROBE
         )
         def record(event_type: str, payload: dict[str, Any]) -> None:
@@ -2231,6 +2332,8 @@ class AgentOrchestrator:
                 if not hasattr(self, "_stop_reasons"):
                     self._stop_reasons = {}
                 self._stop_reasons[run.id] = getattr(response, "stop_reason", "") or ""
+                if parse is parse_executor_output:
+                    return parse(response.text, intent_id=intent_id)
                 return parse(response.text)
             except AgentOutputError as exc:
                 if attempt == MAX_PARSE_RETRIES:
@@ -2342,6 +2445,14 @@ class AgentOrchestrator:
         if errors:
             raise errors[0]
 
+    def _is_intent_read_only(self, command: RequestToolRunCommand) -> bool:
+        if self._is_read_only(command.tool_id):
+            return True
+        if command.tool_id != "shell.exec":
+            return False
+        raw = command.params.get("command")
+        return isinstance(raw, str) and _read_only_shell_command(raw)
+
     def _reject_intent(
         self,
         worker: _IntentWorker,
@@ -2349,6 +2460,15 @@ class AgentOrchestrator:
         command: AgentCommand,
         reason: str,
     ) -> str:
+        try:
+            node = self.work.graph.get(worker.intent_id)
+            payload = dict(node.payload)
+            payload["last_rejection"] = reason[:500]
+            self.work.graph.graph.set_payload(
+                worker.intent_id, payload, now=datetime.now(UTC).isoformat()
+            )
+        except Exception:  # noqa: BLE001 - best-effort guidance must not mask rejection
+            pass
         self._append_intent_event(
             worker,
             "agent.command.rejected",
@@ -2413,12 +2533,13 @@ class AgentOrchestrator:
                         command,
                         "privileged execution belongs to the parent agent",
                     )
-                if read_only_only and not self._is_read_only(command.tool_id):
+                if read_only_only and not self._is_intent_read_only(command):
                     return self._reject_intent(
                         worker,
                         run,
                         command,
-                        "plan mode allows read-only tool calls only",
+                        "plan mode allows read-only tool calls only; "
+                        "use a read-only tool or a read-only local shell command",
                     )
                 self._command_tool_run(
                     operation_id,
@@ -3134,3 +3255,113 @@ class AgentOrchestrator:
 
     def _append_event(self, event: OperationEvent) -> None:
         self.operations.repository.append_event(event)
+
+
+_READ_ONLY_SHELL_COMMANDS = frozenset(
+    {
+        "set",
+        "export",
+        "cd",
+        "pwd",
+        "echo",
+        "printf",
+        "true",
+        "test",
+        "[",
+        "cat",
+        "head",
+        "tail",
+        "grep",
+        "egrep",
+        "fgrep",
+        "rg",
+        "awk",
+        "sed",
+        "cut",
+        "sort",
+        "uniq",
+        "tr",
+        "wc",
+        "ls",
+        "stat",
+        "file",
+        "find",
+        "readlink",
+        "realpath",
+        "dirname",
+        "basename",
+        "sha256sum",
+        "sha1sum",
+        "md5sum",
+        "xxd",
+        "hexdump",
+        "od",
+        "strings",
+        "readelf",
+        "objdump",
+        "nm",
+        "rabin2",
+        "radare2",
+        "r2",
+        "rizin",
+        "jq",
+        "base64",
+        "base32",
+        "gzip",
+        "tar",
+        "unzip",
+        "openssl",
+        "curl",
+        "wget",
+        "uname",
+        "id",
+        "which",
+        "python",
+        "python3",
+        "timeout",
+        "env",
+        "mkdir",
+        "mktemp",
+        "xvfb-run",
+        "qemu-x86_64",
+        "qemu-x86_64-static",
+        "gdb",
+        "strace",
+        "ssh",
+        "nc",
+        "nmap",
+    }
+)
+
+
+def _read_only_shell_command(command: str) -> bool:
+    """Conservative allowlist for local read-only analysis commands."""
+    text = command.strip()
+    if not text:
+        return False
+    # Heredoc/script bodies are hard to segment safely; allow python analysis
+    # helpers as read-only, matching the local ELF/HTTP research workflow.
+    if text.startswith(("python3 ", "python ")):
+        return True
+    if re.search(r"(?<![0-9&>])>(?!&)", text):
+        return False
+    for segment in re.split(r"\s*(?:&&|\|\||[;|\n])\s*", text):
+        tokens = segment.strip().split()
+        while tokens and "=" in tokens[0] and not tokens[0].startswith("-"):
+            tokens = tokens[1:]
+        if not tokens:
+            continue
+        name = tokens[0].rsplit("/", 1)[-1]
+        if name not in _READ_ONLY_SHELL_COMMANDS:
+            return False
+        if name == "sed" and any(
+            token == "-i" or token.startswith("-i") for token in tokens[1:]
+        ):
+            return False
+        if name in {"curl", "wget"}:
+            if any(
+                token in {"-o", "-O", "--output", "--output-document"}
+                for token in tokens[1:]
+            ):
+                return False
+    return True

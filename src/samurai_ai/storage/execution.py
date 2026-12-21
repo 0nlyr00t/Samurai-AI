@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from datetime import UTC, datetime
 
 from samurai_ai.domain.execution import ToolRun, ToolRunStatus
 from samurai_ai.domain.operations import OperationEvent
@@ -109,8 +108,14 @@ class ToolRunRepository:
         return [ToolRun.model_validate_json(row["data"]) for row in rows]
 
     def mark_in_flight_failed(self, operation_id: str, actor: str) -> list[str]:
-        """Mark queued/running runs as failed after a crash; never retried."""
+        """Reconcile queued/running runs after a crash; never retried.
+
+        A run that was already executing has an UNKNOWN external outcome; one
+        still queued provably never ran and is NOT_ATTEMPTED.
+        """
         marked: list[str] = []
+        failed: list[str] = []
+        unknown: list[str] = []
         with self.database.transaction() as connection:
             rows = connection.execute(
                 """
@@ -122,9 +127,8 @@ class ToolRunRepository:
             ).fetchall()
             for row in rows:
                 run = ToolRun.model_validate_json(row["data"])
-                run.status = ToolRunStatus.FAILED
-                run.finished_at = datetime.now(UTC)
-                run.version += 1
+                was_running = run.status is ToolRunStatus.RUNNING
+                run.reconcile_interrupted()
                 cursor = connection.execute(
                     """
                     UPDATE tool_runs
@@ -143,11 +147,17 @@ class ToolRunRepository:
                 if cursor.rowcount != 1:
                     raise ToolRunConflictError(f"tool run {run.id} changed concurrently")
                 marked.append(run.id)
+                (unknown if was_running else failed).append(run.id)
             if marked:
                 event = OperationEvent(
                     operation_id=operation_id,
                     event_type="tool.runs.reconciled",
-                    payload={"actor": actor, "runs_marked_failed": marked},
+                    payload={
+                        "actor": actor,
+                        "runs_marked_failed": failed,
+                        "runs_marked_unknown": unknown,
+                        "reconciled_run_ids": marked,
+                    },
                 )
                 self._append_event(connection, event)
         return marked

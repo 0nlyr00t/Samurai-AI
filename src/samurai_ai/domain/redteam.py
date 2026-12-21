@@ -13,6 +13,9 @@ from samurai_ai.domain.playbooks import PlaybookTemplate
 from samurai_ai.domain.reports import ReportFormat
 from samurai_ai.domain.telemetry import DetectionStatus as DetectionStatus
 
+#: The one-shot ROE gate created by ``init_red_team`` and checked before execution.
+ROE_APPROVAL_ACTION = "Approve ROE and attack path"
+
 
 class RedTeamError(ValueError):
     pass

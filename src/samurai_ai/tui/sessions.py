@@ -121,6 +121,7 @@ class SessionController:
             [task],
             [StageGate(id=f"gate-{uuid4().hex[:6]}", name=instruction[:200])],
         )
+        self.kernel.approve_plan(operation_id)
         return task.id
 
     async def spawn_subagent(
@@ -514,11 +515,17 @@ class SessionController:
     def child_runs(self) -> list[AgentRun]:
         if self.operation is None:
             return []
-        return [
-            run
-            for run in self.orchestrator.list_runs(self.operation.id)
-            if run.depth > 0 or run.created_by == "subagent"
-        ]
+        operation_id = self.operation.id
+
+        def load() -> list[AgentRun]:
+            return [
+                run
+                for run in self.orchestrator.list_runs(operation_id)
+                if run.depth > 0 or run.created_by == "subagent"
+            ]
+
+        cache = getattr(self, "_chrome_cached", None)
+        return cache("child_runs", load) if callable(cache) else load()
 
     def _session_budget(self) -> int:
         value = self.settings.get_value("subagent.max_steps")

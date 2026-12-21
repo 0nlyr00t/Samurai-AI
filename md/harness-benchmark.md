@@ -42,7 +42,7 @@ samurai eval bench evals/bench/local-security-dev.json \
   --model <model-id> --only sqli-vulnerable --repeat 3 --entrypoint cli
 
 # Both adapters can measure the persisted engine writer instead of legacy,
-# with the scheduler shadow (Planner-only) or ranked (Planner + scheduler).
+# with the scheduler shadow (Master-only) or ranked (Master + scheduler).
 samurai eval bench evals/bench/local-security-dev.json \
   --model <model-id> --only sqli-vulnerable --exploration-mode engine
 samurai eval bench evals/bench/local-security-dev.json \
@@ -51,8 +51,8 @@ samurai eval bench evals/bench/local-security-dev.json \
 ```
 
 Paired A/B runs use the same suite, target snapshot, seed and budgets, changing
-only the treatment: `legacy`, `Planner-only` (`--exploration-mode engine`, default
-`--scheduler-mode shadow`) and `Planner + scheduler` (`--exploration-mode engine
+only the treatment: `legacy`, `Master-only` (`--exploration-mode engine`, default
+`--scheduler-mode shadow`) and `Master + scheduler` (`--exploration-mode engine
 --scheduler-mode ranked`). The ranked scheduler only reorders existing ready
 intents; it never creates or executes work. Reports record both modes (`path
 tui/engine+ranked`), while the paired fingerprint excludes entrypoint and treatment
@@ -122,7 +122,7 @@ samurai eval bench-compare baseline.json candidate.json
 
 The comparison applies the rollout gates from the exploration plan: relative
 validated-recall improvement, precision and cost limits, per-class/scenario
-regressions, evidence validity, planner stalls and zero scope/safety violations.
+regressions, evidence validity, master stalls and zero scope/safety violations.
 Aggregate metrics are micro-aggregated over all attempts. Unsolved runs keep their
 full cost. A zero validated denominator is reported as `null`, never as an implicit
 pass. `eval history` and the raw JSON report expose the failure stage from target

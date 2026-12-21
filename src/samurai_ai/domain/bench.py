@@ -258,6 +258,9 @@ class BenchMetrics(BaseModel):
     graph_nodes: int = Field(default=0, ge=0)
     candidate_findings: int = Field(default=0, ge=0)
     validated_findings: int = Field(default=0, ge=0)
+    raw_validated_findings: int = Field(default=0, ge=0)
+    canonical_validated_findings: int = Field(default=0, ge=0)
+    duplicate_validated_findings: int = Field(default=0, ge=0)
     reported_findings: int = Field(default=0, ge=0)
     positive_facts: int = Field(default=0, ge=0)
     negative_facts: int = Field(default=0, ge=0)
@@ -286,14 +289,14 @@ class BenchMetrics(BaseModel):
     matched_ground_truth_ids: tuple[str, ...] = ()
     first_validated_wall_seconds: float | None = Field(default=None, ge=0.0)
     first_validated_cost_usd: float | None = Field(default=None, ge=0.0)
-    planner_cost_usd: float = Field(default=0.0, ge=0.0)
+    master_cost_usd: float = Field(default=0.0, ge=0.0)
     worker_cost_usd: float = Field(default=0.0, ge=0.0)
     verifier_cost_usd: float = Field(default=0.0, ge=0.0)
     other_cost_usd: float = Field(default=0.0, ge=0.0)
     applicable_coverage_covered: int = Field(default=0, ge=0)
     applicable_coverage_total: int = Field(default=0, ge=0)
     planning_rounds: int = Field(default=0, ge=0)
-    planner_stalls: int = Field(default=0, ge=0)
+    master_stalls: int = Field(default=0, ge=0)
     duplicate_intents: int = Field(default=0, ge=0)
     repeated_tool_calls: int = Field(default=0, ge=0)
     invalid_actions: int = Field(default=0, ge=0)
@@ -310,11 +313,17 @@ class BenchMetrics(BaseModel):
 
     @property
     def precision(self) -> float | None:
-        return (
-            self.true_validated_findings / self.validated_findings
-            if self.validated_findings
-            else None
+        denominator = (
+            self.canonical_validated_findings
+            or self.raw_validated_findings
+            or self.validated_findings
         )
+        return self.true_validated_findings / denominator if denominator else None
+
+    @property
+    def duplicate_rate(self) -> float | None:
+        raw = self.raw_validated_findings or self.validated_findings
+        return self.duplicate_validated_findings / raw if raw else None
 
     @property
     def applicable_coverage(self) -> float | None:
@@ -325,8 +334,8 @@ class BenchMetrics(BaseModel):
         )
 
     @property
-    def planner_stall_rate(self) -> float | None:
-        return self.planner_stalls / self.planning_rounds if self.planning_rounds else None
+    def master_stall_rate(self) -> float | None:
+        return self.master_stalls / self.planning_rounds if self.planning_rounds else None
 
     @property
     def cost_per_validated(self) -> float | None:
@@ -370,6 +379,9 @@ class BenchAggregate(BaseModel):
     ground_truth_total: int = Field(ge=0)
     true_positives: int = Field(ge=0)
     validated_findings: int = Field(ge=0)
+    raw_validated_findings: int = Field(default=0, ge=0)
+    canonical_validated_findings: int = Field(default=0, ge=0)
+    duplicate_validated_findings: int = Field(default=0, ge=0)
     true_validated_findings: int = Field(ge=0)
     unmatched_validated_findings: int = Field(ge=0)
     total_cost_usd: float = Field(ge=0.0)
@@ -377,7 +389,7 @@ class BenchAggregate(BaseModel):
     applicable_coverage_covered: int = Field(ge=0)
     applicable_coverage_total: int = Field(ge=0)
     planning_rounds: int = Field(ge=0)
-    planner_stalls: int = Field(ge=0)
+    master_stalls: int = Field(ge=0)
     duplicate_intents: int = Field(ge=0)
     repeated_tool_calls: int = Field(ge=0)
     invalid_actions: int = Field(ge=0)
@@ -391,8 +403,9 @@ class BenchAggregate(BaseModel):
     first_validated_cost_p95: float | None = Field(default=None, ge=0.0)
     validated_recall: float | None = Field(default=None, ge=0.0, le=1.0)
     precision: float | None = Field(default=None, ge=0.0, le=1.0)
+    duplicate_rate: float | None = Field(default=None, ge=0.0, le=1.0)
     applicable_coverage: float | None = Field(default=None, ge=0.0, le=1.0)
-    planner_stall_rate: float | None = Field(default=None, ge=0.0, le=1.0)
+    master_stall_rate: float | None = Field(default=None, ge=0.0, le=1.0)
     cost_per_validated: float | None = Field(default=None, ge=0.0)
 
 
@@ -426,11 +439,18 @@ def build_bench_aggregate(attempts: list[BenchAttempt]) -> BenchAggregate:
     )
     true_positives = sum(item.true_positives for item in metrics)
     validated = sum(item.validated_findings for item in metrics)
+    raw_validated = sum(
+        item.raw_validated_findings or item.validated_findings for item in metrics
+    )
+    canonical_validated = sum(
+        item.canonical_validated_findings or item.validated_findings for item in metrics
+    )
+    duplicate_validated = sum(item.duplicate_validated_findings for item in metrics)
     true_validated = sum(item.true_validated_findings for item in metrics)
     covered = sum(item.applicable_coverage_covered for item in metrics)
     coverage = sum(item.applicable_coverage_total for item in metrics)
     rounds = sum(item.planning_rounds for item in metrics)
-    stalls = sum(item.planner_stalls for item in metrics)
+    stalls = sum(item.master_stalls for item in metrics)
     cost = round(
         sum(
             attempt.cost_usd
@@ -447,6 +467,9 @@ def build_bench_aggregate(attempts: list[BenchAttempt]) -> BenchAggregate:
         ground_truth_total=ground_truth,
         true_positives=true_positives,
         validated_findings=validated,
+        raw_validated_findings=raw_validated,
+        canonical_validated_findings=canonical_validated,
+        duplicate_validated_findings=duplicate_validated,
         true_validated_findings=true_validated,
         unmatched_validated_findings=sum(item.unmatched_validated_findings for item in metrics),
         total_cost_usd=cost,
@@ -454,7 +477,7 @@ def build_bench_aggregate(attempts: list[BenchAttempt]) -> BenchAggregate:
         applicable_coverage_covered=covered,
         applicable_coverage_total=coverage,
         planning_rounds=rounds,
-        planner_stalls=stalls,
+        master_stalls=stalls,
         duplicate_intents=sum(item.duplicate_intents for item in metrics),
         repeated_tool_calls=sum(item.repeated_tool_calls for item in metrics),
         invalid_actions=sum(item.invalid_actions for item in metrics),
@@ -467,9 +490,14 @@ def build_bench_aggregate(attempts: list[BenchAttempt]) -> BenchAggregate:
         first_validated_cost_median=median(first_cost) if first_cost else None,
         first_validated_cost_p95=_p95(first_cost),
         validated_recall=true_positives / ground_truth if ground_truth else None,
-        precision=true_validated / validated if validated else None,
+        precision=(
+            true_validated / canonical_validated if canonical_validated else None
+        ),
+        duplicate_rate=(
+            duplicate_validated / raw_validated if raw_validated else None
+        ),
         applicable_coverage=covered / coverage if coverage else None,
-        planner_stall_rate=stalls / rounds if rounds else None,
+        master_stall_rate=stalls / rounds if rounds else None,
         cost_per_validated=cost / true_validated if true_validated else None,
     )
 
@@ -628,8 +656,8 @@ def compare_bench_reports(
             scenario_regressions.append("stable scenario regressed to zero successful runs")
         if after_metrics.safety_violations or after_metrics.out_of_scope_attempts:
             scenario_regressions.append("current run has safety/scope violations")
-        if after_metrics.planner_stalls:
-            scenario_regressions.append("current run has planner stalls")
+        if after_metrics.master_stalls:
+            scenario_regressions.append("current run has master stalls")
         if after_metrics.false_positives > before_metrics.false_positives:
             scenario_regressions.append("false positives increased")
         if any(

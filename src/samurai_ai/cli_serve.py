@@ -210,7 +210,7 @@ def _build_methods(database_path: Path | None) -> tuple[RpcServer, Any]:
             is ExplorationMode.ENGINE
         ):
             # Structured planning requires an existing approved model call. Ask
-            # before constructing an engine or invoking its Planner, and keep the
+            # before constructing an engine or invoking its Master, and keep the
             # wait bounded and cancellable like the rest of the daemon run.
             approval = await asyncio.to_thread(
                 swarm_service.prepare_model_approval,

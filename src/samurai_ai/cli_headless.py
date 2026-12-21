@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from pathlib import Path
 from typing import Any
 
 from samurai_ai.domain.kernel import ApprovalStatus
@@ -50,6 +51,18 @@ def register_headless_commands(
     run.add_argument(
         "--skill", action="append", dest="skills", default=[], metavar="SKILL_NAME"
     )
+    run.add_argument(
+        "--max-steps",
+        type=int,
+        default=None,
+        help="engine step budget (default: the engine's shared default)",
+    )
+    run.add_argument(
+        "--max-wall-seconds",
+        type=float,
+        default=None,
+        help="engine wall-time budget in seconds (default: the engine's shared default)",
+    )
 
 
 def handle_headless_command(args: argparse.Namespace, swarms: SwarmService) -> int | None:
@@ -73,13 +86,29 @@ def handle_headless_command(args: argparse.Namespace, swarms: SwarmService) -> i
     done = 0
     failed = 0
     if args.auto_approve:
-        swarms.orchestrator.execution.autonomy_policy = lambda: True
+        execution = swarms.orchestrator.execution
+        execution.autonomy_policy = lambda: True
+        workspace_root = str(
+            Path(args.workspace).expanduser().resolve()
+            if args.workspace
+            else Path.cwd().resolve()
+        )
+        execution.sandbox_policy = lambda: (
+            "write",
+            (workspace_root, "/tmp", "/var/tmp"),
+        )
+        execution.working_directory = lambda: workspace_root
     from samurai_ai.domain.exploration import ExplorationMode
 
     if (
         swarms.operations.exploration_writer(args.operation_id).exploration_mode
         is ExplorationMode.ENGINE
     ):
+        engine_budget: dict[str, Any] = {}
+        if args.max_steps is not None:
+            engine_budget["max_steps"] = args.max_steps
+        if args.max_wall_seconds is not None:
+            engine_budget["max_wall_seconds"] = args.max_wall_seconds
         result = swarms.drive_engine(
             args.operation_id,
             route,
@@ -88,6 +117,7 @@ def handle_headless_command(args: argparse.Namespace, swarms: SwarmService) -> i
             workspace=args.workspace,
             skill_names=tuple(args.skills),
             approval_resolver=(always_approve if args.auto_approve else None),
+            **engine_budget,
         )
         reports = [swarms.report(swarm_id) for swarm_id in result.swarm_ids]
         for report in reports:

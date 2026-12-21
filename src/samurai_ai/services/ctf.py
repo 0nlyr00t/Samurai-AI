@@ -224,7 +224,7 @@ class CtfService:
             hypothesis.refute(notes)
         else:
             hypothesis.abandon(notes)
-            if actor == "operator" and notes.strip():
+            if actor in ("operator", "master") and notes.strip():
                 hypothesis.operator_decision = "allowed"
         event = OperationEvent(
             operation_id=hypothesis.operation_id,

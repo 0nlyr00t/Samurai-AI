@@ -7,6 +7,7 @@ import re
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, TypeVar, cast, overload
@@ -133,7 +134,7 @@ from samurai_ai.tui.clipboard import ClipboardResult, copy_native
 from samurai_ai.tui.code_blocks import code_blocks
 from samurai_ai.tui.commands import CommandSpec, command_path, find_command
 from samurai_ai.tui.engine_status import engine_bar_text, engine_status_lines
-from samurai_ai.tui.glyphs import glyph
+from samurai_ai.tui.glyphs import glyph, spinner
 from samurai_ai.tui.graph_board import GraphBoardController
 from samurai_ai.tui.hints import GENERIC_MODAL_HINTS, context_for, render_hints
 from samurai_ai.tui.home import composer_metadata, startup_home
@@ -203,6 +204,7 @@ from samurai_ai.tui.widgets import (
 )
 
 _QueryType = TypeVar("_QueryType", bound=Widget)
+_ChromeT = TypeVar("_ChromeT")
 
 _PERMISSION_MODE_KEY = "tui.permission_mode"
 
@@ -598,6 +600,13 @@ class SamuraiApp(
         self._loot_export_error = ""
         self._session_trusted: set[str] = set()
         self._dir_trusted: bool | None = None
+        self._stored_trusted_cache: list[str] | None = None
+        self._ascii_cache: bool | None = None
+        self._permission_mode_cache: PermissionMode | None = None
+        self._default_model_loaded = False
+        self._default_model_value: str | None = None
+        self._default_reasoning_loaded = False
+        self._default_reasoning_value: str | None = None
         self._last_ai_text: str | None = None
         self._last_ai_code: str | None = None
         self._copy_code_choices: list[str] = []
@@ -606,6 +615,7 @@ class SamuraiApp(
         self._tab_states: dict[str, dict[str, Any]] = {}
         self._operation_tabs: dict[str, OperationTab] = {}
         self._operation_tab_cache: dict[str, _OperationTabCache] = {}
+        self._chrome_cache: dict[str, dict[str, Any]] = {}
         self._strip_draft_tab: OperationTab | None = None
         self._strip_overflow: OperationOverflow | None = None
         self._strip_widgets_ready = False
@@ -780,6 +790,7 @@ class SamuraiApp(
         self._thinking_timer: Timer | None = None
         self._thinking_depth: int = 0
         self._thinking_frame: int = 0
+        self._engine_spin_frame: int = 0
         self._current_view = "journal"
         self._input_draft = ""
         self._turn_started_at = None
@@ -999,7 +1010,10 @@ class SamuraiApp(
         else:
             self._mark_current_view("journal")
         self._sync_thinking()
-        self._refresh_chrome(render_view=False)
+        self._refresh_chrome(
+            render_view=False,
+            warm=not runtime.has_dirty("chrome"),
+        )
         resume_live = getattr(runtime, "resume_live_projection", None)
         if callable(resume_live):
             resume_live()
@@ -1940,16 +1954,26 @@ class SamuraiApp(
     _COMPACT_WIDTH = 110
 
     def _ascii_enabled(self) -> bool:
+        if self._ascii_cache is not None:
+            return self._ascii_cache
         stored = self.settings.get_value("tui.ascii")
         if stored in ("1", "0"):
-            return stored == "1"
-        return os.environ.get("SAMURAI_ASCII", "").strip().lower() in ("1", "true", "yes")
+            enabled = stored == "1"
+        else:
+            enabled = os.environ.get("SAMURAI_ASCII", "").strip().lower() in (
+                "1",
+                "true",
+                "yes",
+            )
+        self._ascii_cache = enabled
+        return enabled
 
     def _glyph(self, name: str) -> str:
         return glyph(name, ascii_only=self._ascii_enabled())
 
     def _toggle_ascii(self) -> None:
         enabled = not self._ascii_enabled()
+        self._ascii_cache = enabled
         self.settings.set_value("tui.ascii", "1" if enabled else "0")
         self._write_dim(self.translator.t("ascii.on" if enabled else "ascii.off"))
         self._refresh_chrome()
@@ -3062,12 +3086,16 @@ class SamuraiApp(
                 )
 
     def _stored_trusted_dirs(self) -> list[str]:
+        if self._stored_trusted_cache is not None:
+            return list(self._stored_trusted_cache)
         raw = self.settings.get_value("tui.trusted_dirs") or "[]"
         try:
             value = json.loads(raw)
         except ValueError:
-            return []
-        return [str(item) for item in value] if isinstance(value, list) else []
+            value = []
+        listed = [str(item) for item in value] if isinstance(value, list) else []
+        self._stored_trusted_cache = listed
+        return list(listed)
 
     def _allowed_roots(self) -> tuple[str, ...]:
         """The trusted filesystem boundary a shell command may write under.
@@ -3110,12 +3138,17 @@ class SamuraiApp(
 
     @property
     def _permission_mode(self) -> PermissionMode:
+        if self._permission_mode_cache is not None:
+            return self._permission_mode_cache
         stored = self.settings.get_value(_PERMISSION_MODE_KEY)
         if stored is None:
             # Older sessions only recorded the yolo flag.
             legacy = PermissionMode.YOLO if self._legacy_yolo else PermissionMode.ASK
+            self._permission_mode_cache = legacy
             return legacy
-        return parse_mode(stored, PermissionMode.ASK)
+        mode = parse_mode(stored, PermissionMode.ASK)
+        self._permission_mode_cache = mode
+        return mode
 
     @property
     def _legacy_yolo(self) -> bool:
@@ -3128,6 +3161,7 @@ class SamuraiApp(
 
     def _set_permission_mode(self, mode: PermissionMode) -> None:
         previous = self._permission_mode
+        self._permission_mode_cache = mode
         self.settings.set_value(_PERMISSION_MODE_KEY, mode.value)
         # keep the legacy flag in step so older readers stay truthful
         self.settings.set_value(_YOLO_LEGACY_KEY, "0" if mode is PermissionMode.ASK else "1")
@@ -3534,6 +3568,7 @@ class SamuraiApp(
             trusted = self._stored_trusted_dirs()
             if cwd not in trusted:
                 trusted.append(cwd)
+                self._stored_trusted_cache = list(trusted)
                 self.settings.set_value("tui.trusted_dirs", json.dumps(trusted))
             self._session_trusted.add(cwd)
             self._dir_trusted = True
@@ -4586,6 +4621,19 @@ class SamuraiApp(
         if runtime is not None:
             runtime.run_worker(runtime._compact_history(), exclusive=False, auxiliary=True)
 
+    def _show_metrics(self) -> None:
+        if not self.operation:
+            self._write_line("[metrics] " + self.translator.t("status.no-operation"))
+            return
+        from samurai_ai.services.efficiency import (
+            EfficiencyService,
+            format_efficiency_report,
+        )
+
+        report = EfficiencyService(self.service).report(self.operation.id)
+        for line in format_efficiency_report(report).splitlines():
+            self._write_line(line)
+
     def _show_status(self) -> None:
         if not self.operation:
             self._write_line("[status] " + self.translator.t("status.no-operation"))
@@ -5548,29 +5596,49 @@ class SamuraiApp(
         if self.operation is None:
             panel.update("")
             return
-        runs = self.agents.list_runs(self.operation.id)
+        runs = self._operation_agent_runs()
         active = [run for run in runs if run.status is AgentRunStatus.RUNNING]
         if not active:
             panel.update("")
             return
         lines = Text()
-        lines.append(self.translator.t("side.swarm") + "\n", style=self.paint("dim accent"))
+        lines.append(
+            f"{self.translator.t('side.swarm')} · {len(active)}\n",
+            style=self.paint("dim accent"),
+        )
         for run in active[:6]:
+            short_id = run.id.rsplit("_", 1)[-1][-4:]
             lines.append("▶ ", style=self.paint("risk-mid"))
             lines.append(f"{run.task_id or run.id[:10]}", style=self.paint("text"))
-            tool = self._agent_now_text(run.task_id or "")
+            lines.append(f" {short_id}", style=self.paint("dim text-faint"))
+            tool = self._agent_now_tool(run.task_id or "")
             if tool:
-                lines.append(f"  {tool.strip()}", style=self.paint("dim text-faint"))
+                lines.append(f" · {tool[:14]}", style=self.paint("dim text-faint"))
             lines.append("\n")
+        if len(active) > 6:
+            lines.append(f"+{len(active) - 6}\n", style=self.paint("dim text-faint"))
+        panel.tooltip = "\n".join(
+            f"{run.id} | {run.task_id} | {run.status.value}" for run in active[:8]
+        )
         panel.update(lines)
 
     def _swarm_lines(self, runs: list[AgentRun]) -> list[str | Text]:
         """Live and finished child sessions behind the dynamic SWARM tab."""
         active = sum(run.status is AgentRunStatus.RUNNING for run in runs)
+        queued = 0
+        completed = sum(run.status is AgentRunStatus.COMPLETED for run in runs)
+        failed = sum(
+            run.status in {AgentRunStatus.FAILED, AgentRunStatus.BUDGET_EXCEEDED}
+            for run in runs
+        )
         lines: list[str | Text] = [
             Text(
                 self.translator.t("swarm.title", active=active, total=len(runs)),
                 style=self.paint("bold $accent-alt"),
+            ),
+            Text(
+                f"active={active} queued={queued} completed={completed} failed={failed}",
+                style=self.paint(self._DIM_STYLE),
             ),
             Text(self.translator.t("swarm.interaction"), style=self.paint(self._DIM_STYLE)),
         ]
@@ -5583,8 +5651,13 @@ class SamuraiApp(
                 notes[run_id] = (
                     f"{event.payload.get('key')}={str(event.payload.get('value'))[:160]}"
                 )
-        for run in runs:
+        pinned = [run for run in runs if run.status is AgentRunStatus.RUNNING]
+        history = [run for run in runs if run.status is not AgentRunStatus.RUNNING]
+        hidden_history = max(0, len(history) - 8)
+        visible = [*pinned, *history[-8:]]
+        for run in visible:
             running = run.status is AgentRunStatus.RUNNING
+            tool = self._agent_now_tool(run.task_id or "") if running else ""
             lines.append(
                 Text.assemble(
                     ("▶ " if running else "· ", self.paint("risk-mid")),
@@ -5593,10 +5666,15 @@ class SamuraiApp(
                         f" | {run.status.value} | {run.specialization.value} | {run.task_id}",
                         self.paint("text"),
                     ),
+                    (f" · {tool[:24]}" if tool else "", self.paint("dim text-faint")),
                 )
             )
             if notes.get(run.id):
                 lines.append(Text(f"  {notes[run.id]}", style=self.paint(self._DIM_STYLE)))
+        if hidden_history:
+            lines.append(
+                Text(f"+{hidden_history} earlier sessions", style=self.paint(self._DIM_STYLE))
+            )
         return lines
 
     def _is_service_key(self, name: str) -> bool:
@@ -5612,22 +5690,57 @@ class SamuraiApp(
             pass
         return name in {entry.env_name.lower() for entry in CATALOGUE}
 
+    def _chrome_cached(self, key: str, loader: Callable[[], _ChromeT]) -> _ChromeT:
+        """Reuse a per-operation chrome summary unless invalidation marked it dirty."""
+        operation = self.operation
+        if operation is None:
+            return loader()
+        return self._chrome_cached_for(operation.id, key, loader)
+
+    def _chrome_cached_for(
+        self, operation_id: str, key: str, loader: Callable[[], _ChromeT]
+    ) -> _ChromeT:
+        runtime = self._runtimes.get(operation_id)
+        dirty = runtime is not None and runtime.has_dirty("chrome")
+        cache = self._chrome_cache.setdefault(operation_id, {})
+        if not dirty and key in cache:
+            return cast(_ChromeT, cache[key])
+        value = loader()
+        cache[key] = value
+        return value
+
+    def _operation_agent_runs(self, operation_id: str | None = None) -> list[Any]:
+        target = operation_id or (self.operation.id if self.operation is not None else "")
+        if not target:
+            return []
+        return self._chrome_cached_for(
+            target, "agent_runs", lambda: self.agents.list_runs(target)
+        )
+
     def _successful_run_hosts(self) -> set[str]:
         """Hosts named by recent successful tools, across every parameter kind."""
         from samurai_ai.tui.killchain import hosts_in
 
         if self.operation is None:
             return set()
-        return hosts_in(
-            json.dumps(run.parameters, ensure_ascii=False, default=str)
-            for run in self.execution.list_runs(self.operation.id)[-40:]
-            if run.exit_code == 0
+        operation_id = self.operation.id
+        return self._chrome_cached(
+            "run_hosts",
+            lambda: hosts_in(
+                json.dumps(run.parameters, ensure_ascii=False, default=str)
+                for run in self.execution.list_runs(operation_id)[-40:]
+                if run.exit_code == 0
+            ),
         )
 
-    def _refresh_side_blocks(self) -> None:
+    def _refresh_side_blocks(self, *, force: bool = True) -> None:
         """TARGETS: responsive hosts with access levels. LOOT: flags and secrets."""
         from samurai_ai.tui.killchain import available_targets
 
+        if force and self.operation is not None:
+            cache = self._chrome_cache.setdefault(self.operation.id, {})
+            for key in ("run_hosts", "access_rows", "loot_entries", "loot_signature"):
+                cache.pop(key, None)
         scope_block = self.query_one("#side-access", SideBlock)
         loot_block = self.query_one("#side-creds", SideBlock)
         if self.operation is None:
@@ -5688,8 +5801,11 @@ class SamuraiApp(
         """Refresh the private on-disk snapshot only when LOOT changed."""
         if self.operation is None:
             return
+        operation_id = self.operation.id
         self.loot_export.root = default_loot_root(self._cwd)
-        signature = self.loot_export.signature(self.operation.id)
+        signature = self._chrome_cached(
+            "loot_signature", lambda: self.loot_export.signature(operation_id)
+        )
         if signature == self._loot_exported_signature:
             return
         try:
@@ -5709,15 +5825,19 @@ class SamuraiApp(
 
         if self.operation is None:
             return []
-        facts = [
-            (str(node.payload.get("summary") or node.text()), node.id)
-            for node in self.graph.for_operation(self.operation.id)
-            if node.kind is NodeKind.FACT and node.state is NodeState.CONFIRMED
-        ]
-        return access_rows_with_capabilities(
-            facts,
-            self.operation.scope,
-            self.phases.access_snapshot(self.operation.id),
+        operation = self.operation
+        return self._chrome_cached(
+            "access_rows",
+            lambda: access_rows_with_capabilities(
+                [
+                    (str(node.payload.get("summary") or node.text()), node.id)
+                    for node in self.graph.for_operation(operation.id)
+                    if node.kind is NodeKind.FACT
+                    and node.state is NodeState.CONFIRMED
+                ],
+                operation.scope,
+                self.phases.access_snapshot(operation.id),
+            ),
         )
 
     def _loot_entries(self) -> list[LootEntry]:
@@ -5732,34 +5852,39 @@ class SamuraiApp(
 
         if self.operation is None:
             return []
-        entries: list[LootEntry] = []
-        if self.operation.mode is OperationMode.CTF_HTB:
-            for flag in self.ctf.list_flags(self.operation.id):
+        operation = self.operation
+
+        def build() -> list[LootEntry]:
+            entries: list[LootEntry] = []
+            if operation.mode is OperationMode.CTF_HTB:
+                for flag in self.ctf.list_flags(operation.id):
+                    entries.append(
+                        LootEntry(
+                            kind="flag",
+                            label=flag.value,
+                            source_id=f"artifact:{flag.proof_artifact_id}"
+                            if flag.proof_artifact_id
+                            else f"flag:{flag.id}",
+                            at=flag.created_at.strftime("%H:%M"),
+                            secret=True,
+                        )
+                    )
+            for meta in self.vault.list_metadata(operation.id):
+                if self._is_service_key(meta.name):
+                    continue
                 entries.append(
                     LootEntry(
-                        kind="flag",
-                        label=flag.value,
-                        source_id=f"artifact:{flag.proof_artifact_id}"
-                        if flag.proof_artifact_id
-                        else f"flag:{flag.id}",
-                        at=flag.created_at.strftime("%H:%M"),
+                        kind="secret",
+                        label=meta.name,
+                        source_id=f"secret:{meta.name}",
+                        at=meta.created_at.strftime("%H:%M"),
                         secret=True,
+                        used=self._secret_used(meta.name),
                     )
                 )
-        for meta in self.vault.list_metadata(self.operation.id):
-            if self._is_service_key(meta.name):
-                continue
-            entries.append(
-                LootEntry(
-                    kind="secret",
-                    label=meta.name,
-                    source_id=f"secret:{meta.name}",
-                    at=meta.created_at.strftime("%H:%M"),
-                    secret=True,
-                    used=self._secret_used(meta.name),
-                )
-            )
-        return entries
+            return entries
+
+        return self._chrome_cached("loot_entries", build)
 
     def _secret_used(self, name: str) -> bool:
         """Whether a run already consumed the secret — a used credential reads so."""
@@ -5798,10 +5923,17 @@ class SamuraiApp(
 
     def _killchain(self) -> Any:
         """The stage rail for the current operation; empty when there is none."""
-        from samurai_ai.tui.killchain import KillChain, nodes_to_payloads, phase_for
+        from samurai_ai.tui.killchain import KillChain
 
         if self.operation is None:
             return KillChain((), "", "", 0, 0)
+        return self._chrome_cached("killchain", self._build_killchain)
+
+    def _build_killchain(self) -> Any:
+        from samurai_ai.tui.killchain import nodes_to_payloads, phase_for
+
+        if self.operation is None:
+            raise RuntimeError("operation missing")
         plan = self.kernel.get_current_plan(self.operation.id)
         tasks = list(plan.tasks) if plan else []
         gate_total = len(plan.gates) if plan else 0
@@ -6040,7 +6172,7 @@ class SamuraiApp(
                 if cache.cwd is None:
                     cache.cwd = self.settings.get_value(f"tui.operation.cwd.{op_id}") or ""
                 if cache.agent_busy is None or dirty_strip:
-                    runs = self.agents.list_runs(op_id)
+                    runs = self._operation_agent_runs(op_id)
                     cache.agent_busy = any(
                         run.status is AgentRunStatus.RUNNING for run in runs
                     )
@@ -6242,17 +6374,22 @@ class SamuraiApp(
 
         if self.operation is None:
             return summarize_evidence((), artifact_count=0)
-        findings = list(self.kernel.kernel.list_findings(self.operation.id))
-        stale = {
-            finding.id
-            for finding in findings
-            if finding.evidence_ids and self._evidence_stale(finding.id)
-        }
-        return summarize_evidence(
-            findings,
-            artifact_count=len(self.kernel.kernel.list_artifacts(self.operation.id)),
-            stale_finding_ids=stale,
-        )
+        operation_id = self.operation.id
+
+        def build() -> EvidenceSummary:
+            findings = list(self.kernel.kernel.list_findings(operation_id))
+            stale = {
+                finding.id
+                for finding in findings
+                if finding.evidence_ids and self._evidence_stale(finding.id)
+            }
+            return summarize_evidence(
+                findings,
+                artifact_count=len(self.kernel.kernel.list_artifacts(operation_id)),
+                stale_finding_ids=stale,
+            )
+
+        return self._chrome_cached("evidence", build)
 
     def _compact_evidence_line(self, current: Any, summary: EvidenceSummary, counter: Text) -> Text:
         """Linked essential rail with bounded secondary reason/missing prose."""
@@ -6365,10 +6502,21 @@ class SamuraiApp(
             line = compose(False, "short", False)
         return line
 
-    def _refresh_killchain(self) -> None:
+    def _refresh_killchain(self, *, force: bool = True) -> None:
         """Draw the rail from proven state, with the current phase's exit gap."""
         from samurai_ai.tui.killchain import PhaseState, phase_views
 
+        if force and self.operation is not None:
+            cache = self._chrome_cache.setdefault(self.operation.id, {})
+            for key in (
+                "killchain",
+                "killchain_tasks",
+                "killchain_gates",
+                "artifact_names",
+                "coverage",
+                "evidence",
+            ):
+                cache.pop(key, None)
         widget = self.query_one("#killchain", EvidenceRail)
         rail_entries: list[tuple[str, str]] = []
         chain = self._killchain()
@@ -6536,22 +6684,26 @@ class SamuraiApp(
 
         if self.operation is None:
             return None
-        snapshot = domain_snapshot(self)
-        if snapshot is not None:
-            return snapshot.covered, snapshot.total
-        touched = self._successful_run_hosts()
-        rules = scope_rows(self.operation.scope, touched)
-        targets = [
-            *[row.rule for row in rules if not row.excluded and not row.note],
-            *self.operation.scope.excludes,
-        ]
-        # TARGETS hides exclusions; coverage still names them as the skip reason
-        excluded = list(self.operation.scope.excludes)
-        rows = [
-            *surface_rows(targets, touched, excluded),
-            *check_rows(self._killchain_tasks()),
-        ]
-        return summarise(rows)
+        operation = self.operation
+
+        def build() -> tuple[int, int] | None:
+            snapshot = domain_snapshot(self)
+            if snapshot is not None:
+                return snapshot.covered, snapshot.total
+            touched = self._successful_run_hosts()
+            rules = scope_rows(operation.scope, touched)
+            targets = [
+                *[row.rule for row in rules if not row.excluded and not row.note],
+                *operation.scope.excludes,
+            ]
+            excluded = list(operation.scope.excludes)
+            rows = [
+                *surface_rows(targets, touched, excluded),
+                *check_rows(self._killchain_tasks()),
+            ]
+            return summarise(rows)
+
+        return self._chrome_cached("coverage", build)
 
     def _killchain_moved(self, previous: str, current: str) -> None:
         """A phase change is a domain fact: it is journaled, not just drawn."""
@@ -6574,28 +6726,43 @@ class SamuraiApp(
     def _killchain_tasks(self) -> list[Any]:
         if self.operation is None:
             return []
-        plan = self.kernel.get_current_plan(self.operation.id)
-        return list(plan.tasks) if plan else []
+        operation_id = self.operation.id
+
+        def build() -> list[Any]:
+            plan = self.kernel.get_current_plan(operation_id)
+            return list(plan.tasks) if plan else []
+
+        return self._chrome_cached("killchain_tasks", build)
 
     def _killchain_gates(self) -> list[tuple[str, str]]:
         """Gate names with their status, for the phase blocked by a failed one."""
         if self.operation is None:
             return []
-        plan = self.kernel.get_current_plan(self.operation.id)
-        if plan is None:
-            return []
-        return [(gate.name, gate.status.value) for gate in plan.gates]
+        operation_id = self.operation.id
+
+        def build() -> list[tuple[str, str]]:
+            plan = self.kernel.get_current_plan(operation_id)
+            if plan is None:
+                return []
+            return [(gate.name, gate.status.value) for gate in plan.gates]
+
+        return self._chrome_cached("killchain_gates", build)
 
     def _artifact_names(self) -> list[str]:
         """Requirement strings already satisfied by an artifact of the operation."""
         if self.operation is None:
             return []
-        names: list[str] = []
-        for artifact in self.kernel.kernel.list_artifacts(self.operation.id):
-            if artifact.requirement:
-                names.append(artifact.requirement)
-            names.append(artifact.kind.value)
-        return names
+        operation_id = self.operation.id
+
+        def build() -> list[str]:
+            names: list[str] = []
+            for artifact in self.kernel.kernel.list_artifacts(operation_id):
+                if artifact.requirement:
+                    names.append(artifact.requirement)
+                names.append(artifact.kind.value)
+            return names
+
+        return self._chrome_cached("artifact_names", build)
 
     def _refresh_welcome(self, *, width: int | None = None, height: int | None = None) -> None:
         welcome = self.query_one("#welcome", Static)
@@ -6622,8 +6789,21 @@ class SamuraiApp(
             )
         )
 
-    def _refresh_composer_metadata(self, *, width: int | None = None) -> None:
-        model = self._active_chat_model()
+    def _refresh_composer_metadata(
+        self, *, width: int | None = None, warm: bool = False
+    ) -> None:
+        model: str | None
+        if self._route_model:
+            model = self._route_model
+        elif warm and self._default_model_loaded:
+            model = self._default_model_value
+        else:
+            self._default_model_value = self.models.default_model()
+            self._default_model_loaded = True
+            model = self._default_model_value
+        if not warm or not self._default_reasoning_loaded:
+            self._default_reasoning_value = self.models.default_reasoning_effort()
+            self._default_reasoning_loaded = True
         provider = ""
         if model:
             provider = model.split("/", 1)[0] if "/" in model else ""
@@ -6633,7 +6813,7 @@ class SamuraiApp(
             composer_metadata(
                 width=max(0, (self.size.width if width is None else width) - 4),
                 model_id=model,
-                reasoning=self.models.default_reasoning_effort() or "off",
+                reasoning=self._default_reasoning_value or "off",
                 health=health,
                 health_label=health_label,
                 no_model_label=self.translator.t("status.no-model"),
@@ -6787,7 +6967,7 @@ class SamuraiApp(
 
     def _refresh_next_action(self) -> None:
         item = self.query_one("#strip-next", Static)
-        action = self._next_action()
+        action = self._chrome_cached("next_action", self._next_action)
         item.display = action is not None
         if action is None:
             return
@@ -6799,12 +6979,14 @@ class SamuraiApp(
         )
         item.tooltip = self.translator.t("next.open-hint")
 
-    def _refresh_chrome(self, *, render_view: bool = True) -> None:
+    def _refresh_chrome(self, *, render_view: bool = True, warm: bool = False) -> None:
+        if not warm and self.operation is not None:
+            self._chrome_cache.pop(self.operation.id, None)
         self._sync_thinking()
         self._refresh_hint_bar()
         self._refresh_queue_bar()
         self._refresh_operations_strip()
-        self._refresh_killchain()
+        self._refresh_killchain(force=not warm)
         self._refresh_welcome()
         self.query_one("#brand", Static).update(self._brand_text())
         self.query_one("#tab-chat", Tab).label = self._chat_tab_label()
@@ -6820,9 +7002,9 @@ class SamuraiApp(
             workspace.append(self.translator.t("trust.untrusted-marker"), self.paint("warning"))
         self.query_one("#side-workspace", Static).update(workspace)
         self._refresh_swarm_panel()
-        self._refresh_side_blocks()
-        self._refresh_composer_metadata()
-        self._render_status_bar()
+        self._refresh_side_blocks(force=not warm)
+        self._refresh_composer_metadata(warm=warm)
+        self._render_status_bar(tick=warm)
         self._refresh_ops_strip()
         self._refresh_hunt_tab()
         switcher = self.query_one("#views", ContentSwitcher)
@@ -6886,16 +7068,33 @@ class SamuraiApp(
         if engine_progress is not None:
             bar_text = engine_bar_text(self.translator, engine_progress)
             if bar_text:
+                state_value = str(getattr(engine_progress.state, "value", ""))
                 state_token = {
                     "stalled": "risk-mid",
                     "needs_attention": "danger",
                     "completed": "success",
-                }.get(str(getattr(engine_progress.state, "value", "")), "$accent")
+                }.get(state_value, "$accent")
+                if tick and state_value == "active":
+                    bar_text = (
+                        spinner(self._engine_spin_frame, ascii_only=ascii_enabled)
+                        + " "
+                        + bar_text
+                    )
                 segments.append(
                     StatusSegment(
                         Text(bar_text, style=self.paint(state_token)), 25, min_width=8
                     )
                 )
+                if not compact:
+                    hud = (
+                        f"r{getattr(engine_progress, 'round_number', 0)} "
+                        f"q{getattr(engine_progress, 'ready_count', 0)} "
+                        f"▶{getattr(engine_progress, 'running_count', 0)} "
+                        f"!{getattr(engine_progress, 'failure_count', 0)}"
+                    )
+                    segments.append(
+                        StatusSegment(Text(hud, style=self.paint("dim text-dim")), 0)
+                    )
         if self._turn_started is not None:
             elapsed = int(time.monotonic() - self._turn_started)
             segments.append(
@@ -6941,13 +7140,18 @@ class SamuraiApp(
         self.query_one("#status-bar", Static).update(bar)
 
     def _status_tick(self) -> None:
-        """While a turn runs the bar shows elapsed time and the current tool."""
+        """While a turn or engine runs the bar stays alive without SQLite polls."""
         if self._active_runtime is not None:
             self._present_pending_prompt(self._active_runtime)
         if self._turn_started is not None:
             self._render_status_bar(tick=True)
             self._refresh_operations_strip(lightweight=True)
             self._watch_stage_stall()
+            return
+        progress = getattr(self._active_runtime, "_engine_progress", None)
+        if progress is not None and str(getattr(progress.state, "value", "")) == "active":
+            self._engine_spin_frame += 1
+            self._render_status_bar(tick=True)
 
     def _watch_stage_stall(self) -> None:
         """A stage that does not move while steps burn needs a re-plan, not patience."""
@@ -7005,6 +7209,13 @@ class SamuraiApp(
 
     def _agent_now_text(self, task_id: str) -> str:
         """What the active agent does right now: its latest tool in flight."""
+        tool = self._agent_now_tool(task_id)
+        if not tool:
+            return ""
+        return str(self.translator.t("strip.agent-now", tool=tool))
+
+    def _agent_now_tool(self, task_id: str) -> str:
+        """Latest tool id in flight for one agent task, without formatting."""
         if self.operation is None:
             return ""
         runs = [
@@ -7014,7 +7225,7 @@ class SamuraiApp(
         ]
         if not runs:
             return ""
-        return str(self.translator.t("strip.agent-now", tool=runs[-1].tool_id))
+        return str(runs[-1].tool_id or "")
 
     def _context_limit(self) -> int:
         """The active model's context window, or 0 when unknown.
@@ -7059,7 +7270,7 @@ class SamuraiApp(
         else:
             self._refresh_goal_strip(goal_item)
         operation_id = self.operation.id
-        runs = self.agents.list_runs(operation_id)
+        runs = self._operation_agent_runs(operation_id)
         if runs:
             active = self._active_spawn(operation_id)
             running = sum(1 for run in runs if run.status == AgentRunStatus.RUNNING)
@@ -7101,8 +7312,7 @@ class SamuraiApp(
             todo_item.add_class("strip-checklist")
             todo_item.tooltip = "\n".join(f"{s} | {title}" for title, s in checklist)
             todo_item.display = True
-        plan = self.kernel.get_current_plan(operation_id)
-        tasks = plan.tasks if plan is not None else []
+        tasks = self._killchain_tasks()
         if not tasks:
             todo_item.display = False
             task_item.display = False
@@ -7801,9 +8011,13 @@ class SamuraiApp(
             return
         model_id, reasoning = choice
         self.settings.set_value("model.default", model_id)
+        self._default_model_value = model_id
+        self._default_model_loaded = True
         self._reset_model_route("model_selected")
         self.settings.set_value("model.reasoning_effort", reasoning)
         self.settings.set_value(f"model.reasoning_effort.{model_id}", reasoning)
+        self._default_reasoning_value = reasoning
+        self._default_reasoning_loaded = True
         self._write_line(
             "[model] " + self.translator.t("model.selected", model=model_id, reasoning=reasoning)
         )

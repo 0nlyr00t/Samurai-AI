@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
+from samurai_ai.agents.budgets import SharedStepBudget
 from samurai_ai.agents.orchestrator import (
     DEFAULT_MAX_STEPS,
     DEFAULT_MAX_WALL_SECONDS,
@@ -245,6 +246,17 @@ class SwarmService:
             recovery_due = running_count > 0 and _engine_recovery_due(engine, operation_id)
             next_wake = progress.next_wake_at if progress is not None else None
             if (
+                progress is not None
+                and progress.state is PlanningState.STALLED
+                and next_wake is not None
+                and not recovery_due
+            ):
+                delay = (next_wake - datetime.now(UTC)).total_seconds()
+                if delay > 0:
+                    if _wait_engine(min(delay, remaining_wall), stop_event, wake_event):
+                        return result(PlanningState.ACTIVE, "stopped by the operator")
+                    continue
+            if (
                 ready_count == 0
                 and running_count == 0
                 and next_wake is not None
@@ -257,7 +269,7 @@ class SwarmService:
                     continue
             if ready_count == 0 and running_count > 0 and not recovery_due:
                 # Active workers own their checkpoints. Do not invoke an unchanged
-                # planner merely to poll them; their terminal wake or a later outer
+                # master merely to poll them; their terminal wake or a later outer
                 # observation will make the snapshot change.
                 if _wait_engine(min(0.2, remaining_wall), stop_event, wake_event):
                     return result(PlanningState.ACTIVE, "stopped by the operator")
@@ -284,6 +296,7 @@ class SwarmService:
                 max_steps=remaining_steps,
                 max_wall_seconds=remaining_wall,
                 engine=engine,
+                deadline_monotonic=deadline,
             )
             swarm_ids.append(swarm.id)
             if stop_event is not None and stop_event.is_set():
@@ -332,7 +345,7 @@ class SwarmService:
                 ):
                     return result(
                         progress.state if progress else PlanningState.ACTIVE,
-                        "planner produced no dispatchable work or wake condition",
+                        "master produced no dispatchable work or wake condition",
                     )
                 empty_signature = signature
             else:
@@ -448,6 +461,7 @@ class SwarmService:
         max_steps: int = DEFAULT_MAX_STEPS,
         max_wall_seconds: float | None = DEFAULT_MAX_WALL_SECONDS,
         engine: ExplorationEngine | None = None,
+        deadline_monotonic: float | None = None,
     ) -> SwarmRun:
         if not route:
             raise SwarmError("swarm requires at least one model candidate")
@@ -470,6 +484,7 @@ class SwarmService:
                 max_wall_seconds=max_wall_seconds,
                 engine=engine,
                 task_ids=task_ids,
+                deadline_monotonic=deadline_monotonic,
             )
         plan = self._require_plan(operation_id)
         selected = self._select_tasks(plan, task_ids, workers)
@@ -621,6 +636,7 @@ class SwarmService:
         max_wall_seconds: float | None,
         engine: ExplorationEngine | None,
         task_ids: Sequence[str] | None = None,
+        deadline_monotonic: float | None = None,
     ) -> SwarmRun:
         requested_tasks: tuple[str, ...] | None = None
         if task_ids is not None:
@@ -668,9 +684,13 @@ class SwarmService:
                 }:
                     if _engine_recovery_due(engine, operation_id):
                         engine.wake(operation_id, WakeReason.PROCESS_RECOVERY)
-                    elif progress.ready_count == 0:
-                        # HEARTBEAT honors a persisted future next_wake_at. In particular,
-                        # an outer wait must never turn into repeated identical MANUAL calls.
+                    elif (
+                        progress.ready_count == 0
+                        or progress.state is PlanningState.STALLED
+                    ):
+                        # HEARTBEAT honors a persisted future next_wake_at. A
+                        # stalled row with ready work still needs its due round
+                        # instead of dispatching an empty swarm forever.
                         engine.wake(operation_id, WakeReason.HEARTBEAT)
         stopped = stopped or (stop_event is not None and stop_event.is_set())
         selected: tuple[GraphNode, ...]
@@ -704,7 +724,20 @@ class SwarmService:
                         "agent.swarm.scheduler-failed",
                         {"error_type": type(exc).__name__},
                     )
-            selected = tuple(ready[: workers * 4])
+            # A serialized task (task resource limit 1) must re-read the ready
+            # queue after each intent. Dispatch at most one ready intent per
+            # task in a wave so a newly admitted high-priority intent is chosen
+            # on the next wave instead of waiting behind a stale batch.
+            selected_nodes: list[GraphNode] = []
+            seen_tasks: set[str] = set()
+            for node in ready:
+                if node.task_id in seen_tasks:
+                    continue
+                selected_nodes.append(node)
+                seen_tasks.add(node.task_id)
+                if len(selected_nodes) >= workers:
+                    break
+            selected = tuple(selected_nodes)
         specs = specializations or {}
         selected_task_ids = tuple(node.task_id for node in selected)
         expected_spec_tasks = (
@@ -750,6 +783,10 @@ class SwarmService:
             )
             return self.get_swarm(swarm.id)
 
+        batch_deadline = deadline_monotonic
+        if batch_deadline is None and max_wall_seconds is not None:
+            batch_deadline = time.monotonic() + max_wall_seconds
+        batch_budget = SharedStepBudget(max_steps, deadline_monotonic=batch_deadline)
         scheduler = ExecutionScheduler(
             self.operations,
             max_concurrent=workers,
@@ -819,6 +856,8 @@ class SwarmService:
                     read_only_only=node.payload.get("read_only") is True,
                     max_steps=max_steps,
                     max_wall_seconds=max_wall_seconds,
+                    step_budget=batch_budget,
+                    wall_deadline=batch_deadline,
                 )
             except Exception as exc:
                 self._append(
@@ -834,7 +873,7 @@ class SwarmService:
                 return _IntentDispatch(status=AgentRunStatus.FAILED)
             finally:
                 # AgentRun terminal does not imply goal completion. Stop wins over
-                # a trailing planner call; durable intent checkpoints remain in graph.
+                # a trailing master call; durable intent checkpoints remain in graph.
                 if stop_event is None or not stop_event.is_set():
                     try:
                         engine.wake(operation_id, WakeReason.INTENT_COMPLETED)

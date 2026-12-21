@@ -55,8 +55,8 @@ divergence, measured/mean/max regret, semantic repeats, budget exhaustion и err
 Engine operation с persisted `scheduler_mode=ranked` использует
 `ActionScheduler.rank_dispatch` только для переупорядочивания уже готовых
 существующих intents перед `workers × 4` batch; scheduler не создаёт, не claim-ит и
-не исполняет работу сам. A/B `Planner-only` — это engine с scheduler=shadow,
-`Planner + scheduler` — engine с scheduler=ranked; production default scheduler
+не исполняет работу сам. A/B `Master-only` — это engine с scheduler=shadow,
+`Master + scheduler` — engine с scheduler=ranked; production default scheduler
 остаётся shadow до измеренного holdout.
 
 ## Typed context и prompt telemetry
@@ -68,7 +68,7 @@ retrieval журналирует latest/match IDs, scores и hits без query/t
 журналируют ID. Core не меняется от новых Observations; unresolved graph frontier
 остаётся обязательным dynamic state и не зависит от narrative compaction.
 
-Orchestrator помещает core после fixed instruction prefix и до genes/tools; planner
+Orchestrator помещает core после fixed instruction prefix и до genes/tools; master
 и executor используют один core. Chat сохраняет stable system prefix и добавляет
 bounded redacted persisted Observation tail. Elision/fold остаются batched, narrative
 secondary/unverified; vault values redact-ятся до summary model и folded brief.
@@ -323,7 +323,7 @@ Verification worker — отдельный AgentRun того же `run_intent` b
 proposal (`ModelTaskKind.VERIFICATION`) только предлагает VerificationPlan; без
 сохранённых request/control/role evidence он возвращает `verifiable=false`. Provider
 refusal, malformed plan, missing route или blocked/inconclusive replay закрывают intent
-как blocked с причиной и оставляют candidate блокером; validated они не дают. Planner не
+как blocked с причиной и оставляют candidate блокером; validated они не дают. Master не
 вызывает verification tools напрямую.
 
 VerificationService исполняет plan отдельными governed `web.session` ToolRuns,
@@ -447,12 +447,12 @@ projection issues; legacy snapshot и завершение сохраняют п
 
 ## Persistent exploration contracts
 
-`domain/exploration.py` задаёт strict (`extra=forbid`) PlannerDecision, IntentDraft,
+`domain/exploration.py` задаёт strict (`extra=forbid`) MasterDecision, IntentDraft,
 PlanningWait, ObservationScope и PlanningProgress. Intent остаётся существующим
 `GraphNode`, а не параллельной сущностью. Его structured payload хранит goal/coverage,
 parent/hypothesis lineage, prerequisites, consumes, capability/resource requirements,
 next/stop/revisit conditions, exact observation scope, budget и checkpoint metadata.
-Planner decision содержит не более четырёх drafts; wait исключателен с mutations.
+Master decision содержит не более четырёх drafts; wait исключателен с mutations.
 
 Engine admission выполняется только для persisted `engine` writer и атомарно проверяет
 origin/fact lineage, same-task references, prerequisites, confirmed consumes, лимиты и
@@ -485,7 +485,7 @@ intents или production PlanningProgress. A5 подключает CLI/daemon/S
 boundary ниже; A8 подключает goal-driven TUI и Bench adapters, а CompletionPolicy
 остаётся общим read-only snapshot и evidence veto.
 
-## Structured Planner и ExplorationEngine
+## Structured Master и ExplorationEngine
 
 `PlanningContextService` создаёт bounded read-only snapshot с goals, recent graph records,
 не более чем 16 coverage drafts, `open_intent_capacity` и stable fingerprint. Fingerprint
@@ -493,10 +493,13 @@ boundary ниже; A8 подключает goal-driven TUI и Bench adapters, а
 frontier, coverage revisions/states/gaps, open capacity, prerequisites и terminal state.
 Старые записи и continuations запрашиваются через pagination, а не рост frontier; worker
 получает все parent facts своего intent и continuations вне короткого frontier.
-`ExplorationPlanner` вызывает governed ModelService со strict JSON schema и не
-имеет tools; malformed/truncated output и explicit refusal различаются. Structured output
+`Master` вызывает governed ModelService со strict JSON schema и не
+имеет tools; malformed/truncated output и explicit refusal различаются. Как и
+Planner в ARTEX, Master не задаёт собственный фиксированный `max_tokens`:
+используется `model.max_output_tokens.<model>`, если он настроен, иначе лимит
+endpoint-а. Structured output
 разрешён только для OpenAI-compatible candidates с declared STRUCTURED_OUTPUT; все primary
-и fallbacks проверяются через registry до discovery, approval или provider I/O. Planner
+и fallbacks проверяются через registry до discovery, approval или provider I/O. Master
 переиспользует existing/resolved model-call approval и не создаёт новый pending approval на
 каждый wake.
 
@@ -524,7 +527,7 @@ Shadow решения проходят pure admission/dedup/lineage/prerequisite
 `would_dispatch`. Shadow progress восстанавливается из этих events, не из production
 PlanningProgress. Рабочие nodes, goals, findings, checkpoints и tool runs не меняются.
 Cross-process pending-reason coalescing не заявляется: reasons живут в процессе, а persisted
-round/epoch fencing ограничивает writers между процессами. Во время engine Planner call
+round/epoch fencing ограничивает writers между процессами. Во время engine Master call
 bounded heartbeat thread продлевает persisted round и обязательно join-ится до admission;
 ошибка heartbeat запрещает запись. Каждый trailing round получает свежий timestamp. Drain
 завершается на completed/needs_attention и не может сбросить ownership successor flight.
@@ -533,8 +536,9 @@ Isolated engine-mode branch использует PlanningProgress round claim и
 snapshot внутри write transaction перед admission. Round ID/token, writer epoch, lease и
 fingerprint обязательны; drafts/reopens атомарны. Stale settlement не перезаписывает новый
 round. Process recovery сохраняет checkpoints и не replay-ит ToolRuns. `close_hypotheses`
-в A4 не поддержан и не обходит worker evidence/lease semantics. Terminal/proven-complete
-snapshot settle-ится детерминированно до Planner: provider не нужен для записи уже
+явно закрывает только невалидированные CTF-гипотезы с проверкой ownership по snapshot
+и не обходит worker evidence/lease semantics. Terminal/proven-complete
+snapshot settle-ится детерминированно до Master: provider не нужен для записи уже
 подтверждённого completion. CLI, daemon, Swarm и goal-driven TUI/Bench подключены
 через общий persisted engine path.
 
@@ -542,10 +546,10 @@ snapshot settle-ится детерминированно до Planner: provider
 
 `AgentOrchestrator.run_intent` принимает только актуальный `IntentClaim` текущего
 engine writer/epoch и создаёт новый AgentRun на attempt. Он не вызывает legacy
-planner, не закрывает PlanTask/Goal и использует bounded executor turns с
+master, не закрывает PlanTask/Goal и использует bounded executor turns с
 IntentContext, durable CAS checkpoint и already-run digest. Старый single-shot
 `_plan()` удалён из production orchestrator (A10) и живёт как compatibility
-адаптер `agents/legacy_planner.plan_legacy_task` для сохранённых legacy-операций
+адаптер `agents/legacy_master.plan_legacy_task` для сохранённых legacy-операций
 через `run_task()`; окно поддержки API зафиксировано в `md/compatibility.md`. Joined heartbeat продлевает lease во время model,
 tool и operator waits. Stale/expired lease — worker-fatal fencing error, а не подсказка
 модели; события и ToolRuns сохраняют claimed intent_id.
@@ -562,7 +566,7 @@ batch содержит не более `workers × 4` конкретных ready
 проверяет readiness в SQLite. Durable queue также сериализует один task и mutating/unknown
 работу между разными процессами, а не только внутри одного ExecutionScheduler. Только
 persisted read-only intents на разных tasks/resources могут пересекаться. Stop запрещает
-Planner, origins, новые claims и trailing wakes; checkpoints остаются для recovery.
+Master, origins, новые claims и trailing wakes; checkpoints остаются для recovery.
 
 Общий `drive_engine` ограничивает aggregate event-based steps и wall time, ждёт future
 next_wake без busy spin, соблюдает bounded STALLED retry и останавливает идентичные empty
@@ -582,7 +586,7 @@ shadow|ranked` явно фиксируют persisted writer/scheduler; restart �
 `operation explore --expected-epoch` требует drained/reconciled state: нет running AgentRuns,
 queued/running/UNKNOWN ToolRuns, open/running/paused intents, running swarms, active planning
 rounds или in-progress PlanTasks. CAS повышает epoch и удаляет planning progress старой
-generation. Shadow planner остаётся non-dispatching: он не создаёт рабочие intents и не
+generation. Shadow master остаётся non-dispatching: он не создаёт рабочие intents и не
 запускает engine workers, но shadow-операция исполняется существующим legacy task/swarm
 путём (rollback `agent.exploration_mode=shadow` не оставляет новые CLI-операции без
 диспетчера).
@@ -603,7 +607,7 @@ settlement.
 `CompletionPolicy.complete_goal` — единственный владелец `GoalService.complete` для
 engine outer finalizer, TUI и Bench; `complete_if_proven` дополнительно требует
 `ready_to_complete` и отсутствие missing proof и идемпотентен для уже reached цели.
-Planner и UI напрямую GoalService.complete не вызывают; явный `/goal complete` идёт
+Master и UI напрямую GoalService.complete не вызывают; явный `/goal complete` идёт
 через тот же policy.
 
 Runtime получает projection revisions от engine report callback: скрытая вкладка только
@@ -615,8 +619,8 @@ Runtime получает projection revisions от engine report callback: ск�
 `BenchRunner` принимает `exploration_mode` (`legacy|engine`) и `scheduler_mode`
 (`shadow|ranked`); если они не заданы, один раз применяется global rollout setting.
 CLI `eval bench` принимает те же два флага. Выбранные writer/scheduler используются и
-CLI, и TUI adapter; три A/B варианта — `legacy`, `Planner-only` (engine+shadow) и
-`Planner + scheduler` (engine+ranked). TUI engine создаёт тот же plan shape, что CLI
+CLI, и TUI adapter; три A/B варианта — `legacy`, `Master-only` (engine+shadow) и
+`Master + scheduler` (engine+ranked). TUI engine создаёт тот же plan shape, что CLI
 `_prepare`; оба adapter-а вызывают один `SwarmService.drive_engine` и дают одинаковую
 последовательность доменных событий (кроме UI-only `chat.*` и startup reconcile). Report
 config и table path сохраняют mode/scheduler (`tui/engine+ranked`), а paired fingerprint
@@ -650,7 +654,7 @@ exhausted, stale и waiting остаются unresolved, пока не закр�
 negative не считается clean. `CoverageService.waive()` (`operation waive-coverage`) пишет operator event
 `coverage.waived` с reason/provenance, принимает связанные terminal intents как
 allowed blockers и не создаёт auto-waiver для legacy.
-Drafts falsifiable и содержат next test/stop/proof; Planner выбирает их в пределах
+Drafts falsifiable и содержат next test/stop/proof; Master выбирает их в пределах
 `open_intent_capacity`/`MAX_OPEN_INTENTS`, не открывая весь checklist. Открытие
 идёт через GraphService с coverage/surface/methodology/provenance metadata,
 проходит scope и никогда не выполняет next test. В engine mode непроверенная

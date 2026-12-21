@@ -15,6 +15,7 @@ the others truthy, so a caller that only asks ``if allowed`` keeps working.
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import cast
 
@@ -46,6 +47,17 @@ _TOKEN = re.compile(r"[^\s]+")
 
 
 @dataclass(frozen=True)
+class BatchItem:
+    """One command in a batch approval prompt."""
+
+    command: str
+    risk: str = ""
+    target: str = ""
+    scope: str = ""
+    tool_id: str = ""
+
+
+@dataclass(frozen=True)
 class ApprovalMeta:
     """What the harness knows about one governed action, for the prompt."""
 
@@ -66,7 +78,7 @@ class ApprovalMeta:
         return ", ".join((*self.destructive, *self.sensitive))
 
 
-class AccessPromptScreen(ModalScreen[str]):
+class AccessPromptScreen(ModalScreen[str | tuple[str, ...]]):
     """Allow/deny prompt for a governed action (e.g. a remote model call)."""
 
     HINT_KEYS = (
@@ -121,6 +133,18 @@ class AccessPromptScreen(ModalScreen[str]):
     #access-full-text {
         width: auto;
     }
+    #access-batch-list {
+        height: auto;
+        max-height: 16;
+        border: solid $border;
+        background: $surface;
+        padding: 0 1;
+        margin-bottom: 1;
+    }
+    #access-batch-item-0, #access-batch-item-1, #access-batch-item-2,
+    #access-batch-item-3, #access-batch-item-4, #access-batch-item-5 {
+        padding-bottom: 1;
+    }
     #access-hint {
         color: $text-dim;
         padding-top: 1;
@@ -142,14 +166,19 @@ class AccessPromptScreen(ModalScreen[str]):
         risk: str,
         *,
         meta: ApprovalMeta | None = None,
-        batch_items: list[tuple[str, str]] | None = None,
+        batch_items: Sequence[tuple[str, str] | BatchItem] | None = None,
     ) -> None:
         super().__init__()
         self.translator = translator
         self.action = action
         self.risk = risk
         self.meta = meta or ApprovalMeta()
-        self.batch_items = batch_items or []
+        self.batch_items = [
+            item if isinstance(item, BatchItem) else BatchItem(item[0], item[1])
+            for item in (batch_items or [])
+        ]
+        self._decisions: list[str | None] = [None] * len(self.batch_items)
+        self._batch_index = 0
 
     def compose(self) -> ComposeResult:
         meta = self.meta
@@ -160,6 +189,21 @@ class AccessPromptScreen(ModalScreen[str]):
                     self.translator.t("access.batch-hint", count=len(self.batch_items)),
                     id="access-batch",
                 )
+                yield Static("", id="access-action")
+                with VerticalScroll(id="access-batch-list"):
+                    for index in range(len(self.batch_items)):
+                        yield Static("", id=f"access-batch-item-{index}")
+                yield Static("", id="access-meta")
+                yield OptionList(
+                    Option(self.translator.t("access.deny"), id="a-deny"),
+                    Option(self.translator.t("access.allow"), id="a-once"),
+                    Option(self.translator.t("access.allow-session"), id="a-session"),
+                    id="access-options",
+                )
+                yield Static(
+                    self.translator.t("access.batch-controls"), id="access-hint"
+                )
+                return
             yield Static(self._subject_line(), id="access-action")
             badges = meta.badges
             if badges:
@@ -168,9 +212,9 @@ class AccessPromptScreen(ModalScreen[str]):
             if facts:
                 yield Static(facts, id="access-meta")
             yield OptionList(
+                Option(self.translator.t("access.deny"), id="a-deny"),
                 Option(self.translator.t("access.allow"), id="a-once"),
                 Option(self.translator.t("access.allow-session"), id="a-session"),
-                Option(self.translator.t("access.deny"), id="a-deny"),
                 id="access-options",
             )
             with VerticalScroll(id="access-full"):
@@ -241,50 +285,149 @@ class AccessPromptScreen(ModalScreen[str]):
         if pos < len(line):
             body.append(line[pos:])
 
-    def on_mount(self) -> None:
+    def _decision_for(self, option_id: str | None) -> str:
+        return {"a-once": ONCE, "a-session": SESSION}.get(option_id or "", DENY)
+
+    def _decision_label(self, decision: str | None) -> str:
+        if decision is None:
+            return self.translator.t("access.batch-pending")
+        return {
+            ONCE: self.translator.t("access.batch-allowed-once"),
+            SESSION: self.translator.t("access.batch-allowed-session"),
+            DENY: self.translator.t("access.batch-denied"),
+        }[decision]
+
+    def _batch_row(self, index: int) -> Text:
+        item = self.batch_items[index]
+        current = index == self._batch_index and self._decisions[index] is None
+        marker = "▶" if current else " "
+        row = Text(no_wrap=False)
+        row.append(f"{marker} [{index + 1}/{len(self.batch_items)}] ", style="bold")
+        row.append(self._decision_label(self._decisions[index]))
+        row.append(f" · risk={item.risk or self.risk}")
+        if item.tool_id:
+            row.append(f" · {item.tool_id}")
+        if item.target:
+            row.append("\n" + self.translator.t("access.batch-target", target=item.target))
+        if item.scope:
+            row.append("\n" + self.translator.t("access.batch-scope", scope=item.scope))
+        row.append("\n")
+        self._highlight_line(row, item.command)
+        return row
+
+    def _render_batch(self) -> None:
+        if not self.batch_items:
+            return
+        for index in range(len(self.batch_items)):
+            widget = self.query_one(f"#access-batch-item-{index}", Static)
+            widget.update(self._batch_row(index))
+        item = self.batch_items[self._batch_index]
+        current = self.query_one("#access-action", Static)
+        current.update(
+            self.translator.t(
+                "access.batch-current",
+                index=self._batch_index + 1,
+                count=len(self.batch_items),
+                risk=item.risk or self.risk,
+            )
+            + "\n"
+            + item.command
+        )
+        facts = [f"risk={item.risk or self.risk}"]
+        if item.target:
+            facts.append(self.translator.t("access.batch-target", target=item.target))
+        if item.scope:
+            facts.append(self.translator.t("access.batch-scope", scope=item.scope))
+        self.query_one("#access-meta", Static).update(" · ".join(facts))
+        widget_id = f"#access-batch-item-{self._batch_index}"
+        try:
+            self.query_one("#access-batch-list", VerticalScroll).scroll_to_widget(
+                self.query_one(widget_id, Static), animate=False
+            )
+        except Exception:  # noqa: BLE001 - scrolling is presentation only
+            pass
+
+    def _apply_decision(self, decision: str) -> None:
+        if not self.batch_items:
+            self.dismiss(decision)
+            return
+        self._decisions[self._batch_index] = decision
+        pending = next(
+            (index for index, value in enumerate(self._decisions) if value is None),
+            None,
+        )
+        if pending is None:
+            self.dismiss(tuple(value or DENY for value in self._decisions))
+            return
+        self._batch_index = pending
+        self._render_batch()
         options = self.query_one("#access-options", OptionList)
         options.highlighted = 0
         options.focus()
 
-    def _decision_for(self, option_id: str | None) -> str:
-        return {"a-once": ONCE, "a-session": SESSION}.get(option_id or "", DENY)
+    def on_mount(self) -> None:
+        options = self.query_one("#access-options", OptionList)
+        options.highlighted = 0
+        options.focus()
+        self._render_batch()
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
-        self.dismiss(self._decision_for(event.option.id if event.option else None))
+        self._apply_decision(
+            self._decision_for(event.option.id if event.option else None)
+        )
+
+    def _full_widget_id(self) -> str:
+        return "#access-batch-list" if self.batch_items else "#access-full"
 
     def reveal(self, shown: bool) -> None:
         """Collapse or restore the body; the facts stay either way."""
-        self.query_one("#access-full", VerticalScroll).display = shown
-        self.query_one("#access-hint", Static).update(
-            self.translator.t("access.full-hint-shown" if shown else "access.full-hint")
-        )
+        self.query_one(self._full_widget_id(), VerticalScroll).display = shown
+        if not self.batch_items:
+            self.query_one("#access-hint", Static).update(
+                self.translator.t(
+                    "access.full-hint-shown" if shown else "access.full-hint"
+                )
+            )
 
     def action_toggle_full(self) -> None:
-        self.reveal(not self.query_one("#access-full", VerticalScroll).display)
+        self.reveal(not self.query_one(self._full_widget_id(), VerticalScroll).display)
+
+    def _current_command(self) -> str:
+        if self.batch_items:
+            return self.batch_items[self._batch_index].command
+        return self.action
 
     def action_copy_command(self) -> None:
         app = cast("ClipboardApp", self.app)
-        app.copy_to_clipboard(self.action)
+        command = self._current_command()
+        app.copy_to_clipboard(command)
         result = app._clipboard_result or ClipboardResult("headless", confirmed=False)
-        status = app.clipboard_status_text(result, len(self.action))
+        status = app.clipboard_status_text(result, len(command))
         self.query_one("#access-hint", Static).update(status)
 
     def action_allow_once(self) -> None:
-        self.dismiss(ONCE)
+        self._apply_decision(ONCE)
 
     def action_allow_session(self) -> None:
-        self.dismiss(SESSION)
+        self._apply_decision(SESSION)
 
     def action_deny(self) -> None:
-        self.dismiss(DENY)
+        self._apply_decision(DENY)
 
     def on_key(self, event) -> None:  # type: ignore[no-untyped-def]
         if event.key == "escape":
-            self.dismiss(DENY)
+            if self.batch_items:
+                self.dismiss(
+                    tuple(
+                        value if value is not None else DENY for value in self._decisions
+                    )
+                )
+            else:
+                self.dismiss(DENY)
         elif event.key == "enter":
             # Enter is handled here, not by OptionList: its highlight is not set
             # yet on the first frame, which made the very first Enter a no-op.
             options = self.query_one("#access-options", OptionList)
-            ids = ["a-once", "a-session", "a-deny"]
+            ids = ["a-deny", "a-once", "a-session"]
             index = options.highlighted if options.highlighted is not None else 0
-            self.dismiss(self._decision_for(ids[index] if index < len(ids) else None))
+            self._apply_decision(self._decision_for(ids[index] if index < len(ids) else None))
