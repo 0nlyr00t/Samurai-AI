@@ -22,6 +22,7 @@ import json
 import re
 import xml.etree.ElementTree as ElementTree
 from dataclasses import replace
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode, urlsplit
@@ -41,6 +42,7 @@ from samurai_ai.domain.observations import ObservationDraft, ObservationKind
 from samurai_ai.domain.parsing import ParserId
 from samurai_ai.domain.scope import ScopeContract
 from samurai_ai.domain.url_scheme import require_http_scheme
+from samurai_ai.execution.http import HttpEgressBroker
 from samurai_ai.execution.parsers import ParserError, default_parser_registry
 from samurai_ai.execution.process import ProcessManager
 from samurai_ai.execution.registry import ProducedArtifact, ToolOutput
@@ -1332,6 +1334,44 @@ with Camoufox(**opts) as browser:
 """
 )
 
+class _SearchHTMLParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.results: list[dict[str, str]] = []
+        self.text_parts: list[str] = []
+        self.title_parts: list[str] = []
+        self._href: str | None = None
+        self._result_parts: list[str] = []
+        self._in_title = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "title":
+            self._in_title = True
+        if tag != "a":
+            return
+        attributes = dict(attrs)
+        if "result__a" in (attributes.get("class") or "").split():
+            self._href = attributes.get("href") or ""
+            self._result_parts = []
+
+    def handle_data(self, data: str) -> None:
+        self.text_parts.append(data)
+        if self._href is not None:
+            self._result_parts.append(data)
+        if self._in_title:
+            self.title_parts.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "title":
+            self._in_title = False
+        if tag == "a" and self._href is not None:
+            self.results.append(
+                {"title": " ".join(self._result_parts).strip()[:160], "url": self._href}
+            )
+            self._href = None
+            self._result_parts = []
+
+
 def _research_search_url(query: str) -> str:
     return "https://html.duckduckgo.com/html/?" + urlencode({"q": query})
 
@@ -1522,6 +1562,7 @@ class ResearchSearchTool(_ScopedSandboxTool):
 
     def __init__(self, runner: DockerSandboxRunner | None = None) -> None:
         super().__init__(runner)
+        self._direct_fallback = False
         self._definition = ToolDefinition(
             id="research.search",
             version=2,
@@ -1557,6 +1598,16 @@ class ResearchSearchTool(_ScopedSandboxTool):
     @property
     def definition(self) -> ToolDefinition:
         return self._definition
+
+    def preflight(self, params: dict[str, Any]) -> None:
+        try:
+            super().preflight(params)
+        except ToolExecutionError as exc:
+            if exc.failure_class is not FailureClass.TOOL_MISSING:
+                raise
+            # Search fetches one fixed HTML endpoint and executes no foreign JS.
+            self._direct_fallback = True
+            self._notice = "direct-http fallback: browser sandbox unavailable"
 
     def _validated_targets(self, params: dict[str, Any], scope: ScopeContract) -> list[str]:
         query = str(params["query"]).strip()
@@ -1596,6 +1647,8 @@ class ResearchSearchTool(_ScopedSandboxTool):
             f"query: {payload.get('query', '?')}",
             f"user_agent_profile: {payload.get('user_agent_profile', 'browser')}",
         ]
+        if payload.get("backend"):
+            lines.append(f"backend: {payload['backend']}")
         lines += _research_block_summary(payload)
         for result in (payload.get("results") or ())[:20]:
             if not isinstance(result, dict):
@@ -1613,7 +1666,58 @@ class ResearchSearchTool(_ScopedSandboxTool):
         parsed = default_parser_registry().parse(ParserId.RESEARCH, stdout)
         return parsed.observations
 
+    def _direct_search(self, params: dict[str, Any], scope: ScopeContract) -> ToolOutput:
+        query = self._validated_targets(params, scope)[0]
+        self.build_args(params)  # validate count and closed UA profile
+        count = int(params.get("count", 10))
+        url = _research_search_url(query)
+        response = HttpEgressBroker(ScopeContract(includes=("html.duckduckgo.com",))).fetch(
+            url, max_bytes=self.definition.output_limit_bytes
+        )
+        if response.status >= 400:
+            raise ToolExecutionError(
+                f"research search returned HTTP {response.status}",
+                failure_class=FailureClass.TARGET_UNREACHABLE,
+            )
+        if response.truncated:
+            raise ToolExecutionError(
+                "research search response was truncated",
+                failure_class=FailureClass.PARSER,
+            )
+        text = response.body.decode("utf-8", errors="replace")
+        parsed = _SearchHTMLParser()
+        parsed.feed(text)
+        payload = {
+            "query": query,
+            "search_url": response.url,
+            "status": response.status,
+            "title": " ".join(parsed.title_parts)[:200],
+            "text": " ".join(parsed.text_parts)[:4000],
+            "results": parsed.results[:count],
+            "user_agent_profile": "stdlib",
+            "user_agent": "",
+            "backend": "direct-http",
+        }
+        stdout = json.dumps(payload)
+        prompt_output = "# summary\n" + "\n".join(self.summarize(stdout)) + "\n\n# raw\n" + stdout
+        return ToolOutput(
+            stdout=prompt_output,
+            stderr="",
+            exit_code=0,
+            traffic=(
+                {
+                    "method": "GET",
+                    "url": response.url,
+                    "status": response.status,
+                    "response_body": payload["text"],
+                },
+            ),
+            observations=self.observation_drafts(stdout, params),
+        )
+
     def invoke(self, params: dict[str, Any], scope: ScopeContract) -> ToolOutput:
+        if self._direct_fallback:
+            return self._direct_search(params, scope)
         output = super().invoke(params, scope)
         payload = _research_payload(output.stdout)
         if payload is None:

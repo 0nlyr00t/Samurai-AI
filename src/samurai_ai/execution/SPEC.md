@@ -291,6 +291,11 @@ Shodan/Censys tabular text распознаётся отдельно, без ver
 Произвольный UA не передаётся, чтобы header-строка не стала непроверенным
 scope/argv входом. Профиль и фактический UA сохраняются в raw evidence.
 
+Если browser preflight возвращает TOOL_MISSING, `research.search` использует
+stdlib HTTP fallback только для фиксированного DuckDuckGo host: чужой JS не
+исполняется, query percent-encode-ится заранее, run/traffic/Observation границы
+сохраняются, а `backend=direct-http` явно виден. Ошибки, truncation и остальные
+failure classes не переводятся в мнимый успех.
 Адаптер аннотирует ответ `access_block=waf|suspected_ip`: 403/challenge означает
 WAF-сигнал, а 429 или явный IP-block маркер — лишь подозрение на IP-блок, не
 подтверждение. Один вызов делает один запрос и ничего не повторяет сам.
@@ -300,7 +305,9 @@ VPN/proxy меняется вручную вне агента. В never/headless
 `blocked/ip_block_operator_required`, а не продолжается молча.
 
 `research.lookup` — отдельный sequential R2 adapter для queued product/version
-requests. Он принимает request ID и source enum, но не caller URL или target.
+requests. Default source — NVD CVE; OSV требует typed package ecosystem/purl и
+отклоняет banner-only запрос до сети. Он принимает request ID и source enum, но
+не caller URL или target.
 Closed registry выбирает CVE/GHSA/OSV/KEV/Exploit-DB/web endpoint; источники
 используют HttpEgressBroker с source-scoped DNS/TLS/redirect checks и byte budget.
 Query исключает asset identity, а KEV фильтрует публичный catalog локально.
