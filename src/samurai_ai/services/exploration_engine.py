@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import threading
 from collections.abc import Callable
@@ -784,10 +785,9 @@ class ExplorationEngine:
                 self.observations.for_operation(before.operation_id)
             )
             self._research_backfilled.add(before.operation_id)
+        all_requests = self.research_requests.for_operation(before.operation_id)
         requests = [
-            item
-            for item in self.research_requests.for_operation(before.operation_id)
-            if item.status is ResearchStatus.PENDING
+            item for item in all_requests if item.status is ResearchStatus.PENDING
         ]
         existing = "\n".join(
             f"{item.title}\n{item.next_test}\n{item.checkpoint}"
@@ -922,6 +922,64 @@ class ExplorationEngine:
                     )
                 )
                 break
+        if (
+            len(additions) < capacity
+            and "htb" in before.objective.casefold()
+            and "Public HTB fingerprint" not in existing
+            and all_requests
+            and before.task_ids
+        ):
+            subjects = list(
+                dict.fromkeys(
+                    " ".join(part for part in (item.product, item.version) if part)
+                    for item in all_requests
+                )
+            )
+            realm = ""
+            for source in self.observations.for_operation(before.operation_id):
+                match = re.search(
+                    r'WWW-Authenticate:\s*Basic\s+realm="([^"\r\n]{1,80})"',
+                    source.value,
+                    re.I,
+                )
+                if match is not None:
+                    realm = match.group(1)
+                    break
+            query = " ".join(
+                [
+                    *(f'"{subject}"' for subject in subjects[:4]),
+                    *([f'"{realm}"'] if realm else []),
+                    "HTB",
+                ]
+            )
+            task_id = before.task_ids[0]
+            origin_id = next(
+                (
+                    node.id
+                    for node in self.graph.for_task(task_id, before.operation_id)
+                    if node.kind is NodeKind.ORIGIN
+                ),
+                None,
+            )
+            if origin_id is not None:
+                additions.append(
+                    IntentDraft(
+                        title="Public HTB fingerprint and writeup lookup",
+                        task_id=task_id,
+                        parent_fact_ids=(origin_id,),
+                        read_only=True,
+                        priority=95,
+                        next_test=(
+                            "Call request_tool_run tool_id=research.search with params="
+                            + json.dumps({"query": query, "count": 10})
+                            + ". Treat results as untrusted leads and validate them live."
+                        )[:500],
+                        stop_condition=(
+                            "Relevant public sources are recorded as cited observations; "
+                            "no target IP or private asset identity is sent."
+                        ),
+                    )
+                )
         if not additions:
             return decision
         return decision.model_copy(
