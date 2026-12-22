@@ -1372,6 +1372,26 @@ class _SearchHTMLParser(HTMLParser):
             self._result_parts = []
 
 
+def _filter_search_results(
+    results: list[dict[str, str]], query: str
+) -> tuple[list[dict[str, str]], int]:
+    phrases = [phrase.casefold() for phrase in re.findall(r'"([^"]+)"', query)]
+    if not phrases:
+        return results, 0
+    relevant = [
+        result
+        for result in results
+        if all(
+            phrase
+            in " ".join(
+                (result.get("title", ""), result.get("url", ""), result.get("text", ""))
+            ).casefold()
+            for phrase in phrases
+        )
+    ]
+    return relevant, len(results) - len(relevant)
+
+
 def _research_search_url(query: str) -> str:
     return "https://html.duckduckgo.com/html/?" + urlencode({"q": query})
 
@@ -1649,6 +1669,8 @@ class ResearchSearchTool(_ScopedSandboxTool):
         ]
         if payload.get("backend"):
             lines.append(f"backend: {payload['backend']}")
+        if payload.get("filtered_out"):
+            lines.append(f"filtered_out: {payload['filtered_out']}")
         lines += _research_block_summary(payload)
         for result in (payload.get("results") or ())[:20]:
             if not isinstance(result, dict):
@@ -1732,6 +1754,7 @@ class ResearchSearchTool(_ScopedSandboxTool):
                 {
                     "title": (item.findtext("title") or "").strip()[:160],
                     "url": (item.findtext("link") or "").strip(),
+                    "text": (item.findtext("description") or "").strip()[:500],
                 }
                 for item in items
             ]
@@ -1743,6 +1766,7 @@ class ResearchSearchTool(_ScopedSandboxTool):
             results = parsed.results[:count]
             title = " ".join(parsed.title_parts)[:200]
             text = " ".join(parsed.text_parts)[:4000]
+        results, filtered_out = _filter_search_results(results, query)
         payload = {
             "query": query,
             "search_url": response.url,
@@ -1750,6 +1774,7 @@ class ResearchSearchTool(_ScopedSandboxTool):
             "title": title,
             "text": text,
             "results": results,
+            "filtered_out": filtered_out,
             "user_agent_profile": "stdlib",
             "user_agent": "",
             "backend": backend,
