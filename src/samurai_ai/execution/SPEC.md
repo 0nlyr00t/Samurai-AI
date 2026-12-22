@@ -295,9 +295,11 @@ scope/argv входом. Профиль и фактический UA сохра�
 stdlib HTTP fallback только для фиксированного DuckDuckGo host: чужой JS не
 исполняется, query percent-encode-ится заранее, run/traffic/Observation границы
 сохраняются, а `backend=direct-http` явно виден. При DDG HTTP 202 challenge
-один дополнительный запрос идёт в фиксированный Bing RSS endpoint с тем же
-network identity; обе traffic pairs сохраняются. Ошибки, truncation и остальные
-failure classes не переводятся в мнимый успех.
+запрос идёт в фиксированный Brave HTML endpoint, затем при недоступности в Bing
+RSS с тем же network identity; все traffic pairs сохраняются. Quoted phrases
+проходят relevance filter по title/URL/description, irrelevant trending results
+не становятся Observations. Ошибки, truncation и остальные failure classes не
+переводятся в мнимый успех.
 Адаптер аннотирует ответ `access_block=waf|suspected_ip`: 403/challenge означает
 WAF-сигнал, а 429 или явный IP-block маркер — лишь подозрение на IP-блок, не
 подтверждение. Один вызов делает один запрос и ничего не повторяет сам.

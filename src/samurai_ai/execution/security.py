@@ -1343,19 +1343,40 @@ class _SearchHTMLParser(HTMLParser):
         self._href: str | None = None
         self._result_parts: list[str] = []
         self._in_title = False
+        self._web_depth = 0
+        self._web_href = ""
+        self._web_title_parts: list[str] = []
+        self._web_text_parts: list[str] = []
+        self._in_web_title = False
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attributes = dict(attrs)
+        if tag == "div":
+            if self._web_depth:
+                self._web_depth += 1
+            elif attributes.get("data-type") == "web":
+                self._web_depth = 1
+                self._web_href = ""
+                self._web_title_parts = []
+                self._web_text_parts = []
+            if "search-snippet-title" in (attributes.get("class") or "").split():
+                self._in_web_title = True
+        if self._web_depth and tag == "a" and not self._web_href:
+            self._web_href = attributes.get("href") or ""
         if tag == "title":
             self._in_title = True
         if tag != "a":
             return
-        attributes = dict(attrs)
         if "result__a" in (attributes.get("class") or "").split():
             self._href = attributes.get("href") or ""
             self._result_parts = []
 
     def handle_data(self, data: str) -> None:
         self.text_parts.append(data)
+        if self._web_depth:
+            self._web_text_parts.append(data)
+            if self._in_web_title:
+                self._web_title_parts.append(data)
         if self._href is not None:
             self._result_parts.append(data)
         if self._in_title:
@@ -1364,6 +1385,21 @@ class _SearchHTMLParser(HTMLParser):
     def handle_endtag(self, tag: str) -> None:
         if tag == "title":
             self._in_title = False
+        if tag == "div" and self._web_depth:
+            self._in_web_title = False
+            self._web_depth -= 1
+            if self._web_depth == 0:
+                href = self._web_href
+                if href.startswith("/"):
+                    href = "https://search.brave.com" + href
+                self.results.append(
+                    {
+                        "title": " ".join(self._web_title_parts).strip()[:160],
+                        "url": href,
+                        "text": " ".join(self._web_text_parts).strip()[:1000],
+                    }
+                )
+                self._web_href = ""
         if tag == "a" and self._href is not None:
             self.results.append(
                 {"title": " ".join(self._result_parts).strip()[:160], "url": self._href}
@@ -1716,14 +1752,14 @@ class ResearchSearchTool(_ScopedSandboxTool):
         ]
         backend = "direct-http"
         if response.status == 202:
-            # DDG uses 202 for a bot challenge. Query a distinct public source,
-            # preserving the same network identity and the original evidence.
-            response = HttpEgressBroker(ScopeContract(includes=("www.bing.com",))).fetch(
-                "https://www.bing.com/search?"
-                + urlencode({"q": query, "format": "rss", "count": count}),
+            # DDG uses 202 for a bot challenge. Query independent public sources
+            # without changing the network identity; preserve every response.
+            response = HttpEgressBroker(ScopeContract(includes=("search.brave.com",))).fetch(
+                "https://search.brave.com/search?"
+                + urlencode({"q": query, "source": "web"}),
                 max_bytes=self.definition.output_limit_bytes,
             )
-            backend = "bing-rss"
+            backend = "brave-html"
             traffic.append(
                 {
                     "method": "GET",
@@ -1732,6 +1768,21 @@ class ResearchSearchTool(_ScopedSandboxTool):
                     "response_body": response.body.decode("utf-8", errors="replace")[:4000],
                 }
             )
+            if response.status >= 400 or response.truncated:
+                response = HttpEgressBroker(ScopeContract(includes=("www.bing.com",))).fetch(
+                    "https://www.bing.com/search?"
+                    + urlencode({"q": query, "format": "rss", "count": count}),
+                    max_bytes=self.definition.output_limit_bytes,
+                )
+                backend = "bing-rss"
+                traffic.append(
+                    {
+                        "method": "GET",
+                        "url": response.url,
+                        "status": response.status,
+                        "response_body": response.body.decode("utf-8", errors="replace")[:4000],
+                    }
+                )
         if response.status >= 400:
             raise ToolExecutionError(
                 f"research search returned HTTP {response.status}",
