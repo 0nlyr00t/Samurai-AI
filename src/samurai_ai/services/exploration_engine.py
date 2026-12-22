@@ -910,9 +910,9 @@ class ExplorationEngine:
                         parent_fact_ids=(origin_id,),
                         priority=90,
                         next_test=(
-                            "Verify the advisory on the in-scope target with one minimal "
-                            "class-specific live check. Do not rescan banners. Preserve "
-                            "evidence; research is not validation. Source observation: "
+                            "Verify live on the in-scope target; do not rescan banners. "
+                            "A denial is inconclusive while other compatible accounts "
+                            "or configs remain. Research is not proof. Source: "
                             f"{observation.id}.\n{evidence}"
                         )[:500],
                         stop_condition=(
