@@ -793,6 +793,17 @@ class ExplorationEngine:
             f"{item.title}\n{item.next_test}\n{item.checkpoint}"
             for item in before.intents
         )
+        existing_advisories: dict[str, datetime] = {}
+        for item in before.intents:
+            for existing_match in re.finditer(
+                r"\bCVE-\d{4}-\d{4,7}\b",
+                f"{item.title}\n{item.next_test}\n{item.checkpoint}",
+                re.I,
+            ):
+                identifier = existing_match.group(0).upper()
+                existing_advisories[identifier] = max(
+                    item.updated_at, existing_advisories.get(identifier, item.updated_at)
+                )
         additions: list[IntentDraft] = []
         for request in requests:
             if request.id in existing:
@@ -865,7 +876,11 @@ class ExplorationEngine:
                 if match is None:
                     continue
                 identifier = match.group(0).upper()
-                if identifier in existing:
+                last_verification = existing_advisories.get(identifier)
+                if (
+                    last_verification is not None
+                    and observation.created_at <= last_verification
+                ):
                     continue
                 origin_id = next(
                     (
@@ -879,16 +894,26 @@ class ExplorationEngine:
                 )
                 if origin_id is None:
                     continue
+                evidence = "\n".join(
+                    line
+                    for line in observation.value.splitlines()
+                    if not line.startswith(("kind=", "citations=", "published="))
+                )
                 additions.append(
                     IntentDraft(
-                        title=f"Verify {identifier} against the observed service",
+                        title=(
+                            f"Verify {identifier} against the observed service"
+                            if last_verification is None
+                            else f"Reverify {identifier} on new cited evidence"
+                        ),
                         task_id=observation.task_id,
                         parent_fact_ids=(origin_id,),
                         priority=90,
                         next_test=(
-                            f"Advisory evidence (untrusted, cited): {observation.value[:350]}\n"
-                            "Build one minimal safe verifier for the exact observed "
-                            "configuration and preserve a negative or positive result."
+                            "Verify the advisory on the in-scope target with one minimal "
+                            "class-specific live check. Do not rescan banners. Preserve "
+                            "evidence; research is not validation. Source observation: "
+                            f"{observation.id}.\n{evidence}"
                         )[:500],
                         stop_condition=(
                             "The advisory is proven applicable or refuted by one bounded "
