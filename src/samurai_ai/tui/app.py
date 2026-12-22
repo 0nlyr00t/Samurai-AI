@@ -12,13 +12,12 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, TypeVar, cast, overload
 
-from rich.cells import cell_len
 from rich.markdown import Markdown
 from rich.text import Text
 from textual import events
 from textual.app import App, ComposeResult, ScreenStackError
 from textual.binding import Binding, BindingsMap
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.timer import Timer
 from textual.widget import Widget
@@ -122,6 +121,7 @@ from samurai_ai.storage.execution import ToolRunRepository
 from samurai_ai.storage.graph import GraphRepository
 from samurai_ai.storage.learned_skills import LearnedSkillRepository
 from samurai_ai.storage.lessons import LessonRepository
+from samurai_ai.storage.observations import ObservationRepository
 from samurai_ai.storage.planning_progress import PlanningProgressRepository
 from samurai_ai.storage.retests import RetestRepository
 from samurai_ai.storage.swarm import SwarmRunRepository
@@ -152,6 +152,7 @@ from samurai_ai.tui.killchain import EvidenceSummary, LootEntry, PhaseState, tas
 from samurai_ai.tui.next_action import NextAction, choose_next_action
 from samurai_ai.tui.palette import CommandProvider
 from samurai_ai.tui.perf import TuiPerfMetrics
+from samurai_ai.tui.presentation import format_tokens, status_mark
 from samurai_ai.tui.progress import Stagnation, TerminalReason
 from samurai_ai.tui.runtime import RUNTIME_STATE_NAMES, OperationRuntime
 from samurai_ai.tui.screens import (
@@ -192,6 +193,7 @@ from samurai_ai.tui.theme import (
 )
 from samurai_ai.tui.themes import ThemeController
 from samurai_ai.tui.widgets import (
+    ActivityBar,
     EvidenceRail,
     HistoryInput,
     NextActionButton,
@@ -265,7 +267,7 @@ class SamuraiApp(
     }
     #view-tabs {
         width: 1fr;
-        /* primary + every specialized view that fits, then More and its picker */
+        /* Direct views; the Tabs widget scrolls horizontally on narrow screens. */
         max-width: 100%;
         height: 2;
         background: $panel;
@@ -296,6 +298,20 @@ class SamuraiApp(
     #body {
         height: 1fr;
     }
+    #main {
+        width: 1fr;
+        height: 100%;
+    }
+    #activity-bar {
+        height: 1;
+        padding: 0 1;
+        background: $panel-alt;
+        color: $text-dim;
+    }
+    #activity-bar:focus {
+        border-left: solid $accent;
+        color: $text;
+    }
     #killchain {
         height: 1;
         padding: 0 1;
@@ -322,6 +338,16 @@ class SamuraiApp(
         height: 100%;
         border-left: solid $border;
         background: $panel;
+        overflow-y: auto;
+        scrollbar-size: 1 1;
+    }
+    #side:focus {
+        border-left: solid $accent;
+    }
+    .density-comfortable #activity-bar,
+    .density-comfortable #ops-strip {
+        height: 2;
+        padding: 1 1 0 1;
     }
     #side-workspace {
         height: 2;
@@ -435,16 +461,15 @@ class SamuraiApp(
         "tab-scope": "view-scope",
         "tab-loot": "view-loot",
     }
-    _TAB_BY_VIEW = {
-        **{pane: tab for tab, pane in _VIEW_BY_TAB.items()},
-        "view-hunt": "tab-more",
-        "view-swarm": "tab-more",
-    }
-    _SPECIALIZED_VIEWS = ("attack", "bounty", "hypotheses", "coverage", "swarm")
+    _TAB_BY_VIEW = {pane: tab for tab, pane in _VIEW_BY_TAB.items()}
+    _SPECIALIZED_VIEWS = ("attack", "hypotheses", "swarm", "constraints")
     _SPECIALIZED_TAB = {view: f"tab-specialized-{view}" for view in _SPECIALIZED_VIEWS}
-    _SPECIALIZED_PANE = {"hypotheses": "view-hunt", "swarm": "view-swarm"}
-    _TAB_CHROME_CELLS = 4
-
+    _SPECIALIZED_PANE = {
+        "attack": "attack-view",
+        "hypotheses": "view-hunt",
+        "swarm": "view-swarm",
+        "constraints": "view-constraints",
+    }
     #: Journal tag styles, as token names resolved against the active theme.
     _TAG_TOKENS = {
         "error": ("bold", "danger"),
@@ -501,6 +526,10 @@ class SamuraiApp(
         # priority: the focused input would otherwise keep the key
         Binding("shift+tab", "toggle_plan", "Plan mode", show=False, priority=True),
         Binding("ctrl+6", "toggle_side", "Side panels", show=False, priority=True),
+        Binding("alt+f", "activity_filter", "Journal filter", show=False, priority=True),
+        Binding("alt+d", "density", "Density", show=False, priority=True),
+        Binding("alt+m", "motion", "Reduced motion", show=False, priority=True),
+        Binding("alt+n", "next_hypotheses", "More hypotheses", show=False, priority=True),
     ]
 
     _QUIT_CONFIRM_SECONDS = 2.0
@@ -705,6 +734,11 @@ class SamuraiApp(
         #: the operator forced the side column on; a narrow width then keeps it
         self._side_forced = False
         self._compact_hud = False
+        self._rail_compact = False
+        self._density = preferences.load_density()
+        self._motion_enabled = preferences.load_motion()
+        self.set_class(self._density == "comfortable", "density-comfortable")
+        self.set_class(self._density == "compact", "density-compact")
         self._live_answer = None
         self._live_projection: Any = None
         self._live_drain_timer: Any = None
@@ -761,6 +795,7 @@ class SamuraiApp(
         self.constraints = ConstraintService(
             service, ConstraintRepository(service.repository.database)
         )
+        self.observations = ObservationRepository(service.repository.database)
         # Plan mode is session state on purpose: it is never persisted and only
         # the operator can enter it.
         self._plan_mode = False
@@ -775,6 +810,10 @@ class SamuraiApp(
         self._stop_requested = False
         self._stop_note_sent = False
         self._process_block: list[str] = []
+        self._activity_filter = "all"
+        self._activity_records: list[tuple[str, str, bool]] = []
+        self._activity_statuses: list[str] = []
+        self._hypothesis_page = 0
         self._thinking_block: ToolBlock | None = None
         self._shell_running = ""
         self._shell_background = False
@@ -791,6 +830,7 @@ class SamuraiApp(
         self._thinking_depth: int = 0
         self._thinking_frame: int = 0
         self._engine_spin_frame: int = 0
+        self._status_frame: int = 0
         self._current_view = "journal"
         self._input_draft = ""
         self._turn_started_at = None
@@ -1017,6 +1057,8 @@ class SamuraiApp(
         resume_live = getattr(runtime, "resume_live_projection", None)
         if callable(resume_live):
             resume_live()
+        runtime._replay_activity()
+        self._refresh_activity_bar()
         runtime.clear_dirty()
         self._present_pending_prompt(runtime)
 
@@ -1145,9 +1187,20 @@ class SamuraiApp(
 
     def _sync_thinking(self) -> None:
         runtime = self._active_runtime
-        self.query_one("#thinking", Static).display = bool(
-            runtime is not None and runtime._thinking_depth
-        )
+        progress = runtime._engine_progress if runtime is not None else None
+        engine_active = progress is not None and progress.state.value == "active"
+        working = runtime is not None and bool(runtime._thinking_depth or engine_active)
+        self.query_one("#thinking", Static).display = working
+        if runtime is None:
+            return
+        if working and runtime._thinking_timer is None:
+            runtime._thinking_frame = 0
+            runtime._thinking_tick()
+            if self._motion_enabled:
+                runtime._thinking_timer = runtime.set_interval(0.12, runtime._thinking_tick)
+        elif not working and runtime._thinking_timer is not None:
+            runtime._thinking_timer.stop()
+            runtime._thinking_timer = None
 
     def _start_chat(self, text: str) -> None:
         if self._active_runtime is not None:
@@ -1268,6 +1321,15 @@ class SamuraiApp(
         journal = self.query_one("#journal", BlockJournal)
         journal.write(Text(text, style=self.paint(self._DIM_STYLE)))
 
+    def _activity_title(self) -> Text:
+        latest = self._process_block[-1] if self._process_block else ""
+        if latest.startswith(("engine ·", "agent ·", "step ", "model ·", "tool ·")):
+            return Text("⚙ " + latest, style=self.paint(self._DIM_STYLE))
+        return Text(
+            "💭 " + self.translator.t("chat.thinking", count=len(self._process_block)),
+            style=self.paint(self._DIM_STYLE),
+        )
+
     def _thinking(self, text: str) -> None:
         """Grey chatter lands in the turn's single «thinking» block."""
         if getattr(self, "_disposed", False):
@@ -1286,10 +1348,7 @@ class SamuraiApp(
                     f":{len(journal.tool_blocks)}"
                 )
                 self._thinking_block = journal.add_tool_block(
-                    Text(
-                        "💭 " + self.translator.t("chat.thinking", count=0),
-                        style=self.paint(self._DIM_STYLE),
-                    ),
+                    self._activity_title(),
                     [],
                     body_style=self.paint(self._DIM_STYLE),
                     expanded=False,
@@ -1297,10 +1356,7 @@ class SamuraiApp(
                 )
         block = self._thinking_block
         block.set_body(list(self._process_block), self.paint(self._DIM_STYLE))
-        header = Text(
-            "💭 " + self.translator.t("chat.thinking", count=len(self._process_block)),
-            style=self.paint(self._DIM_STYLE),
-        )
+        header = self._activity_title()
         block.set_title(header)
         if getattr(self, "_live_projection", None) is not None:
             update = getattr(self, "update_live_tool_state", None)
@@ -1324,6 +1380,7 @@ class SamuraiApp(
         if self._process_block:
             block.set_body(list(self._process_block), self.paint(self._DIM_STYLE))
         self._process_block.clear()
+        self._activity_records.clear()
 
     def _brand_text(self) -> Text:
         """The side strip carries the name; the logo lives in the README."""
@@ -1369,8 +1426,6 @@ class SamuraiApp(
                     )
                     for view in self._SPECIALIZED_VIEWS
                 ],
-                Tab(self.translator.t("tabs.more"), id="tab-more"),
-                Tab("▾", id="tab-more-picker"),
                 id="view-tabs",
                 active="",
             )
@@ -1382,17 +1437,22 @@ class SamuraiApp(
         yield EvidenceRail(id="killchain")
         yield Static(id="welcome")
         with Horizontal(id="body"):
-            with ContentSwitcher(initial="journal", id="views"):
-                yield BlockJournal(id="journal")
-                yield BlockJournal(id="view-ops")
-                yield BlockJournal(id="view-bounty")
-                yield BlockJournal(id="view-hunt")
-                yield ScopeList(id="view-scope")
-                yield BlockJournal(id="view-loot")
-                yield BlockJournal(id="view-swarm")
-            with Vertical(id="side"):
+            with Vertical(id="main"):
+                yield ActivityBar(id="activity-bar")
+                with ContentSwitcher(initial="journal", id="views"):
+                    yield BlockJournal(id="journal")
+                    yield BlockJournal(id="view-ops")
+                    yield BlockJournal(id="view-bounty")
+                    yield BlockJournal(id="view-hunt")
+                    yield ScopeList(id="view-scope")
+                    yield BlockJournal(id="view-loot")
+                    yield BlockJournal(id="view-swarm")
+                    yield BlockJournal(id="attack-view")
+                    yield BlockJournal(id="view-constraints")
+            with VerticalScroll(id="side") as side:
+                side.can_focus = True
                 yield Static(id="side-workspace")
-                yield Static(id="side-swarm")
+                yield SideBlock("swarm", id="side-swarm")
                 yield SideBlock("scope", id="side-access")
                 yield SideBlock("loot", id="side-creds")
         with Horizontal(id="ops-strip"):
@@ -1440,6 +1500,7 @@ class SamuraiApp(
         if self.operation is not None:
             self._route_model = self.model_routing.active_model(self.operation.id)
         self._activate_runtime(self._ensure_runtime(self.operation, initial=True))
+        self._refresh_activity_bar()
 
         self._remember_project(str(self._cwd))
         self._load_recent_operation_tabs()
@@ -1485,7 +1546,6 @@ class SamuraiApp(
             ("tab-bounty", "tabs.bounty"),
             ("tab-scope", "tabs.scope"),
             ("tab-loot", "tabs.loot"),
-            ("tab-more", "tabs.more"),
             *[
                 (self._SPECIALIZED_TAB[view], f"tabs.short-specialized-{view}")
                 for view in self._SPECIALIZED_VIEWS
@@ -1978,9 +2038,108 @@ class SamuraiApp(
         self._write_dim(self.translator.t("ascii.on" if enabled else "ascii.off"))
         self._refresh_chrome()
 
+    def _refresh_activity_bar(self) -> None:
+        from samurai_ai.tui.presentation import tool_trend
+
+        bar = self.query_one("#activity-bar", ActivityBar)
+        labels = {
+            value: self.translator.t(f"activity.filter.{value}") for value in bar.FILTERS
+        }
+        statuses = self._activity_statuses
+        failed = sum(status in {"failed", "timeout", "unknown"} for status in statuses)
+        succeeded = sum(status == "completed" for status in statuses)
+        trend = tool_trend(statuses)
+        summary = (
+            self.translator.t(
+                "activity.trend", trend=trend, ok=succeeded, failed=failed
+            )
+            if statuses
+            else self.translator.t("activity.waiting")
+        )
+        bar.set_state(labels, self._activity_filter, summary)
+
+    def _activity_visible(self, category: str, error: bool) -> bool:
+        selected = self._activity_filter
+        return selected == "all" or selected == category or (selected == "errors" and error)
+
+    def _record_activity(self, event_type: str, line: str) -> None:
+        """Retain a bounded semantic feed even while this runtime is hidden."""
+        from samurai_ai.tui.activity import activity_category
+
+        category = activity_category(event_type)
+        state = event_type.removeprefix("tool.run.")
+        error = state in {"failed", "timeout", "unknown"}
+        self._activity_records.append((category, line, error))
+        self._activity_records = self._activity_records[-120:]
+        if category == "tools" and state in {"completed", "failed", "timeout", "unknown"}:
+            self._activity_statuses.append(state)
+            self._activity_statuses = self._activity_statuses[-16:]
+        if getattr(self, "is_active", True):
+            self._replay_activity()
+            self._refresh_activity_bar()
+
+    def _replay_activity(self) -> None:
+        known = {line for _, line, _ in self._activity_records}
+        self._process_block[:] = [line for line in self._process_block if line not in known]
+        self._process_block.extend(
+            line
+            for category, line, error in self._activity_records
+            if self._activity_visible(category, error)
+        )
+        if self._process_block:
+            self._thinking(self._process_block[-1])
+
+    def _set_activity_filter(self, value: str) -> None:
+        if value not in ActivityBar.FILTERS:
+            return
+        self._activity_filter = value
+        self._replay_activity()
+        self._refresh_activity_bar()
+
+    def action_activity_filter(self) -> None:
+        values = ActivityBar.FILTERS
+        index = values.index(self._activity_filter)
+        self._set_activity_filter(values[(index + 1) % len(values)])
+
+    def _cmd_activity_filter(self) -> None:
+        self.action_activity_filter()
+
+    def _cmd_density(self) -> None:
+        self.action_density()
+
+    def _cmd_motion(self) -> None:
+        self.action_motion()
+
+    def action_density(self) -> None:
+        self._density = "comfortable" if self._density == "compact" else "compact"
+        preferences.save_density(self._density)
+        self.set_class(self._density == "comfortable", "density-comfortable")
+        self.set_class(self._density == "compact", "density-compact")
+        self._write_dim(self.translator.t(f"density.{self._density}"), process=False)
+        self._refresh_chrome()
+
+    def action_motion(self) -> None:
+        self._motion_enabled = not self._motion_enabled
+        preferences.save_motion(self._motion_enabled)
+        runtime = self._active_runtime
+        if not self._motion_enabled and runtime is not None:
+            if runtime._thinking_timer is not None:
+                runtime._thinking_timer.stop()
+                runtime._thinking_timer = None
+            runtime._thinking_tick()
+        self._sync_thinking()
+        self._write_dim(
+            self.translator.t("motion.on" if self._motion_enabled else "motion.off"),
+            process=False,
+        )
+
+    def action_next_hypotheses(self) -> None:
+        self._hypothesis_page += 1
+        self.refresh_hunt()
+
     def action_toggle_side(self) -> None:
         """Show or hide the side column; a narrow terminal remembers the choice."""
-        side = self.query_one("#side", Vertical)
+        side = self.query_one("#side", VerticalScroll)
         self._side_forced = not side.display
         side.display = self._side_forced
         self.settings.set_value("tui.side", "1" if side.display else "0")
@@ -1994,11 +2153,14 @@ class SamuraiApp(
         self._refresh_welcome(width=event.size.width, height=event.size.height)
         self._refresh_composer_metadata(width=event.size.width)
         self._refresh_operations_strip(width=event.size.width)
+        self._refresh_side_blocks(force=False)
+        self._refresh_swarm_panel()
 
     def _apply_chrome_fit(self, width: int) -> None:
         narrow = width < self._NARROW_WIDTH
         self._compact_hud = width < self._COMPACT_WIDTH
-        side = self.query_one("#side", Vertical)
+        self._rail_compact = width < 120
+        side = self.query_one("#side", VerticalScroll)
         rail = self.query_one("#killchain", Static)
         if narrow and not self._side_forced:
             side.display = False
@@ -2053,14 +2215,6 @@ class SamuraiApp(
             event.tabs.active = ""
             return
         pane = self._VIEW_BY_TAB.get(str(event.tab.id))
-        if str(event.tab.id) in ("tab-more", "tab-more-picker"):
-            current = str(self.query_one("#views", ContentSwitcher).current or "journal")
-            self._restore_view_tab(current)
-            if str(event.tab.id) == "tab-more-picker" or not self._selected_specialized_view:
-                self._show_more_views()
-            else:
-                self._open_specialized_view(self._selected_specialized_view)
-            return
         specialized = next(
             (view for view, tab_id in self._SPECIALIZED_TAB.items() if str(event.tab.id) == tab_id),
             None,
@@ -2072,30 +2226,6 @@ class SamuraiApp(
             return
         self._switch_view(pane)
 
-    def _show_more_views(self) -> None:
-        picks = [
-            ("attack", self.translator.t("tabs.specialized-attack"), ""),
-            ("bounty", self.translator.t("tabs.specialized-bounty"), ""),
-            ("hypotheses", self.translator.t("tabs.specialized-hypotheses"), ""),
-            ("coverage", self.translator.t("tabs.specialized-coverage"), ""),
-        ]
-        if self.child_runs():
-            picks.append(("swarm", self.translator.t("tabs.swarm"), ""))
-        self.push_screen(
-            PickerScreen(
-                self.translator,
-                "tabs.more-title",
-                "tabs.more-hint",
-                "tabs.more-empty",
-                picks,
-            ),
-            self._on_more_view,
-        )
-
-    def _on_more_view(self, choice: str | None) -> None:
-        if choice is not None:
-            self._open_specialized_view(choice)
-
     def _open_specialized_view(self, choice: str) -> None:
         """Open a view through one path, whichever selector invoked it."""
         if choice not in self._SPECIALIZED_VIEWS:
@@ -2103,61 +2233,37 @@ class SamuraiApp(
         if choice == "swarm" and not self.child_runs():
             return
         self._selected_specialized_view = choice
-        if choice == "coverage":
-            self._restore_view_tab(
-                str(self.query_one("#views", ContentSwitcher).current or "journal")
-            )
-            self._refresh_more_tab()
-            self._show_coverage_board()
-            return
-        if choice == "attack":
-            self._switch_view("journal")
-            self._show_attack_path()
-            return
-        if choice == "bounty":
-            self._switch_view("view-bounty")
-            return
         self._switch_view(self._SPECIALIZED_PANE[choice])
 
     def _specialized_available(self, view: str) -> bool:
+        if view == "attack":
+            if self.operation is None:
+                return False
+            return self.operation.mode is OperationMode.RED_TEAM or bool(
+                self.redteam.list_steps(self.operation.id)
+            )
+        if view == "constraints":
+            return bool(self._constraint_rows())
         return view != "swarm" or bool(self.child_runs())
 
-    def _tab_cell_width(self, label: str) -> int:
-        return cell_len(label) + self._TAB_CHROME_CELLS
-
     def _apply_view_tab_fit(self, width: int | None = None) -> None:
-        """Show the stable prefix of specialized views that really fits."""
-        if width is None:
-            width = self.size.width
-        brand = self.query_one("#brand", Static)
-        brand.display = width >= 140
-        primary_labels = [
-            self._chat_tab_label(),
-            *(self.translator.t(key) for key in ("tabs.ops", "tabs.bounty")),
-        ]
-        if self.operation is not None:
-            primary_labels.extend(self.translator.t(key) for key in ("tabs.scope", "tabs.loot"))
-        fixed = sum(self._tab_cell_width(label) for label in primary_labels)
-        fixed += self._tab_cell_width(self.translator.t("tabs.more"))
-        fixed += self._tab_cell_width("▾")
-        if brand.display:
-            fixed += cell_len("Samurai AI") + 2
-        remaining = max(0, width - fixed)
+        """Show every available view; Tabs itself handles horizontal overflow."""
+        width = self.size.width if width is None else width
+        self.query_one("#brand", Static).display = width >= 140
+        self.query_one("#tab-bounty", Tab).display = (
+            self.operation is not None and self.operation.mode is OperationMode.BUG_BOUNTY
+        )
         for view in self._SPECIALIZED_VIEWS:
-            tab = self.query_one(f"#{self._SPECIALIZED_TAB[view]}", Tab)
-            label = str(self.translator.t(f"tabs.short-specialized-{view}"))
-            needed = self._tab_cell_width(label)
-            visible = self._specialized_available(view) and needed <= remaining
-            tab.display = visible
-            if visible:
-                remaining -= needed
-        self.query_one("#tab-more", Tab).display = True
-        self.query_one("#tab-more-picker", Tab).display = True
+            self.query_one(f"#{self._SPECIALIZED_TAB[view]}", Tab).display = (
+                self._specialized_available(view)
+            )
         current = self._logical_view(
             str(self.query_one("#views", ContentSwitcher).current or "journal")
         )
+        if current == "view-constraints" and not self._constraint_rows():
+            self._switch_view("journal")
+            current = "journal"
         self._restore_view_tab(current)
-        self._refresh_more_tab()
 
     def _tab_for_pane(self, pane: str) -> str:
         specialized = next(
@@ -2185,25 +2291,10 @@ class SamuraiApp(
         finally:
             self._suppress_tab_activations -= 1
 
-    def _refresh_more_tab(self) -> None:
-        tab = self.query_one("#tab-more", Tab)
-        label = self.translator.t("tabs.more")
-        selected_tab_id = self._SPECIALIZED_TAB.get(self._selected_specialized_view, "")
-        selected_is_visible = bool(
-            selected_tab_id and self.query_one(f"#{selected_tab_id}", Tab).display
-        )
-        if self._selected_specialized_view and not selected_is_visible:
-            label = self.translator.t(
-                "tabs.more-current",
-                view=self.translator.t(f"tabs.specialized-{self._selected_specialized_view}"),
-            )
-        tab.label = label
-
     def _mark_current_view(self, pane: str) -> None:
         current_tab = self._tab_for_pane(pane)
         for tab in self.query("#view-tabs Tab"):
             tab.set_class(tab.id == current_tab, "view-current")
-        self._refresh_more_tab()
 
     def _store_tab_state(self) -> None:
         """Remember the visible operation's view state before switching."""
@@ -2259,6 +2350,7 @@ class SamuraiApp(
         runtime = self._active_runtime
         actual_pane = runtime.view_id if pane == "journal" and runtime is not None else pane
         views.current = actual_pane
+        self.query_one("#activity-bar", ActivityBar).display = pane == "journal"
         dirty_view = runtime is not None and runtime.has_dirty("view")
         owner = runtime.operation_id if runtime is not None else ""
         if pane != "journal" and (
@@ -2583,6 +2675,53 @@ class SamuraiApp(
         if active is not None:
             active.clear_dirty({"view"})
 
+    def _constraint_rows(self) -> list[Any]:
+        operation = self.operation
+        if operation is None:
+            return []
+        return self._chrome_cached(
+            "constraint_rows", lambda: self.constraints.in_operation(operation.id)
+        )
+
+    def _constraint_lines(self) -> list[str | Text]:
+        rows = self._constraint_rows()
+        if not rows:
+            return [Text(self.translator.t("constraint.empty"), style=self.paint(self._DIM_STYLE))]
+        lines: list[str | Text] = [
+            Text(
+                self.translator.t("constraints.title", count=len(rows)),
+                style=self.paint("bold $accent"),
+            ),
+            Text(self.translator.t("constraints.hint"), style=self.paint(self._DIM_STYLE)),
+        ]
+        for kind in (ConstraintKind.DENY, ConstraintKind.ALLOW):
+            group = [row for row in rows if row.kind is kind]
+            if not group:
+                continue
+            lines.append(
+                Text(
+                    self.translator.t(f"constraints.{kind.value}"),
+                    style=self.paint(
+                        "bold $danger" if kind is ConstraintKind.DENY else "bold $success"
+                    ),
+                )
+            )
+            for row in group:
+                mark, token = ("×", "danger") if kind is ConstraintKind.DENY else ("✓", "success")
+                lines.append(
+                    Text.assemble(
+                        (f"{mark} ", self.paint(token)),
+                        entity_span(
+                            row.id,
+                            "constraint",
+                            row.id,
+                            base_style=self.paint("$accent-alt"),
+                        ),
+                        (f"  {row.text}", self.paint("$text")),
+                    )
+                )
+        return lines
+
     def _view_lines(self, pane: str) -> list[str | Text]:
         if pane == "view-ops":
             return self._ops_lines()
@@ -2594,6 +2733,10 @@ class SamuraiApp(
             return self._loot_lines()
         if pane == "view-swarm":
             return self._swarm_lines(self.child_runs())
+        if pane == "attack-view":
+            return self._attack_path_lines()
+        if pane == "view-constraints":
+            return self._constraint_lines()
         return []
 
     def _toggle_scope_rule(self, rule: str) -> None:
@@ -2767,6 +2910,7 @@ class SamuraiApp(
     def _scope_options(self) -> list[Option]:
         """One option per active include rule with its author and rationale."""
         from samurai_ai.tui.killchain import scope_rows
+        from samurai_ai.tui.scope_services import compact_service_label
 
         if self.operation is None:
             return []
@@ -2806,7 +2950,78 @@ class SamuraiApp(
             if len(label) > 80:
                 label = label[:79] + "…"
             options.append(Option(label, id=row.rule))
+        services = self._scope_services()
+        if services:
+            options.append(
+                Option(
+                    Text(
+                        self.translator.t(
+                            "scope.services", count=sum(map(len, services.values()))
+                        ),
+                        style=self.paint("bold $accent-alt"),
+                    ),
+                    id="",
+                    disabled=True,
+                )
+            )
+            hosts = list(services)
+            for host in hosts[:5]:
+                label = compact_service_label(host, services[host])
+                options.append(
+                    Option(
+                        Text.assemble(
+                            (f"{self._glyph('dot')} ", self.paint("success")),
+                            (label, self.paint("$text")),
+                        ),
+                        id=f"service:{host}",
+                    )
+                )
+            if len(hosts) > 5:
+                options.append(
+                    Option(
+                        Text(
+                            self.translator.t("scope.services-more", count=len(hosts) - 5),
+                            style=self.paint("$accent"),
+                        ),
+                        id="service:*",
+                    )
+                )
         return options
+
+    def _scope_services(self) -> dict[str, list[Any]]:
+        operation = self.operation
+        if operation is None:
+            return {}
+        from samurai_ai.tui.scope_services import collect_services
+
+        return self._chrome_cached(
+            "scope_services",
+            lambda: collect_services(
+                self.observations.for_operation(operation.id), operation.scope
+            ),
+        )
+
+    def _scope_service_details(self, reference: str) -> None:
+        grouped = self._scope_services()
+        selected = grouped if reference == "*" else {reference: grouped.get(reference, [])}
+        sections: list[tuple[str, list[str]]] = []
+        for host, services in selected.items():
+            lines = [
+                f"{item.port}/{item.protocol} · {item.service}"
+                + (f" · {item.product}" if item.product else "")
+                + (f" {item.version}" if item.version else "")
+                + f" · {item.observation_id}"
+                for item in services
+            ]
+            sections.append((host, lines or [self.translator.t("scope.services-empty")]))
+        self.push_screen(
+            InspectorScreen(
+                self.translator,
+                self.translator.t("scope.services-title"),
+                sections or [(self.translator.t("scope.services-title"), [])],
+                {},
+            )
+        )
 
     def _render_scope_view(self) -> None:
         listed = self.query_one("#view-scope", OptionList)
@@ -2833,61 +3048,120 @@ class SamuraiApp(
     _STAGE_STALL_SECONDS = 600
     _STAGE_STALL_STEPS = 20
 
-    _STEP_COLORS = {
-        "executed": "success",
-        "skipped": "text-dim",
-        "executing": "warning",
-        "blocked": "danger",
-    }
-
     def _ops_lines(self) -> list[str | Text]:
         if not self.operation:
             return [
                 Text(self.translator.t("status.no-operation"), style=self.paint(self._DIM_STYLE))
             ]
+        from samurai_ai.tui.coverage import domain_snapshot
+        from samurai_ai.tui.hunt import bar
+
+        plan = self.kernel.get_current_plan(self.operation.id)
         lines: list[str | Text] = [
             Text(self.translator.t("ops.todo"), style=self.paint("bold $accent"))
         ]
-        plan = self.kernel.get_current_plan(self.operation.id)
         if plan is None or not plan.tasks:
             lines.append(Text(self.translator.t("ops.no-tasks"), style=self.paint(self._DIM_STYLE)))
         else:
+            done = sum(
+                task.status in (TaskStatus.DONE, TaskStatus.SKIPPED) for task in plan.tasks
+            )
+            lines.append(
+                Text.assemble(
+                    (bar(done, len(plan.tasks), 20), self.paint("accent")),
+                    (f" {done}/{len(plan.tasks)}", self.paint("bold $text")),
+                )
+            )
             for task in plan.tasks:
-                color = self.paint("$" + self._TASK_COLORS.get(task.status.value, "text-faint"))
+                mark, token = status_mark(task.status.value)
+                color = self.paint("$" + token)
+                title_style = self.paint(
+                    "$success" if task.status is TaskStatus.DONE else "$text"
+                )
                 lines.append(
                     Text.assemble(
-                        ("■ ", color),
-                        entity_span(task.id, "task", task.id, base_style=self.paint("bold $text")),
-                        (f" [{task.status.value}] ", color),
-                        (task.title, self.paint("$text-dim")),
+                        (f"{mark} ", color),
+                        (f"{task.status.value:<11} ", color),
+                        entity_span(task.title, "task", task.id, base_style=title_style),
                     )
                 )
+                details: list[str] = [f"risk={task.risk_class.value}"]
+                if task.depends_on:
+                    details.append("deps=" + ",".join(task.depends_on))
+                if task.required_artifacts:
+                    present = sum(
+                        self.kernel.kernel.artifact_exists(
+                            self.operation.id, requirement, task_id=task.id
+                        )
+                        for requirement in task.required_artifacts
+                    )
+                    details.append(
+                        f"artifacts={present}/{len(task.required_artifacts)} "
+                        + ",".join(task.required_artifacts)
+                    )
+                lines.append(Text("  " + " · ".join(details), style=self.paint(self._DIM_STYLE)))
+                if task.description:
+                    lines.append(Text(f"  {task.description}", style=self.paint(self._DIM_STYLE)))
         if plan is not None and plan.gates:
             lines.append(Text(self.translator.t("ops.gates"), style=self.paint("bold $accent")))
             for gate in plan.gates:
-                color = self.paint("$success" if gate.status.value == "passed" else "$text-faint")
+                passed = gate.status.value == "passed"
+                color = self.paint("$success" if passed else "$text-faint")
                 lines.append(
                     Text.assemble(
-                        ("■ ", color),
-                        (f"{gate.id} ", self.paint("bold $text")),
-                        (f"[{gate.status.value}] ", color),
-                        (gate.name, self.paint("$text-dim")),
+                        ("✓ " if passed else "○ ", color),
+                        entity_span(f"{gate.id} · {gate.name}", "gate", gate.id, base_style=color),
+                        (f" [{gate.status.value}]", color),
                     )
                 )
-        steps = self.redteam.list_steps(self.operation.id)
-        lines.append(Text(self.translator.t("ops.heatmap"), style=self.paint("bold $accent-alt")))
-        if not steps:
-            lines.append(Text(self.translator.t("ops.no-steps"), style=self.paint(self._DIM_STYLE)))
-        else:
-            row: list[tuple[str, str]] = []
-            for step in steps:
-                color = self._STEP_COLORS.get(step.status.value, "border")
-                row.append((f" {step.technique_id} ", self.paint(f"text on {color}")))
-                if len(row) == 6:
-                    lines.append(Text.assemble(*row))
-                    row = []
-            if row:
-                lines.append(Text.assemble(*row))
+        snapshot = domain_snapshot(self)
+        if snapshot is not None and snapshot.total:
+            lines.append(Text(self.translator.t("ops.coverage"), style=self.paint("bold $accent")))
+            lines.append(
+                Text.assemble(
+                    (bar(snapshot.covered, snapshot.total, 20), self.paint("accent")),
+                    (f" {snapshot.covered}/{snapshot.total}", self.paint("bold $text")),
+                )
+            )
+            unresolved = [
+                item for item in snapshot.items if item.applicable and not item.closed
+            ]
+            for item in unresolved[:8]:
+                target = item.node.label
+                if len(target) > 44:
+                    target = target[:43] + "…"
+                reason = item.reason or item.blocker
+                suffix = f" — {reason[:36]}…" if len(reason) > 36 else f" — {reason}"
+                if not reason:
+                    suffix = ""
+                target_text = (
+                    entity_span(
+                        target,
+                        "node",
+                        item.linked_intent_ids[0],
+                        base_style=self.paint("$text"),
+                    )
+                    if item.linked_intent_ids
+                    else Text(target)
+                )
+                mark, token = status_mark(item.state.value)
+                lines.append(
+                    Text.assemble(
+                        (f"  {mark} ", self.paint(token)),
+                        target_text,
+                        (
+                            f" · {item.rule.id} · {item.state.value}{suffix}",
+                            self.paint(self._DIM_STYLE),
+                        ),
+                    )
+                )
+            if len(unresolved) > 8:
+                lines.append(
+                    Text(
+                        self.translator.t("ops.coverage-more", count=len(unresolved) - 8),
+                        style=self.paint(self._DIM_STYLE),
+                    )
+                )
         return lines
 
     def _bounty_lines(self) -> list[str | Text]:
@@ -2895,20 +3169,7 @@ class SamuraiApp(
             return [
                 Text(self.translator.t("status.no-operation"), style=self.paint(self._DIM_STYLE))
             ]
-        scope = self.operation.scope
-        lines: list[str | Text] = [
-            Text(self.translator.t("bounty.scope"), style=self.paint("bold $risk-low"))
-        ]
-        lines.append(
-            Text(
-                self.translator.t("scope.includes", rules=", ".join(scope.includes)),
-                style=self.paint("$risk-low"),
-            )
-        )
-        excludes = ", ".join(scope.excludes) or self.translator.t("scope.none")
-        lines.append(
-            Text(self.translator.t("scope.excludes", rules=excludes), style=self.paint("$risk-mid"))
-        )
+        lines: list[str | Text] = []
         assets = self.playbooks.list_assets(self.operation.id)
         lines.append(
             Text(
@@ -3042,7 +3303,11 @@ class SamuraiApp(
         if event.option is None:
             return
         if event.option_list.id == "view-scope":
-            self._scope_rule_details(str(event.option.id or ""))
+            selected = str(event.option.id or "")
+            if selected.startswith("service:"):
+                self._scope_service_details(selected.removeprefix("service:"))
+            else:
+                self._scope_rule_details(selected)
             return
         if event.option_list.id != "command-suggestions":
             return
@@ -3927,6 +4192,23 @@ class SamuraiApp(
                         )
                     ],
                 )
+            if kind == "node":
+                node = self.graph.get(ref)
+                return (
+                    f"{node.id} · {node.text()}",
+                    [
+                        f"state={node.state.value}",
+                        f"facts={len(self.graph.facts_of(node.id))}",
+                    ],
+                )
+            if kind == "constraint":
+                constraint = self.constraints.constraints.get(ref)
+                if constraint is None:
+                    return None
+                return (
+                    f"{constraint.id} · {constraint.kind.value}",
+                    [constraint.text, f"task={constraint.task_id}"],
+                )
             if kind == "finding":
                 finding = self.kernel.get_finding_by_id(ref)
                 return (
@@ -4118,6 +4400,51 @@ class SamuraiApp(
         return None
 
     def _inspect_sections(self, kind: str, ref: str) -> tuple[str, list[Section]] | None:
+        if kind == "constraint":
+            constraint = self.constraints.constraints.get(ref)
+            if constraint is None:
+                return None
+            return (
+                f"{constraint.id} · {constraint.kind.value}",
+                [
+                    (
+                        self.translator.t("inspect.meta"),
+                        [
+                            f"task: {constraint.task_id}",
+                            f"created by: {constraint.created_by}",
+                            f"created: {constraint.created_at:%Y-%m-%d %H:%M:%S}",
+                        ],
+                    ),
+                    (self.translator.t("inspect.content"), [constraint.text]),
+                ],
+            )
+        if kind == "node":
+            from samurai_ai.domain.scheduling import HypothesisBudget
+
+            node = self.graph.get(ref)
+            payload = node.payload
+            budget = HypothesisBudget.from_payload(payload)
+            lines = [
+                f"state: {node.state.value}",
+                f"task: {node.task_id}",
+                f"next test: {payload.get('next_test') or '—'}",
+                f"stop condition: {payload.get('stop_condition') or '—'}",
+                f"outcome: {payload.get('outcome') or node.blocked_reason or '—'}",
+                f"updated: {node.updated_at:%Y-%m-%d %H:%M:%S}",
+                f"hard seconds: {budget.max_seconds}",
+                f"review seconds: {budget.review_seconds}",
+                f"idle seconds: {budget.idle_seconds or 'tool default'}",
+                f"extensions: {payload.get('time_extensions_used') or 0}",
+                f"cancel requested: {payload.get('cancel_reason') or 'no'}",
+            ]
+            facts = [fact.text() for fact in self.graph.facts_of(node.id)]
+            return (
+                f"{node.id} — {node.text()}",
+                [
+                    (self.translator.t("inspect.meta"), lines),
+                    (self.translator.t("inspect.content"), facts or ["—"]),
+                ],
+            )
         if kind == "artifact":
             artifact = self.kernel.kernel.get_artifact(ref)
             if artifact is None:
@@ -4774,9 +5101,12 @@ class SamuraiApp(
         )
         return lines
 
-    def _show_plan(self) -> None:
-        for line in self._plan_lines():
+    def _write_lines(self, lines: list[str]) -> None:
+        for line in lines:
             self._write_line(line)
+
+    def _show_plan(self) -> None:
+        self._write_lines(self._plan_lines())
 
     def _task_lines(self) -> list[str]:
         if not self.operation:
@@ -4795,8 +5125,7 @@ class SamuraiApp(
         return lines
 
     def _show_tasks(self) -> None:
-        for line in self._task_lines():
-            self._write_line(line)
+        self._write_lines(self._task_lines())
 
     def _gate_lines(self) -> list[str]:
         if not self.operation:
@@ -4813,8 +5142,7 @@ class SamuraiApp(
         return lines
 
     def _show_gates(self) -> None:
-        for line in self._gate_lines():
-            self._write_line(line)
+        self._write_lines(self._gate_lines())
 
     def _finding_lines(self) -> list[Text]:
         if not self.operation:
@@ -5070,10 +5398,12 @@ class SamuraiApp(
                     self.operation.id, str(plan.tasks[0].id), ConstraintKind(action), rest
                 )
                 self._write_dim(self.translator.t("constraint.added", text=constraint.text))
+                self._refresh_chrome()
                 return
             if action == "rm" and rest:
                 self.constraints.remove(rest)
                 self._write_dim(self.translator.t("constraint.removed", id=rest))
+                self._refresh_chrome()
                 return
         except Exception as exc:  # noqa: BLE001 - command feedback, never a crash
             self._write_line(f"[constraint] {exc}")
@@ -5426,19 +5756,58 @@ class SamuraiApp(
         for flag in flags:
             self._write_line(f"[flag] {flag.id} | {flag.name} | {flag.value}")
 
-    def _show_attack_path(self) -> None:
+    def _attack_path_lines(self) -> list[str | Text]:
         if not self.operation:
-            self._write_line("[attack-path] " + self.translator.t("status.no-operation"))
-            return
+            return ["[attack-path] " + self.translator.t("status.no-operation")]
         steps = self.redteam.list_steps(self.operation.id)
         if not steps:
-            self._write_line("[attack-path] " + self.translator.t("attack-path.empty"))
-            return
-        for step in steps:
-            self._write_line(
-                f"[step] {step.id} | {step.status.value} | {step.technique_id} | "
-                f"{step.name} | detection={step.detection.value}"
+            return ["[attack-path] " + self.translator.t("attack-path.empty")]
+        lines: list[str | Text] = [
+            Text(
+                self.translator.t("attack-path.title", count=len(steps)),
+                style=self.paint("bold accent"),
             )
+        ]
+        for step in steps:
+            detected = step.detection.value == "detected"
+            marker = self.paint("error") if detected else self.paint("success")
+            lines.append(
+                Text.assemble(
+                    ("[!]" if detected else "[✓]", marker),
+                    (
+                        f" {step.technique_id} {step.name} · "
+                        f"{step.status.value} · {step.detection.value}"
+                    ),
+                )
+            )
+            if step.depends_on:
+                dependencies = ", ".join(step.depends_on)
+                lines.append(
+                    "    "
+                    + self.translator.t(
+                        "attack-path.dependencies", dependencies=dependencies
+                    )
+                )
+            if step.expected_telemetry:
+                lines.append(
+                    "    "
+                    + self.translator.t(
+                        "attack-path.telemetry", telemetry=step.expected_telemetry
+                    )
+                )
+            if step.detection_criteria:
+                lines.append(
+                    "    "
+                    + self.translator.t(
+                        "attack-path.criteria", criteria=step.detection_criteria
+                    )
+                )
+        return lines
+
+    def _show_attack_path(self) -> None:
+        journal = self.query_one("#journal", BlockJournal)
+        for line in self._attack_path_lines():
+            journal.write(line)
 
     def _show_debriefs(self) -> None:
         if not self.operation:
@@ -5581,7 +5950,7 @@ class SamuraiApp(
 
     def _refresh_swarm_panel(self) -> None:
         """Every running member of the current swarm: task, tool, last note."""
-        panel = self.query_one("#side-swarm", Static)
+        panel = self.query_one("#side-swarm", SideBlock)
         children = self.child_runs()
         if not children:
             if self.query_one("#views", ContentSwitcher).current == "view-swarm":
@@ -5599,28 +5968,70 @@ class SamuraiApp(
         runs = self._operation_agent_runs()
         active = [run for run in runs if run.status is AgentRunStatus.RUNNING]
         if not active:
+            panel.entries = []
+            panel.row_ids = []
             panel.update("")
             return
+        panel.entries = [f"{run.id} · {self._agent_activity(run)}" for run in active]
+        panel.row_ids = ["" for _ in active]
         lines = Text()
         lines.append(
             f"{self.translator.t('side.swarm')} · {len(active)}\n",
             style=self.paint("dim accent"),
         )
+        if self._rail_compact:
+            panel.update(lines)
+            return
         for run in active[:6]:
-            short_id = run.id.rsplit("_", 1)[-1][-4:]
+            activity = self._agent_activity(run)
             lines.append("▶ ", style=self.paint("risk-mid"))
-            lines.append(f"{run.task_id or run.id[:10]}", style=self.paint("text"))
-            lines.append(f" {short_id}", style=self.paint("dim text-faint"))
-            tool = self._agent_now_tool(run.task_id or "")
-            if tool:
-                lines.append(f" · {tool[:14]}", style=self.paint("dim text-faint"))
+            lines.append(f"{activity[:26]}", style=self.paint("text"))
             lines.append("\n")
         if len(active) > 6:
             lines.append(f"+{len(active) - 6}\n", style=self.paint("dim text-faint"))
         panel.tooltip = "\n".join(
-            f"{run.id} | {run.task_id} | {run.status.value}" for run in active[:8]
+            f"{run.id} | {self._agent_activity(run)} | {run.status.value}"
+            for run in active[:8]
         )
         panel.update(lines)
+
+    def _agent_activity_maps(self) -> tuple[dict[str, str], dict[str, str]]:
+        """One event scan per chrome generation, not one scan per member."""
+        if self.operation is None:
+            return {}, {}
+        operation_id = self.operation.id
+
+        def build() -> tuple[dict[str, str], dict[str, str]]:
+            intent_ids: dict[str, str] = {}
+            steps: dict[str, str] = {}
+            for event in self.service.events(operation_id):
+                if event.event_type == "agent.run.start":
+                    intent_id = str(event.payload.get("intent_id") or "")
+                    if intent_id:
+                        intent_ids[str(event.payload.get("run_id"))] = intent_id
+                elif event.event_type == "agent.step":
+                    title = str(event.payload.get("title") or "")
+                    if title:
+                        steps[str(event.payload.get("run_id"))] = title
+            return intent_ids, steps
+
+        return self._chrome_cached("agent_activity", build)
+
+    def _agent_activity(self, run: AgentRun) -> str:
+        """Current tool, else the worker's intent or latest observed step."""
+        tool = self._agent_now_tool(run.task_id or "")
+        if tool:
+            return tool
+        if self.operation is None:
+            return run.specialization.value
+        intent_ids, steps = self._agent_activity_maps()
+        selected_intent_id = intent_ids.get(run.id)
+        if selected_intent_id:
+            try:
+                return str(self.graph.get(selected_intent_id).text())
+            except Exception:  # noqa: BLE001 - stale projection
+                pass
+        return steps.get(run.id) or run.specialization.value
 
     def _swarm_lines(self, runs: list[AgentRun]) -> list[str | Text]:
         """Live and finished child sessions behind the dynamic SWARM tab."""
@@ -5657,10 +6068,11 @@ class SamuraiApp(
         visible = [*pinned, *history[-8:]]
         for run in visible:
             running = run.status is AgentRunStatus.RUNNING
-            tool = self._agent_now_tool(run.task_id or "") if running else ""
+            tool = self._agent_activity(run) if running else ""
+            mark, token = status_mark(run.status.value)
             lines.append(
                 Text.assemble(
-                    ("▶ " if running else "· ", self.paint("risk-mid")),
+                    (f"{mark} ", self.paint(token)),
                     entity_span(run.id, "agent", run.id, base_style=self.paint("accent")),
                     (
                         f" | {run.status.value} | {run.specialization.value} | {run.task_id}",
@@ -5757,16 +6169,20 @@ class SamuraiApp(
         scope_block.entries = list(targets)
         lines = Text()
         lines.append(self.translator.t("side.access") + "\n", style=self.paint("dim accent"))
-        if not targets:
+        if self._rail_compact:
+            lines.append(f"{len(targets)}\n", style=self.paint("bold $text"))
+            scope_block.update(lines)
+        elif not targets:
             lines.append(self.translator.t("side.access-empty"), style=self.paint("dim text-faint"))
-        for target in targets[: SideBlock.LIMIT]:
-            lines.append("● ", style=self.paint("success"))
-            lines.append(target, style=self.paint("text"))
-            level = levels.get(target)
-            if level:
-                lines.append(f" · {level}", style=self.paint("dim"))
-            lines.append("\n")
-        if len(targets) > SideBlock.LIMIT:
+        if not self._rail_compact:
+            for target in targets[: SideBlock.LIMIT]:
+                lines.append("● ", style=self.paint("success"))
+                lines.append(target, style=self.paint("text"))
+                level = levels.get(target)
+                if level:
+                    lines.append(f" · {level}", style=self.paint("dim"))
+                lines.append("\n")
+        if not self._rail_compact and len(targets) > SideBlock.LIMIT:
             lines.append(
                 self.translator.t("side.more", left=len(targets) - SideBlock.LIMIT),
                 style=self.paint("accent"),
@@ -5778,6 +6194,11 @@ class SamuraiApp(
         loot_block.entries = [entry.label for entry in entries]
         secrets = Text()
         secrets.append(self.translator.t("side.creds") + "\n", style=self.paint("dim accent"))
+        if self._rail_compact:
+            secrets.append(f"{len(entries)}\n", style=self.paint("bold $text"))
+            loot_block.update(secrets)
+            self._export_loot_files()
+            return
         if not entries:
             secrets.append(
                 self.translator.t("side.creds-empty"), style=self.paint("dim text-faint")
@@ -5915,7 +6336,10 @@ class SamuraiApp(
         """The full SCOPE or LOOT list behind the «ещё N…» row."""
         from samurai_ai.tui.screens import PickerScreen
 
-        title_key = "side.scope-title" if target == "scope" else "side.loot-title"
+        title_key = {
+            "scope": "side.scope-title",
+            "swarm": "side.swarm-title",
+        }.get(target, "side.loot-title")
         picks = [(str(index), entry, "") for index, entry in enumerate(entries)]
         self.push_screen(
             PickerScreen(self.translator, title_key, "side.list-hint", "side.list-empty", picks)
@@ -5960,7 +6384,6 @@ class SamuraiApp(
             verified_findings=verified,
             gate_passed=gate_passed,
             gate_total=gate_total,
-            chain=tuple(gate.id for gate in plan.gates) if plan and plan.gates else None,
         )
         chain = replace(
             chain,
@@ -6391,34 +6814,19 @@ class SamuraiApp(
 
         return self._chrome_cached("evidence", build)
 
-    def _compact_evidence_line(self, current: Any, summary: EvidenceSummary, counter: Text) -> Text:
-        """Linked essential rail with bounded secondary reason/missing prose."""
+    def _evidence_rail_parts(
+        self, summary: EvidenceSummary, *, short: bool = False
+    ) -> tuple[Text, list[tuple[str, str]]]:
+        """Proof links remain present even when phase labels must shrink."""
+        line = Text()
+        entries: list[tuple[str, str]] = []
+        if not (summary.candidates or summary.validated or summary.artifacts):
+            return line, entries
         separator = self._glyph("separator")
-
-        def clipped(text: str, limit: int = 12) -> str:
-            if Text(text).cell_len <= limit:
-                return text
-            suffix = "..." if self._ascii_enabled() else "…"
-            return text[: max(1, limit - len(suffix))] + suffix
-
-        details = Text()
-        if current is not None and current.state is PhaseState.BLOCKED:
-            details.append(
-                f" {separator} " + self.translator.t("rail.blocked", reason=clipped(current.reason))
-            )
-        if current is not None and current.missing:
-            details.append(
-                f" {separator} "
-                + clipped(self.translator.t("killchain.missing", items=", ".join(current.missing)))
-            )
-
-        short_details = Text()
-        if current is not None and current.state is PhaseState.BLOCKED:
-            short_details.append(f" {separator} " + self.translator.t("rail.blocked-short"))
-        if current is not None and current.missing:
-            short_details.append(f" {separator} " + self.translator.t("rail.missing-short"))
-
-        evidence = Text()
+        if short:
+            line.append(" ")
+        else:
+            line.append(f" {self._glyph('rail')} ", style=self.paint("border"))
         findings = self.kernel.kernel.list_findings(self.operation.id) if self.operation else []
         if summary.candidates:
             candidate = next(
@@ -6426,14 +6834,19 @@ class SamuraiApp(
                 for finding in findings
                 if finding.status in (FindingStatus.CANDIDATE, FindingStatus.VALIDATING)
             )
-            evidence.append_text(
+            line.append_text(
                 entity_span(
-                    "? " + self.translator.t("rail.candidate-short", count=summary.candidates),
+                    ("" if short else "? ")
+                    + self.translator.t(
+                        "rail.candidate-short" if short else "rail.candidate",
+                        count=summary.candidates,
+                    ),
                     "finding",
                     candidate.id,
                     base_style=self.paint("warning"),
                 )
             )
+            entries.append(("finding", candidate.id))
         if summary.validated:
             validated = next(
                 finding
@@ -6441,70 +6854,93 @@ class SamuraiApp(
                 if finding.status
                 in (FindingStatus.VALIDATED, FindingStatus.REPORTED, FindingStatus.FIXED)
             )
-            evidence.append_text(
+            line.append_text(
                 entity_span(
-                    f" {separator} {self._glyph('complete')} "
-                    + self.translator.t("rail.validated-short", count=summary.validated),
+                    ("" if short else f" {separator} {self._glyph('complete')} ")
+                    + (" " if short else "")
+                    + self.translator.t(
+                        "rail.validated-short" if short else "rail.validated",
+                        count=summary.validated,
+                    ),
                     "finding",
                     validated.id,
                     base_style=self.paint("success"),
                 )
             )
+            entries.append(("finding", validated.id))
         if summary.artifacts and self.operation is not None:
             artifact = self.kernel.kernel.list_artifacts(self.operation.id)[0]
-            evidence.append_text(
+            line.append_text(
                 entity_span(
-                    f" {separator} " + self.translator.t("rail.artifacts", count=summary.artifacts),
+                    (" " if short else f" {separator} ")
+                    + self.translator.t("rail.artifacts", count=summary.artifacts),
                     "artifact",
                     artifact.id,
                     base_style=self.paint("accent-alt"),
                 )
             )
+            entries.append(("artifact", artifact.id))
         if summary.stale:
             marker = self._glyph("stale")
-            evidence.append(
-                f" {separator} {marker}"
-                + (" " if marker else "")
+            line.append(
+                (" " if short else f" {separator} {marker}{' ' if marker else ''}")
                 + self.translator.t("rail.stale"),
                 style=self.paint("warning"),
             )
+        return line, entries
 
-        def compose(include_current: bool, details_mode: str, include_counter: bool) -> Text:
-            line = Text()
-            if include_current and current is not None:
-                marker_name = {
-                    PhaseState.COMPLETE: "complete",
-                    PhaseState.ACTIVE: "active",
-                    PhaseState.BLOCKED: "blocked",
-                    PhaseState.READY: "ready",
-                    PhaseState.NOT_STARTED: "pending",
-                }[current.state]
-                line.append(f"{self._glyph(marker_name)} {self._phase_label(current.phase)} ")
-                line.append(f" {self._glyph('rail')} ")
-            if details_mode == "full":
-                line.append_text(details)
-                line.append(" ")
-            elif details_mode == "short":
-                line.append_text(short_details)
-                line.append(" ")
-            line.append_text(evidence)
-            if include_counter and str(counter):
-                line.append(f" {self._glyph('rail')} ")
-                line.append_text(counter)
-            return line
-
-        line = compose(True, "full", True)
-        if line.cell_len > self.size.width - 2:
-            line = compose(False, "full", True)
-        if line.cell_len > self.size.width - 2:
-            line = compose(False, "short", True)
-        if line.cell_len > self.size.width - 2:
-            line = compose(False, "short", False)
+    def _compact_phase_line(
+        self,
+        views: Any,
+        counter: Text,
+        summary: EvidenceSummary,
+        current: Any,
+    ) -> Text:
+        """Shrink phase prose, never proof, blockers or evidence drill-down."""
+        line = Text()
+        short = self.size.width < 100
+        evidence, _ = self._evidence_rail_parts(summary, short=short)
+        marker_names = {
+            PhaseState.COMPLETE: "complete",
+            PhaseState.ACTIVE: "active",
+            PhaseState.BLOCKED: "blocked",
+            PhaseState.READY: "ready",
+            PhaseState.NOT_STARTED: "pending",
+        }
+        for view in views:
+            style = {
+                PhaseState.COMPLETE: "success",
+                PhaseState.ACTIVE: "bold risk-mid",
+                PhaseState.BLOCKED: "bold danger",
+                PhaseState.READY: "bold success",
+                PhaseState.NOT_STARTED: "dim text-faint",
+            }[view.state]
+            phase = self._phase_label(view.phase)
+            marker = self._glyph(marker_names[view.state])
+            label = f"{marker}{phase[:1].upper()}" if short else f"{marker} {phase}"
+            line.append_text(entity_span(label, "phase", view.phase, base_style=self.paint(style)))
+            line.append(" ")
+        if not evidence or not short:
+            line.append_text(counter)
+        if current is not None and current.state is PhaseState.BLOCKED:
+            line.append(
+                " " + self.translator.t("rail.blocked-short")
+                if short
+                else f" · blocked: {current.reason}",
+                style=self.paint("danger"),
+            )
+        if current is not None and current.missing:
+            line.append(
+                " " + self.translator.t("rail.missing-short") if short else " · missing",
+                style=self.paint("warning"),
+            )
+        line.append_text(evidence)
+        line.truncate(max(1, self.size.width - 2), overflow="crop")
         return line
 
     def _refresh_killchain(self, *, force: bool = True) -> None:
         """Draw the rail from proven state, with the current phase's exit gap."""
-        from samurai_ai.tui.killchain import PhaseState, phase_views
+        from samurai_ai.tui.killchain import phase_views
 
         if force and self.operation is not None:
             cache = self._chrome_cache.setdefault(self.operation.id, {})
@@ -6542,8 +6978,6 @@ class SamuraiApp(
         line = Text()
         separator = self._glyph("separator")
         for view in views:
-            if compact and view.phase != chain.current:
-                continue
             style = {
                 PhaseState.COMPLETE: "success",
                 PhaseState.ACTIVE: "bold risk-mid",
@@ -6587,60 +7021,9 @@ class SamuraiApp(
                 style=self.paint("dim text-faint"),
             )
         summary = self._evidence_summary()
-        if summary.candidates or summary.validated or summary.artifacts:
-            line.append(f" {self._glyph('rail')} ", style=self.paint("border"))
-            findings = self.kernel.kernel.list_findings(self.operation.id) if self.operation else []
-            if summary.candidates:
-                candidate = next(
-                    finding
-                    for finding in findings
-                    if finding.status in (FindingStatus.CANDIDATE, FindingStatus.VALIDATING)
-                )
-                line.append_text(
-                    entity_span(
-                        "? " + self.translator.t("rail.candidate", count=summary.candidates),
-                        "finding",
-                        candidate.id,
-                        base_style=self.paint("warning"),
-                    )
-                )
-                rail_entries.append(("finding", candidate.id))
-            if summary.validated:
-                validated = next(
-                    finding
-                    for finding in findings
-                    if finding.status
-                    in (FindingStatus.VALIDATED, FindingStatus.REPORTED, FindingStatus.FIXED)
-                )
-                line.append_text(
-                    entity_span(
-                        f" {separator} {self._glyph('complete')} "
-                        + self.translator.t("rail.validated", count=summary.validated),
-                        "finding",
-                        validated.id,
-                        base_style=self.paint("success"),
-                    )
-                )
-                rail_entries.append(("finding", validated.id))
-            if summary.artifacts and self.operation is not None:
-                artifact = self.kernel.kernel.list_artifacts(self.operation.id)[0]
-                line.append_text(
-                    entity_span(
-                        f" {separator} "
-                        + self.translator.t("rail.artifacts", count=summary.artifacts),
-                        "artifact",
-                        artifact.id,
-                        base_style=self.paint("accent-alt"),
-                    )
-                )
-                rail_entries.append(("artifact", artifact.id))
-            if summary.stale:
-                stale_marker = self._glyph("stale")
-                spacer = " " if stale_marker else ""
-                line.append(
-                    f" {separator} {stale_marker}{spacer}" + self.translator.t("rail.stale"),
-                    style=self.paint("warning"),
-                )
+        evidence, evidence_entries = self._evidence_rail_parts(summary)
+        line.append_text(evidence)
+        rail_entries.extend(evidence_entries)
         counter = Text()
         if chain.counter_label:
             total = f"/{chain.counter_total}" if chain.counter_total else ""
@@ -6656,8 +7039,8 @@ class SamuraiApp(
                 line.append(f" · achieved={chain.achieved_phase}", style=self.paint("success"))
             if chain.reported_phase:
                 line.append(f" · reported={chain.reported_phase}", style=self.paint("accent-alt"))
-        if compact or line.cell_len > self.size.width - 2:
-            line = self._compact_evidence_line(current, summary, counter)
+        if line.cell_len > self.size.width - 2:
+            line = self._compact_phase_line(views, counter, summary, current)
         widget.update(line)
         widget.set_entries(rail_entries)
         if chain.current and chain.current != self._killchain_phase:
@@ -6927,10 +7310,23 @@ class SamuraiApp(
         for index, (title, status) in enumerate(self._turn_todo):
             if status != "done":
                 candidates.append(NextAction("todo", f"turn:{index}", title))
+        intents = [
+            node
+            for node in self.graph.for_operation(operation_id)
+            if node.kind is NodeKind.INTENT
+        ]
+        for state in (NodeState.RUNNING, NodeState.OPEN):
+            intent = next((node for node in reversed(intents) if node.state is state), None)
+            if intent is not None:
+                title = str(intent.payload.get("next_test") or intent.text())
+                candidates.append(NextAction("intent", intent.id, title))
         if plan is not None:
             for task in plan.tasks:
-                if task.status in (TaskStatus.PENDING, TaskStatus.IN_PROGRESS):
-                    candidates.append(NextAction("todo", f"task:{task.id}", task.title))
+                if task.status not in (TaskStatus.PENDING, TaskStatus.IN_PROGRESS):
+                    continue
+                if self.operation.goal and task.title.strip() == self.operation.goal.strip():
+                    continue
+                candidates.append(NextAction("todo", f"task:{task.id}", task.title))
         return choose_next_action(candidates)
 
     def action_next_action(self) -> None:
@@ -6949,6 +7345,9 @@ class SamuraiApp(
             return
         if action.kind == "gate":
             self._open_phase_board(action.ref)
+            return
+        if action.kind == "intent":
+            self.action_inspect_full("node", action.ref)
             return
         if action.ref.startswith("task:"):
             self._show_task_board(action.ref.removeprefix("task:"))
@@ -6983,6 +7382,7 @@ class SamuraiApp(
         if not warm and self.operation is not None:
             self._chrome_cache.pop(self.operation.id, None)
         self._sync_thinking()
+        self._refresh_activity_bar()
         self._refresh_hint_bar()
         self._refresh_queue_bar()
         self._refresh_operations_strip()
@@ -7055,10 +7455,15 @@ class SamuraiApp(
                 context_text = f"ctx {ratio:.0%}"
             else:
                 filled = min(10, round(ratio * 10))
+                cells = [g("bar-full")] * filled + [g("bar-empty")] * (10 - filled)
+                if tick and self._motion_enabled and self._ctx_tokens:
+                    edge = min(filled, 9)
+                    cells[edge] = (
+                        "~" if ascii_enabled else "▒"
+                    ) if self._status_frame % 2 else cells[edge]
                 context_text = (
-                    g("bar-full") * filled
-                    + g("bar-empty") * (10 - filled)
-                    + f" {self._ctx_tokens // 1000}k/{limit // 1000}k"
+                    "".join(cells)
+                    + f" {format_tokens(self._ctx_tokens)}/{format_tokens(limit)}"
                 )
             segments.append(StatusSegment(Text(context_text, style=self.paint(token)), 10))
         elif self._ctx_tokens:
@@ -7144,6 +7549,7 @@ class SamuraiApp(
         if self._active_runtime is not None:
             self._present_pending_prompt(self._active_runtime)
         if self._turn_started is not None:
+            self._status_frame += 1
             self._render_status_bar(tick=True)
             self._refresh_operations_strip(lightweight=True)
             self._watch_stage_stall()
@@ -7151,6 +7557,7 @@ class SamuraiApp(
         progress = getattr(self._active_runtime, "_engine_progress", None)
         if progress is not None and str(getattr(progress.state, "value", "")) == "active":
             self._engine_spin_frame += 1
+            self._status_frame += 1
             self._render_status_bar(tick=True)
 
     def _watch_stage_stall(self) -> None:
@@ -7330,8 +7737,23 @@ class SamuraiApp(
                 f"{task.id} | {task.status.value} | {task.title}" for task in tasks
             )
             todo_item.display = True
+        running_intent = next(
+            (
+                node
+                for node in reversed(self.graph.for_operation(operation_id))
+                if node.kind is NodeKind.INTENT and node.state is NodeState.RUNNING
+            ),
+            None,
+        )
         current = next((task for task in tasks if task.status == TaskStatus.IN_PROGRESS), None)
-        if current is not None:
+        if running_intent is not None:
+            action = str(running_intent.payload.get("next_test") or running_intent.text())
+            tool = self._agent_now_tool(running_intent.task_id)
+            label = f"{tool} · {action}" if tool else action
+            task_item.update(Text(f"▸ {label[:90]}", style=self.paint("$warning")))
+            task_item.tooltip = f"{running_intent.id} | {running_intent.text()}"
+            task_item.display = True
+        elif current is not None:
             task_item.update(Text(f"▸ {current.title}", style=self.paint("$warning")))
             task_item.tooltip = f"{current.id} | risk={current.risk_class.value}"
             task_item.display = True

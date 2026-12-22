@@ -12,6 +12,8 @@ from pathlib import Path
 from samurai_ai.tui.theme import config_directory
 
 THEME_KEY = "theme"
+DENSITY_KEY = "density"
+MOTION_KEY = "motion"
 
 
 class PreferenceError(ValueError):
@@ -46,7 +48,30 @@ def load_theme() -> str | None:
     return value if isinstance(value, str) and value else None
 
 
-def save_theme(name: str) -> None:
+def _save_value(key: str, value: object) -> None:
     data = _read(preferences_path())
-    data[THEME_KEY] = name
+    data[key] = value
     _write(preferences_path(), data)
+
+
+def save_theme(name: str) -> None:
+    _save_value(THEME_KEY, name)
+
+
+def load_density() -> str:
+    value = _read(preferences_path()).get(DENSITY_KEY)
+    return value if value in {"compact", "comfortable"} else "compact"
+
+
+def save_density(value: str) -> None:
+    data = _read(preferences_path())
+    data[DENSITY_KEY] = value if value in {"compact", "comfortable"} else "compact"
+    _write(preferences_path(), data)
+
+
+def load_motion() -> bool:
+    return _read(preferences_path()).get(MOTION_KEY) is not False
+
+
+def save_motion(enabled: bool) -> None:
+    _save_value(MOTION_KEY, enabled)

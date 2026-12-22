@@ -14,6 +14,51 @@ TUI показывает ход управляемой операции и ос�
 риску и продолжению работы. Журнал, доски и модальные экраны — представления
 доменных сервисов; политика и исполнение остаются вне интерфейса.
 
+Верхняя навигация использует прямые вкладки без More/overflow picker; Tabs сам
+обрабатывает горизонтальный overflow. Bounty показывается только в bug-bounty и
+содержит assets/findings без повторения Scope; правая колонка имеет вертикальный
+scroll и keyboard focus; на средней ширине Рой/Цели/Loot сворачиваются до badges,
+а клик открывает полный список. Alt+D переключает compact/comfortable density,
+Alt+M — reduced motion; обе настройки сохраняются в `preferences.json`. План
+содержит таблицу PlanTask с progress
+bar, статусами, зависимостями, риском и недостающими артефактами, затем gates и
+только unresolved Coverage checks. Отдельной дублирующей Coverage вкладки нет.
+ATT&CK доступен для Red Team или при существующих AttackStep и имеет собственный
+view с technique/status/detection, зависимостями, ожидаемой телеметрией и
+критериями обнаружения. Hypotheses — компактная таблица state/title/evidence/age;
+клик по строке открывает node inspector с next_test, stop_condition и facts.
+Alt+N листает bounded страницы гипотез; comfortable добавляет next_test под строкой.
+Колонки state/title/evidence/age используют terminal-cell width, evidence и age
+выравниваются вправо и сохраняют позицию при кириллице/длинных названиях.
+Общие `status_mark`/`progress_bar` задают одинаковую семантику цветов для Plan,
+Hypotheses, Coverage и Роя.
+
+Основной `#thinking` spinner отображает и chat turn, и активный ExplorationEngine
+(`PlanningState.ACTIVE`), а не только spinner в status bar. Во время engine drive
+UI каждые 250ms читает bounded `events_since` cursor с SQL allowlist activity event
+types (без JSON decode остальной истории) и складывает новые agent/step, model и
+tool события в один collapsible process block; worker threads в Journal не пишут.
+Toolbar фильтрует этот поток по All/Tools/Model/Facts/Errors (клик или Alt+F) и
+показывает sparkline только по реальным terminal tool outcomes. Скрытый runtime
+накапливает не более 120 записей без render видимого toolbar; activation делает
+один replay. Context gauge получает `prompt_tokens + completion_tokens` из
+`model.call` автономного engine, показывает точное текущее значение (`33.8k`, не
+округлённый `0k`) и игнорирует summary/title calls; на активном ходе leading edge
+gauge пульсирует каждую секунду, reduced motion отключает пульс. Spinner показывает
+текущее действие с theme-aware анимацией. Time extensions/cancel requests видны в
+Journal, а inspector intent показывает hard/review/idle budgets и extensions.
+Рой показывает текущий tool или intent/последний наблюдаемый step, а ID
+остаются в tooltip и detail view. «Далее» выбирает running/open intent и его
+next_test вместо PlanTask, дублирующего цель; клик открывает node inspector.
+
+Scope дополняет правила structured open services из ObservationKind.SERVICE:
+host/port/protocol/service/product/version, scope-filtered и deduplicated по
+host/port с latest observation. Компактная группа показывает до 3 портов и до 5
+хостов; overflow открывает Inspector с полным списком и provenance. Constraints —
+динамическая вкладка только при существующих `ConstraintService` rows. Deny и
+Allow группируются и подсвечиваются; `/constraint deny|allow|rm` создаёт/снимает
+и сразу обновляет view. Inspector read-only; исполнение остаётся под общей policy.
+
 ## Surface coverage
 
 Coverage board и HUD читают CoverageService snapshot, когда у операции есть

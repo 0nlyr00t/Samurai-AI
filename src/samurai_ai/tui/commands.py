@@ -178,6 +178,9 @@ COMMANDS: tuple[CommandSpec, ...] = (
     _spec("/settings", GROUP_VIEW, "_show_settings"),
     _spec("/mouse", GROUP_VIEW, "_toggle_mouse"),
     _spec("/ascii", GROUP_VIEW, "_toggle_ascii"),
+    _spec("/density", GROUP_VIEW, "_cmd_density"),
+    _spec("/motion", GROUP_VIEW, "_cmd_motion"),
+    _spec("/filter", GROUP_VIEW, "_cmd_activity_filter"),
     _spec("/autocopy", GROUP_VIEW, "_toggle_copy_on_select"),
     _spec("/trust", GROUP_VIEW, "_prompt_trust"),
     # takes an optional word ("code") but must not open a prompt for it

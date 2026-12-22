@@ -108,7 +108,7 @@ def domain_snapshot(app: Any) -> CoverageSnapshot | None:
     if not surfaces.nodes(operation.id):
         return None
     return CoverageService(
-        app.service, app.kernel, surfaces, app.graph
+        app.service, app.kernel, surfaces, app.graph.graph
     ).snapshot(operation.id)
 
 

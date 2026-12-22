@@ -154,7 +154,13 @@ def _decode_master_text(text: str, available_capabilities: tuple[str, ...]) -> M
     decoder = json.JSONDecoder()
     decisions: list[MasterDecision] = []
     validation_error: Exception | None = None
-    decision_keys = {"intents", "wait", "close_hypotheses", "reopen_hypotheses"}
+    decision_keys = {
+        "intents",
+        "time_actions",
+        "wait",
+        "close_hypotheses",
+        "reopen_hypotheses",
+    }
     for index, char in enumerate(text):
         if char != "{":
             continue
@@ -201,6 +207,7 @@ def _complete_decision_fields(text: str, start: int) -> dict[str, object]:
     first_key = re.match(r'\s*"([^"]+)"\s*:', text[start + 1 :])
     if first_key is None or first_key.group(1) not in {
         "intents",
+        "time_actions",
         "wait",
         "close_hypotheses",
         "reopen_hypotheses",
@@ -208,7 +215,7 @@ def _complete_decision_fields(text: str, start: int) -> dict[str, object]:
         return {}
     decoder = json.JSONDecoder()
     fields: dict[str, object] = {}
-    for key in ("intents", "wait", "close_hypotheses", "reopen_hypotheses"):
+    for key in ("intents", "time_actions", "wait", "close_hypotheses", "reopen_hypotheses"):
         match = re.search(rf'"{key}"\s*:\s*', text[start:])
         if match is None:
             continue
@@ -231,7 +238,13 @@ def _repair_decision_value(
         )
     if not isinstance(value, dict):
         return None
-    if not {"intents", "wait", "close_hypotheses", "reopen_hypotheses"} & value.keys():
+    if not {
+        "intents",
+        "time_actions",
+        "wait",
+        "close_hypotheses",
+        "reopen_hypotheses",
+    } & value.keys():
         if "title" in value and "next_test" in value:
             return _repair_decision_dict(
                 {"intents": [value]}, available_capabilities
@@ -287,6 +300,7 @@ def _repair_decision_dict(
     repaired_value = {**value, "intents": repaired}
     if repaired_value.get("wait") is not None and (
         repaired
+        or repaired_value.get("time_actions")
         or repaired_value.get("close_hypotheses")
         or repaired_value.get("reopen_hypotheses")
     ):
@@ -343,7 +357,11 @@ tools and cannot execute work. Set read_only=true only when every planned call
 uses a tool explicitly marked read-only; shell.exec is not read-only, so use
 read_only=false whenever shell commands or scripts are needed. The snapshot's
 intents are already queued or running: do not propose another intent with the
- same title, and use wait when no genuinely new direction remains. Preserve
+ same title, and use wait when no genuinely new direction remains. The optional
+ time_assessments identify review/idle/expired running intents. Use time_actions
+ extend/replan/expire only for those listed intents. Extend only with new progress
+ and evidence_ids; never exceed max_extensions or the operation hard deadline.
+ Replan/expire requests a bounded intent stop, never process control. Preserve
  scope, budgets, and operator constraints. For required_capabilities use only
  names listed in snapshot.available_capabilities; omit unknown names.
  """

@@ -22,12 +22,14 @@ from samurai_ai.domain.exploration import (
 from samurai_ai.domain.goal import MAX_OBJECTIVE, Goal
 from samurai_ai.domain.graph import MAX_OPEN_INTENTS, GraphNode, NodeKind, NodeState
 from samurai_ai.domain.operations import OperationStatus
+from samurai_ai.domain.time_governance import IntentTimeAssessment
 from samurai_ai.services.completion import CompletionPolicy
 from samurai_ai.services.coverage import CoverageService
 from samurai_ai.services.ctf import CtfService
 from samurai_ai.services.goals import GoalService
 from samurai_ai.services.graph import GraphService
 from samurai_ai.services.operations import OperationService
+from samurai_ai.services.time_governor import TimeGovernor
 
 MAX_CONTEXT_ITEMS = 32
 MAX_COVERAGE_DRAFTS = 16
@@ -189,6 +191,9 @@ class PlanningSnapshot(StrictModel):
     ] = ()
     coverage_gap_ids: ReferenceIds = ()
     prerequisite_ids: ReferenceIds = ()
+    time_assessments: Annotated[
+        tuple[IntentTimeAssessment, ...], Field(max_length=MAX_CONTEXT_ITEMS)
+    ] = ()
     available_capabilities: tuple[ShortText, ...] = ()
     max_observation_id: BoundedId | None = None
     max_fact_id: BoundedId | None = None
@@ -269,6 +274,12 @@ class PlanningContextService:
                 and self._legacy_prerequisites_met(node, by_id)
             )
         running_ids = tuple(node.id for node in intents if node.state is NodeState.RUNNING)
+        events = self.operations.events(operation_id) if running_ids else []
+        time_assessments = tuple(
+            TimeGovernor.assess_intent(node, events, moment)
+            for node in intents
+            if node.state is NodeState.RUNNING
+        )
         coverage_snapshot = self.coverage.snapshot(operation_id)
         drafts = self.coverage.drafts(operation_id, snapshot=coverage_snapshot)
         open_by_task: dict[str, int] = {}
@@ -417,6 +428,7 @@ class PlanningContextService:
             ),
             coverage_gap_ids=coverage_snapshot.unresolved_ids[:64],
             prerequisite_ids=prerequisite_ids,
+            time_assessments=time_assessments,
             max_observation_id=latest_observation,
             max_fact_id=facts[-1].id if facts else None,
             max_finding_id=findings[-1].id if findings else None,

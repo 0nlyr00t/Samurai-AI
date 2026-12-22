@@ -19,6 +19,7 @@ from samurai_ai.domain.graph import NodeKind, NodeState
 from samurai_ai.domain.kernel import Finding, FindingStatus
 from samurai_ai.domain.scheduling import RankedAction, legacy_hypothesis_score
 from samurai_ai.tui.journal import entity_span
+from samurai_ai.tui.presentation import fit_cell, progress_bar, status_mark
 from samurai_ai.tui.todo import ordered_todo
 
 if TYPE_CHECKING:
@@ -61,14 +62,12 @@ def tally(tasks: list[PlanTask]) -> dict[str, tuple[int, int]]:
     return counted
 
 
+def bar(done: int, total: int, width: int = 12) -> str:
+    return progress_bar(done, total, width)
+
+
 def percent(done: int, total: int) -> int:
     return 100 if not total else round(done * 100 / total)
-
-
-def bar(done: int, total: int, width: int = 12) -> str:
-    """A text progress bar; full when there is nothing to do."""
-    filled = width if not total else round(done * width / total)
-    return "█" * filled + "░" * (width - filled)
 
 
 def ranked(findings: list[Finding]) -> list[Finding]:
@@ -108,6 +107,9 @@ def hypothesis_score(title: str, facts: list[str]) -> float:
 
 class HuntController:
     """Rendering for the hunt tab; mixed into the app."""
+
+    app: Any
+    _hypothesis_page: int
 
     if TYPE_CHECKING:
         operation: Any
@@ -185,11 +187,15 @@ class HuntController:
             Text(self.translator.t("hunt.title-hypotheses"), style=self.paint("bold $accent"))
         )
         rows = self._hypothesis_rows()
+        if rows:
+            lines.append(self._hypothesis_header())
         for row in rows:
             line = Text()
-            for part in row:
+            for part in row[:4]:
                 line.append_text(part)
             lines.append(line)
+            if len(row) > 4:
+                lines.append(row[4])
         if not rows:
             lines.append(
                 Text(self.translator.t("hunt.no-hypotheses"), style=self.paint("dim text-faint"))
@@ -197,28 +203,27 @@ class HuntController:
         lines.append(Text())
         lines.append(
             Text(
-                self.translator.t("hunt.hint", shortcut="Ctrl-T"),
+                self.translator.t("hunt.details-hint"),
                 style=self.paint("dim text-faint"),
             )
         )
         return lines
 
-    _HYPOTHESIS_ORDER = ("running", "open", "paused", "blocked", "done", "exhausted")
-    _HYPOTHESIS_MARKS = {
-        "running": "▶",
-        "open": "○",
-        "paused": "⏸",
-        "blocked": "⛔",
-        "done": "✓",
-        "exhausted": "✗",
-    }
+    def _hypothesis_header(self) -> Text:
+        return Text.assemble(
+            (fit_cell(self.translator.t("hunt.column.state"), 12), self.paint("bold $accent")),
+            (fit_cell(self.translator.t("hunt.column.title"), 56), self.paint("bold $accent")),
+            (
+                fit_cell(self.translator.t("hunt.column.evidence"), 8, align="right"),
+                self.paint("bold $accent-alt"),
+            ),
+            (
+                fit_cell(self.translator.t("hunt.column.age"), 6, align="right"),
+                self.paint("bold $text-dim"),
+            ),
+        )
 
-    #: what a hypothesis's evidence says about it, worst case first
-    _QUALITY = (
-        ("refuted", "hunt.quality.refuted", "danger"),
-        ("doubtful", "hunt.quality.doubtful", "risk-mid"),
-        ("supported", "hunt.quality.supported", "success"),
-    )
+    _HYPOTHESIS_ORDER = ("running", "open", "paused", "blocked", "done", "exhausted")
 
     def _hypothesis_rows(self) -> list[list[Text]]:
         """Live hypotheses first, each with its evidence, next test and age.
@@ -259,82 +264,45 @@ class HuntController:
             )
         )
         rows: list[list[Text]] = []
-        for node in intents[:12]:
+        application = getattr(self, "app", None)
+        comfortable = getattr(application, "_density", "compact") == "comfortable"
+        page_size = 6 if comfortable else 12
+        pages = max(1, (len(intents) + page_size - 1) // page_size)
+        page = getattr(self, "_hypothesis_page", 0) % pages
+        self._hypothesis_page = page
+        start = page * page_size
+        for node in intents[start : start + page_size]:
             rows.append(self._hypothesis_line(node, facts, by_intent.get(node.id)))
         return rows
 
     def _hypothesis_line(
         self, node: Any, facts: list[Any], ranked: RankedAction | None = None
     ) -> list[Text]:
-        """One hypothesis: mark, title, evidence counts, plan and age."""
+        """A compact row; the node inspector holds the full test and evidence."""
         support, refute = self._evidence_for(node, facts)
-        mark = self._HYPOTHESIS_MARKS.get(node.state.value, "?")
-        live = node.state.value in ("running", "open")
-        quality = self._quality(support, refute) if live else None
-        line = [
-            Text(f"{mark} ", style=self.paint("$text")),
-            Text(node.text(), style=self.paint("$text")),
-        ]
-        if quality is not None:
-            line.append(Text(f"  {self.translator.t(quality[1])}", style=self.paint(quality[2])))
-        if ranked is not None:
-            score = ranked.score
-            line.append(
-                Text(
-                    f"  EV {score.total:+.2f} "
-                    f"(impact={score.impact:.2f} info={score.information_gain:.2f} "
-                    f"cost={score.model_cost + score.tool_cost + score.time_cost:.2f} "
-                    f"risk={score.risk:.2f} repeat={score.repetition_penalty:.2f} "
-                    f"stale={score.staleness_penalty:.2f})",
-                    style=self.paint("dim text-dim"),
-                )
-            )
-        if support or refute:
-            line.append(Text(f"  +{support}/−{refute}", style=self.paint("dim text-dim")))
-            for fact in self._evidence_links(node, facts)[:3]:
-                line.append(Text(" "))
-                line.append(
-                    entity_span(fact[0][:6], "node", fact[1], base_style=self.paint("dim text-dim"))
-                )
-        next_test = str(node.payload.get("next_test") or "")
-        if next_test:
-            line.append(Text(f"  → {next_test}", style=self.paint("dim text-dim")))
-        stop = str(node.payload.get("stop_condition") or "")
-        if stop:
-            line.append(Text(f"  ⊘ {stop}", style=self.paint("dim text-faint")))
-        age = _age_of(node)
-        if age:
-            stalled = live and node.state.value == "running" and not support and not refute
-            line.append(
-                Text(
-                    f"  {self.translator.t('hunt.stalled' if stalled else 'hunt.age', age=age)}",
-                    style=self.paint("warning" if stalled else "dim text-faint"),
-                )
-            )
-        outcome = str(
-            node.payload.get("outcome") or node.blocked_reason or node.payload.get("reason") or ""
+        mark, token = status_mark(node.state.value)
+        evidence = f"+{support}/−{refute}" if support or refute else "—"
+        evidence_token = (
+            "success" if support > refute else "danger" if refute else "dim text-dim"
         )
-        if outcome and not live:
-            line.append(Text(f"  — {outcome}", style=self.paint("dim text-dim")))
-        return line
-
-    def _evidence_links(self, node: Any, facts: list[Any]) -> list[tuple[str, str]]:
-        """(label, node id) of the facts behind the hypothesis, for the jump."""
-        yielded = {item.id for item in self.graph.facts_of(node.id)}
-        links: list[tuple[str, str]] = []
-        for fact in facts:
-            if fact.id in yielded:
-                links.append((fact.text()[:24], fact.id))
-        return links
-
-    def _quality(self, support: int, refute: int) -> tuple[str, str, str]:
-        if not support and not refute:
-            return ("doubtful", "hunt.quality.untested", "dim text-dim")
-        if refute > support:
-            return self._QUALITY[0]
-        if support > refute:
-            return self._QUALITY[2]
-        return self._QUALITY[1]
+        row = [
+            Text(
+                fit_cell(f"{mark} {node.state.value}", 12),
+                style=self.paint("$" + token),
+            ),
+            entity_span(
+                fit_cell(node.text(), 56), "node", node.id, base_style=self.paint("$text")
+            ),
+            Text(fit_cell(evidence, 8, align="right"), style=self.paint(evidence_token)),
+            Text(
+                fit_cell(_age_of(node) or "—", 6, align="right"),
+                style=self.paint("dim text-dim"),
+            ),
+        ]
+        if getattr(getattr(self, "app", None), "_density", "compact") == "comfortable":
+            next_test = str(node.payload.get("next_test") or "—")
+            row.append(Text(f"    {next_test[:100]}", style=self.paint("dim text-dim")))
+        return row
 
     def _evidence_for(self, node: Any, facts: list[Any]) -> tuple[int, int]:
         """Confirmed facts the hypothesis produced, split by polarity."""

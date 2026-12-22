@@ -11,7 +11,7 @@ class NextAction:
     title: str
 
 
-_PRIORITY = ("approval", "blocker", "validation", "gate", "todo")
+_PRIORITY = ("approval", "blocker", "validation", "gate", "intent", "todo")
 
 
 def choose_next_action(candidates: Iterable[NextAction]) -> NextAction | None:

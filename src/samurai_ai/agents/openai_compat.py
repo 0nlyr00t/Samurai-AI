@@ -249,7 +249,7 @@ class OpenAICompatProvider:
         payload = build_completion_payload(model_name, request)
         started = time.monotonic()
         response = await asyncio.to_thread(
-            self._post_json, "/chat/completions", payload
+            self._post_json, "/chat/completions", payload, request.timeout_seconds
         )
         latency_ms = int((time.monotonic() - started) * 1000)
         return parse_completion(request.model_id, self.provider.id, response, latency_ms)
@@ -279,7 +279,13 @@ class OpenAICompatProvider:
         try:
             meta: dict[str, str] = {}
             text_parts, reasoning_parts, tool_map, usage = await asyncio.to_thread(
-                self._read_stream, payload, emit, should_stop, on_tool_delta, meta
+                self._read_stream,
+                payload,
+                emit,
+                should_stop,
+                on_tool_delta,
+                meta,
+                request.timeout_seconds,
             )
         except ProviderStreamError as exc:
             # an error status before the first byte: classify it like any other
@@ -330,6 +336,7 @@ class OpenAICompatProvider:
         should_stop: Callable[[], bool] | None = None,
         on_tool_delta: Callable[[ToolCallDelta], None] | None = None,
         meta: dict[str, str] | None = None,
+        timeout_seconds: float | None = None,
     ) -> tuple[list[str], list[str], dict[int, dict[str, Any]], Usage]:
         """Drain the SSE stream into text parts, reasoning and tool calls.
 
@@ -346,7 +353,7 @@ class OpenAICompatProvider:
             f"{self.provider.base_url}/chat/completions",
             body=json.dumps(payload).encode("utf-8"),
             headers=self._headers(),
-            timeout=self.timeout,
+            timeout=timeout_seconds or self.timeout,
         ):
             line = raw.decode("utf-8", errors="replace").strip()
             if not line.startswith("data:"):
@@ -445,14 +452,16 @@ class OpenAICompatProvider:
             response.status, response.body, getattr(response, "retry_after", "")
         )
 
-    def _post_json(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+    def _post_json(
+        self, path: str, payload: dict[str, Any], timeout_seconds: float | None = None
+    ) -> dict[str, Any]:
         try:
             response = self.broker.fetch(
                 f"{self.provider.base_url}{path}",
                 method="POST",
                 body=json.dumps(payload).encode("utf-8"),
                 headers=self._headers(),
-                timeout=self.timeout,
+                timeout=timeout_seconds or self.timeout,
                 max_bytes=8 << 20,
             )
         except ToolExecutionError as exc:

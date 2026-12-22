@@ -203,6 +203,7 @@ class SwarmService:
         consumed_steps = 0
         swarm_ids: list[str] = []
         empty_signature: tuple[object, ...] | None = None
+        next_time_check = 0.0
 
         def result(state: PlanningState, reason: str = "") -> EngineDriveResult:
             return EngineDriveResult(
@@ -244,6 +245,15 @@ class SwarmService:
             ):
                 return result(PlanningState.COMPLETED)
             recovery_due = running_count > 0 and _engine_recovery_due(engine, operation_id)
+            if (
+                running_count > 0
+                and not recovery_due
+                and time.monotonic() >= next_time_check
+            ):
+                next_time_check = time.monotonic() + 5.0
+                if _engine_time_review_due(engine, operation_id):
+                    engine.wake(operation_id, WakeReason.TIME_REVIEW)
+                    continue
             next_wake = progress.next_wake_at if progress is not None else None
             if (
                 progress is not None
@@ -1201,6 +1211,30 @@ def _engine_recovery_due(engine: ExplorationEngine, operation_id: str) -> bool:
             continue
         expires = node.payload.get("lease_expires_at")
         if isinstance(expires, str) and expires and datetime.fromisoformat(expires) <= now:
+            return True
+    return False
+
+
+def _engine_time_review_due(engine: ExplorationEngine, operation_id: str) -> bool:
+    """Due review/idle/expiry wakes planning without dispatching a duplicate."""
+    try:
+        snapshot = engine.context.load(
+            operation_id,
+            available_capabilities=engine.available_capabilities,
+            busy_resources=engine.busy_resources,
+        )
+    except Exception:  # noqa: BLE001 - the normal engine failure path owns the error
+        return False
+    by_id = {
+        node.id: node
+        for node in engine.graph.for_operation(operation_id)
+        if node.kind is NodeKind.INTENT
+    }
+    for item in snapshot.time_assessments:
+        node = by_id.get(item.intent_id)
+        if node is not None and node.payload.get("cancel_requested"):
+            continue
+        if item.assessment.state.value != "active":
             return True
     return False
 

@@ -471,6 +471,7 @@ class WebSessionService:
                     "status": response.status,
                     "request_body": response.request_body.decode("utf-8", errors="replace"),
                     "response_body": response.body.decode("utf-8", errors="replace"),
+                    "content_type": dict(response.headers).get("Content-Type", ""),
                 }
             )
 
@@ -487,7 +488,10 @@ class WebSessionService:
                 method=method,
                 body=body,
                 headers=headers,
-                timeout=self.request_timeout_seconds,
+                timeout=min(
+                    self.request_timeout_seconds,
+                    float(params.get("_timeout_seconds") or self.request_timeout_seconds),
+                ),
                 max_bytes=262144,
                 max_redirects=max_redirects,
                 on_response=on_response,
