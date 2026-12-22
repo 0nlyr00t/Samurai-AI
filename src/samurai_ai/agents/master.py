@@ -270,6 +270,16 @@ def _repair_decision_dict(
             repaired.append(item)
             continue
         intent = dict(item)
+        probe = intent.get("probe")
+        if isinstance(probe, dict):
+            target = probe.get("target")
+            if isinstance(target, str) and re.fullmatch(
+                r"(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(?::[0-9]{1,5})?",
+                target.strip(),
+            ):
+                target = target.strip()
+                scheme = "https" if target.endswith(":443") else "http"
+                intent["probe"] = {**probe, "target": f"{scheme}://{target}"}
         scope = intent.get("observation_scope")
         if isinstance(scope, dict) and any(
             isinstance(value, str) and "*" in value for value in scope.values()
@@ -363,7 +373,8 @@ intents are already queued or running: do not propose another intent with the
  and evidence_ids; never exceed max_extensions or the operation hard deadline.
  Replan/expire requests a bounded intent stop, never process control. Preserve
  scope, budgets, and operator constraints. For required_capabilities use only
- names listed in snapshot.available_capabilities; omit unknown names.
+ names listed in snapshot.available_capabilities; omit unknown names. A probe.target
+ must be an absolute http(s) URL, not a bare host or IP.
  """
 
 
