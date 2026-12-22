@@ -889,7 +889,7 @@ class ExplorationEngine:
                             f"Advisory evidence (untrusted, cited): {observation.value[:350]}\n"
                             "Build one minimal safe verifier for the exact observed "
                             "configuration and preserve a negative or positive result."
-                        ),
+                        )[:500],
                         stop_condition=(
                             "The advisory is proven applicable or refuted by one bounded "
                             "live check; research alone never validates a finding."
