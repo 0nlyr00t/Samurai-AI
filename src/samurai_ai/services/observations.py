@@ -100,7 +100,7 @@ class ObservationService:
         if not drafts and run.tool_id in {"shell.exec", "process.exec"}:
             selected = (
                 *selected,
-                *_technology_observations(f"{result.stdout}\n{result.stderr}", run),
+                *technology_observations(f"{result.stdout}\n{result.stderr}", run),
             )
             if extracted:
                 selected = (
@@ -319,7 +319,7 @@ _EXTENSIONS = frozenset(
 )
 
 
-def _technology_observations(text: str, run: object) -> tuple[ObservationDraft, ...]:
+def technology_observations(text: str, run: object) -> tuple[ObservationDraft, ...]:
     """Promote explicit server/banner versions into observation-driven research."""
     found: dict[tuple[str, str], None] = {}
     for product, version in (*_SERVER_RE.findall(text), *_SSH_RE.findall(text)):

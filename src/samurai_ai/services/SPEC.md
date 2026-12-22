@@ -440,7 +440,10 @@ adapter metadata не выводится из свободного stderr. Rejec
 `ResearcherService` — post-commit Observation listener для service/product/
 version/technology. Для generic `shell.exec`/`process.exec` явные `Server`,
 `X-Powered-By` и SSH protocol banners тоже становятся VERSION observations,
-поэтому shell-обход dedicated adapter не отключает research queue. Он создаёт
+поэтому shell-обход dedicated adapter не отключает research queue. При первом
+planning round после restart один backfill покрывает уже сохранённые generic
+observations; pending request превращается ровно в один read-only intent, чей
+next_test содержит точный request_id и NVD source. Он создаёт
 UNIQUE(operation,fingerprint) queue entries с
 per-operation budget и не выполняет сеть/model work в listener. Exact version
 сохраняет adapter confidence, product/banner-only понижен до 0.4. Queue и

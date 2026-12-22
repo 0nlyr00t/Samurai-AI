@@ -56,6 +56,7 @@ from samurai_ai.services.planning_context import (
     PlanningSnapshot,
     validate_snapshot_wait,
 )
+from samurai_ai.services.researcher import ResearcherService
 from samurai_ai.services.time_governor import TimeGovernor
 from samurai_ai.storage.observations import ObservationRepository
 from samurai_ai.storage.planning_progress import (
@@ -148,6 +149,10 @@ class ExplorationEngine:
         self.progress = progress
         self.research_requests = ResearchRepository(operations.repository.database)
         self.observations = ObservationRepository(operations.repository.database)
+        self.researcher = ResearcherService(
+            operations, self.research_requests, adapters={}
+        )
+        self._research_backfilled: set[str] = set()
         self.owner_id = owner_id.strip() or f"master_{uuid4().hex[:12]}"
         self.round_lease_seconds = round_lease_seconds
         self.available_capabilities = available_capabilities
@@ -773,6 +778,11 @@ class ExplorationEngine:
         capacity = MAX_DECISION_INTENTS - len(decision.intents)
         if capacity <= 0:
             return decision
+        if before.operation_id not in self._research_backfilled:
+            self.researcher.backfill(
+                self.observations.for_operation(before.operation_id)
+            )
+            self._research_backfilled.add(before.operation_id)
         requests = [
             item
             for item in self.research_requests.for_operation(before.operation_id)

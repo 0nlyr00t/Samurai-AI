@@ -27,6 +27,7 @@ from samurai_ai.domain.research import (
     cache_is_fresh,
 )
 from samurai_ai.execution.intel import IntelAdapter, default_intel_adapters
+from samurai_ai.services.observations import technology_observations
 from samurai_ai.services.operations import OperationService
 from samurai_ai.storage.research import ResearchRepository
 
@@ -105,6 +106,23 @@ class ResearcherService:
             warnings=(*product_warnings, *version_warnings),
         )
         return persisted
+
+    def backfill(self, observations: list[Observation]) -> None:
+        """Recover research leads already stored as generic shell output."""
+        for observation in observations:
+            if observation.kind is not ObservationKind.GENERIC:
+                continue
+            for draft in technology_observations(observation.value, observation):
+                self.on_observation(
+                    observation.model_copy(
+                        update={
+                            "kind": draft.kind,
+                            "value": draft.value,
+                            "confidence": draft.confidence,
+                            "parser_version": draft.parser_version,
+                        }
+                    )
+                )
 
     def lookup(
         self, operation_id: str, request_id: str, *, source: ResearchSource | None = None
