@@ -179,7 +179,32 @@ def _newest_cves(text: str) -> str:
         else "",
         reverse=True,
     )
-    return json.dumps(payload)
+    compact: list[dict[str, object]] = []
+    for item in vulnerabilities[:8]:
+        if not isinstance(item, dict) or not isinstance(item.get("cve"), dict):
+            continue
+        cve = item["cve"]
+        descriptions = [
+            {
+                "lang": str(description.get("lang") or ""),
+                "value": str(description.get("value") or "")[:1500],
+            }
+            for description in cve.get("descriptions") or []
+            if isinstance(description, dict)
+        ]
+        compact.append(
+            {
+                "cve": {
+                    "id": cve.get("id"),
+                    "published": cve.get("published"),
+                    "lastModified": cve.get("lastModified"),
+                    "descriptions": descriptions,
+                }
+            }
+        )
+    return json.dumps(
+        {"totalResults": payload.get("totalResults"), "vulnerabilities": compact}
+    )
 
 
 def _matching_kev(text: str, query: str) -> str:
