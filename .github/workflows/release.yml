@@ -42,7 +42,7 @@ jobs:
             kind: qemu-linux
             bin: samurai
             platform: linux/arm64
-          - os: macos-latest
+          - os: macos-15
             artifact: samurai-darwin-arm64
             kind: native-macos
             bin: samurai
