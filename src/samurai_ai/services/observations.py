@@ -97,15 +97,20 @@ class ObservationService:
                 raise ObservationError("raw artifact must be bound to the observed source run")
         selected = tuple(drafts) or (self._generic(result),)
         extracted = extract_entities(f"{result.stdout}\n{result.stderr}")
-        if extracted and not drafts and run.tool_id in {"shell.exec", "process.exec"}:
+        if not drafts and run.tool_id in {"shell.exec", "process.exec"}:
             selected = (
                 *selected,
-                ObservationDraft(
-                    kind=ObservationKind.GENERIC,
-                    value=_render_entities(extracted, run),
-                    parser_version=f"entities@{run.tool_version}",
-                ),
+                *_technology_observations(f"{result.stdout}\n{result.stderr}", run),
             )
+            if extracted:
+                selected = (
+                    *selected,
+                    ObservationDraft(
+                        kind=ObservationKind.GENERIC,
+                        value=_render_entities(extracted, run),
+                        parser_version=f"entities@{run.tool_version}",
+                    ),
+                )
         recorded: list[Observation] = []
         database = self.operations.repository.database
         with database.transaction():
@@ -270,6 +275,16 @@ class ObservationService:
 __all__ = ["ObservationError", "ObservationService"]
 
 
+_SERVER_RE = re.compile(
+    r"^\s*(?:Server|X-Powered-By)\s*:\s*"
+    r"([A-Za-z][A-Za-z0-9_.-]{0,99})(?:/([0-9][A-Za-z0-9._-]{0,99}))?",
+    re.IGNORECASE | re.MULTILINE,
+)
+_SSH_RE = re.compile(
+    r"^\s*SSH-(?:1\.99|2\.0)-([A-Za-z][A-Za-z0-9_.-]{0,99})_"
+    r"([0-9][A-Za-z0-9._-]{0,99})",
+    re.IGNORECASE | re.MULTILINE,
+)
 _URL_RE = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
 _HOST_RE = re.compile(
     r"\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}\b",
@@ -302,6 +317,22 @@ _EXTENSIONS = frozenset(
     "py so json txt html css js rs go c h md log sh elf exe bin pdf png "
     "xml yaml yml toml prf db".split()
 )
+
+
+def _technology_observations(text: str, run: object) -> tuple[ObservationDraft, ...]:
+    """Promote explicit server/banner versions into observation-driven research."""
+    found: dict[tuple[str, str], None] = {}
+    for product, version in (*_SERVER_RE.findall(text), *_SSH_RE.findall(text)):
+        found[(product, version)] = None
+    return tuple(
+        ObservationDraft(
+            kind=ObservationKind.VERSION,
+            value=f"technology={product}" + (f"/{version}" if version else ""),
+            confidence=1.0 if version else 0.4,
+            parser_version=f"banner@{getattr(run, 'tool_version', 1)}",
+        )
+        for product, version in list(found)[:8]
+    )
 
 
 def extract_entities(text: str) -> dict[str, tuple[str, ...]]:

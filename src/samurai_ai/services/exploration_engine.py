@@ -19,6 +19,7 @@ from samurai_ai.agents.master import (
 )
 from samurai_ai.domain.execution import ApprovalRequiredError, redact_failure_detail
 from samurai_ai.domain.exploration import (
+    MAX_DECISION_INTENTS,
     ExplorationMode,
     IntentDraft,
     MasterDecision,
@@ -41,6 +42,7 @@ from samurai_ai.domain.graph import (
 )
 from samurai_ai.domain.models import CapabilityError, ModelRoutingError
 from samurai_ai.domain.operations import OperationEvent
+from samurai_ai.domain.research import ResearchStatus
 from samurai_ai.domain.scheduling import HypothesisBudget
 from samurai_ai.domain.time_governance import (
     TimeActionKind,
@@ -55,10 +57,12 @@ from samurai_ai.services.planning_context import (
     validate_snapshot_wait,
 )
 from samurai_ai.services.time_governor import TimeGovernor
+from samurai_ai.storage.observations import ObservationRepository
 from samurai_ai.storage.planning_progress import (
     PlanningConflictError,
     PlanningProgressRepository,
 )
+from samurai_ai.storage.research import ResearchRepository
 
 MAX_PROVIDER_FAILURES = 3
 MAX_ROUND_ERRORS = 8
@@ -142,6 +146,8 @@ class ExplorationEngine:
         self.operations = operations
         self.graph = graph
         self.progress = progress
+        self.research_requests = ResearchRepository(operations.repository.database)
+        self.observations = ObservationRepository(operations.repository.database)
         self.owner_id = owner_id.strip() or f"master_{uuid4().hex[:12]}"
         self.round_lease_seconds = round_lease_seconds
         self.available_capabilities = available_capabilities
@@ -588,6 +594,7 @@ class ExplorationEngine:
         decision: MasterDecision,
         now: datetime,
     ) -> _Application:
+        decision = self._with_research_intents(before, decision)
         decision = self._bind_root_intents(before.operation_id, decision)
         if mode is ExplorationMode.SHADOW:
             return self._validate_shadow(before, decision, now)
@@ -759,6 +766,77 @@ class ExplorationEngine:
                 )
             )
 
+    def _with_research_intents(
+        self, before: PlanningSnapshot, decision: MasterDecision
+    ) -> MasterDecision:
+        """Turn pending observation research into one ID-bearing governed intent."""
+        capacity = MAX_DECISION_INTENTS - len(decision.intents)
+        if capacity <= 0:
+            return decision
+        requests = [
+            item
+            for item in self.research_requests.for_operation(before.operation_id)
+            if item.status is ResearchStatus.PENDING
+        ]
+        if not requests:
+            return decision
+        existing = "\n".join(
+            f"{item.next_test}\n{item.checkpoint}" for item in before.intents
+        )
+        additions: list[IntentDraft] = []
+        for request in requests:
+            if request.id in existing:
+                continue
+            observation = self.observations.get(
+                request.observation_id, operation_id=before.operation_id
+            )
+            if observation is None or not observation.task_id:
+                continue
+            origin_id = next(
+                (
+                    node.id
+                    for node in self.graph.for_task(
+                        observation.task_id, before.operation_id
+                    )
+                    if node.kind is NodeKind.ORIGIN
+                ),
+                None,
+            )
+            if origin_id is None:
+                continue
+            subject = " ".join(
+                part for part in (request.product, request.version) if part
+            )
+            additions.append(
+                IntentDraft(
+                    title=f"Research known and recent advisories for {subject}",
+                    task_id=observation.task_id,
+                    parent_fact_ids=(origin_id,),
+                    read_only=True,
+                    next_test=(
+                        "Call request_tool_run tool_id=research.lookup with "
+                        f'params={{"request_id": "{request.id}", "source": "cve"}}. '
+                        "Review every cited CVE/advisory for version applicability; "
+                        "use research.lookup source=ghsa or research.search for an "
+                        "explicit unanswered exploit question."
+                    ),
+                    stop_condition=(
+                        "The lookup result and applicable cited advisories are recorded; "
+                        "unrelated targets are not queried."
+                    ),
+                )
+            )
+            if len(additions) >= capacity:
+                break
+        if not additions:
+            return decision
+        return decision.model_copy(
+            update={
+                "intents": (*decision.intents, *additions),
+                "wait": None if additions else decision.wait,
+            }
+        )
+
     def _apply_engine(
         self,
         current: PlanningProgress,
@@ -770,16 +848,15 @@ class ExplorationEngine:
             raise PlanningConflictError("engine application needs a claimed round")
         database = self.operations.repository.database
         moment = self._fresh(now)
-        prepared, coverage_errors = _prepare_engine_intents(before, decision)
+        prepared, coverage_rejections = _prepare_engine_intents(before, decision)
         close_errors = _hypothesis_close_errors(before, decision)
         time_errors = self._time_action_errors(before, decision, now)
-        if coverage_errors or close_errors or time_errors:
+        if close_errors or time_errors:
             return _Application(
-                errors=tuple(
-                    (*coverage_errors, *close_errors, *time_errors)[:MAX_ROUND_ERRORS]
-                )
+                errors=tuple((*close_errors, *time_errors)[:MAX_ROUND_ERRORS])
             )
         prepared, rejected_intents = _dedupe_intent_drafts(before, prepared)
+        rejected_intents = [*coverage_rejections, *rejected_intents]
         try:
             with database.transaction():
                 live = self._load(before.operation_id, moment)
@@ -1319,12 +1396,15 @@ def _dedupe_intent_drafts(
 def _prepare_engine_intents(
     before: PlanningSnapshot, decision: MasterDecision
 ) -> tuple[list[IntentDraft], tuple[str, ...]]:
-    errors = _coverage_draft_errors(before, decision.intents)
-    if errors:
-        return [], errors
+    """Reject stale coverage cells individually; preserve unrelated valid work."""
     drafts = {item.coverage_id: item for item in before.coverage_drafts}
     prepared: list[IntentDraft] = []
+    rejected: list[str] = []
     for draft in decision.intents:
+        errors = _coverage_draft_errors(before, (draft,))
+        if errors:
+            rejected.extend(errors)
+            continue
         if draft.coverage_id:
             item = drafts[draft.coverage_id]
             draft = draft.model_copy(
@@ -1335,7 +1415,7 @@ def _prepare_engine_intents(
                 }
             )
         prepared.append(draft)
-    return prepared, ()
+    return prepared, tuple(rejected)
 
 
 def _utc(value: datetime) -> datetime:

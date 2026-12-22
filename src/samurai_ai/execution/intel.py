@@ -8,7 +8,12 @@ import urllib.parse
 from datetime import UTC, datetime
 from typing import Literal, Protocol
 
-from samurai_ai.domain.execution import ExternalOutcome, FailureClass, ToolExecutionError
+from samurai_ai.domain.execution import (
+    ExternalOutcome,
+    FailureClass,
+    ToolExecutionError,
+    ToolValidationError,
+)
 from samurai_ai.domain.research import (
     Citation,
     ResearchPolicy,
@@ -110,12 +115,8 @@ class _SourceTarget:
 def _source_target(source: ResearchSource, query: str) -> _SourceTarget:
     encoded = urllib.parse.urlencode({"q": query})
     if source is ResearchSource.OSV:
-        return _SourceTarget(
-            "api.osv.dev",
-            "https://api.osv.dev/v1/query",
-            method="POST",
-            body=json.dumps({"query": query}).encode(),
-            headers={"Content-Type": "application/json"},
+        raise ToolValidationError(
+            "OSV requires a typed package ecosystem or purl; banner lookup is not valid"
         )
     if source is ResearchSource.CVE:
         return _SourceTarget(

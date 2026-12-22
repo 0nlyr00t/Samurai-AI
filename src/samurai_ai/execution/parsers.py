@@ -635,7 +635,9 @@ def _research(record: dict[str, Any]) -> tuple[ObservationDraft, ...]:
     citation_ids = ",".join(
         _text(citation.get("id"), 100) for citation in citations[:8] if isinstance(citation, dict)
     )
-    if record.get("drafts") is not None or record.get("title"):
+    if record.get("drafts") is not None or (
+        record.get("title") and record.get("request_id")
+    ):
         title = _text(record.get("title"), 300)
         detail = _text(record.get("detail"), 1600)
         kind = _text(record.get("kind"), 30) or "context"
