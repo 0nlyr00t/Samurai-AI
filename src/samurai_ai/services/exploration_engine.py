@@ -842,7 +842,7 @@ class ExplorationEngine:
             return decision
         return decision.model_copy(
             update={
-                "intents": (*decision.intents, *additions),
+                "intents": (*additions, *decision.intents),
                 "wait": None if additions else decision.wait,
             }
         )
