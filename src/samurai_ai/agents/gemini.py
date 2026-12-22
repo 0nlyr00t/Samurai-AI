@@ -289,7 +289,10 @@ class GeminiProvider:
         payload = build_generate_content_payload(request)
         started = time.monotonic()
         response = await asyncio.to_thread(
-            self._post_json, f"/v1beta/models/{model_name}:generateContent", payload
+            self._post_json,
+            f"/v1beta/models/{model_name}:generateContent",
+            payload,
+            request.timeout_seconds,
         )
         latency_ms = int((time.monotonic() - started) * 1000)
         return parse_generate_content_response(
@@ -320,7 +323,7 @@ class GeminiProvider:
                     ":streamGenerateContent?alt=sse",
                     body=json.dumps(payload).encode("utf-8"),
                     headers=self._headers(),
-                    timeout=self.timeout,
+                    timeout=request.timeout_seconds or self.timeout,
                 ),
                 emit,
                 should_stop,
@@ -366,14 +369,16 @@ class GeminiProvider:
             response.status, response.body, getattr(response, "retry_after", "")
         )
 
-    def _post_json(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+    def _post_json(
+        self, path: str, payload: dict[str, Any], timeout_seconds: float | None = None
+    ) -> dict[str, Any]:
         try:
             response = self.broker.fetch(
                 f"{self.provider.base_url}{path}",
                 method="POST",
                 body=json.dumps(payload).encode("utf-8"),
                 headers=self._headers(),
-                timeout=self.timeout,
+                timeout=timeout_seconds or self.timeout,
                 max_bytes=8 << 20,
             )
         except ToolExecutionError as exc:

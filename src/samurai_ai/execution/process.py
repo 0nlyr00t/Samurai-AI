@@ -72,6 +72,7 @@ class _RunningProcess:
     stderr_chunks: list[bytes] = field(default_factory=list)
     truncated: bool = False
     last_output_at: float = field(default_factory=time.monotonic)
+    stall_seconds: float = DEFAULT_STALL_SECONDS
     stalled: bool = False
 
 
@@ -188,6 +189,7 @@ class ProcessManager:
         inherit_env: bool = True,
         keep_stdin_open: bool = False,
         cwd: str | Path | None = None,
+        stall_seconds: float | None = None,
     ) -> ManagedProcess:
         arguments = tuple(argv)
         self._validate_argv(arguments)
@@ -232,7 +234,11 @@ class ProcessManager:
             argv=arguments,
             started_at=time.monotonic(),
         )
-        self._running[handle.id] = _RunningProcess(handle=handle, process=process)
+        self._running[handle.id] = _RunningProcess(
+            handle=handle,
+            process=process,
+            stall_seconds=self.stall_seconds if stall_seconds is None else stall_seconds,
+        )
         return handle
 
     async def wait(self, handle_id: str, timeout_seconds: float | None = None) -> ProcessResult:
@@ -310,9 +316,15 @@ class ProcessManager:
         stdin_data: bytes | None = None,
         inherit_env: bool = True,
         cwd: str | Path | None = None,
+        stall_seconds: float | None = None,
     ) -> ProcessResult:
         handle = await self.start(
-            argv, env=env, stdin_data=stdin_data, inherit_env=inherit_env, cwd=cwd
+            argv,
+            env=env,
+            stdin_data=stdin_data,
+            inherit_env=inherit_env,
+            cwd=cwd,
+            stall_seconds=stall_seconds,
         )
         return await self.wait(handle.id, timeout_seconds=timeout_seconds)
 
@@ -395,11 +407,11 @@ class ProcessManager:
 
     async def _watch_stall(self, entry: _RunningProcess) -> None:
         """Kill a tool that has gone quiet for `stall_seconds`."""
-        if self.stall_seconds <= 0:
+        if entry.stall_seconds <= 0:
             return
         while True:
             await asyncio.sleep(_STALL_POLL_SECONDS)
-            if time.monotonic() - entry.last_output_at < self.stall_seconds:
+            if time.monotonic() - entry.last_output_at < entry.stall_seconds:
                 continue
             entry.stalled = True
             await self._terminate_group(entry.process)

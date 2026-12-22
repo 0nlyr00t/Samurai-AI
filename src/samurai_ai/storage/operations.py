@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+from collections.abc import Collection
 from datetime import UTC, datetime
 from typing import Any
 
@@ -400,20 +401,43 @@ class OperationRepository:
             ).fetchall()
         return [json.loads(row["payload"]) for row in rows]
 
+    def latest_event_id(self, operation_id: str) -> int:
+        with self.database.connect() as connection:
+            row = connection.execute(
+                "SELECT COALESCE(MAX(id), 0) AS id FROM operation_events WHERE operation_id = ?",
+                (operation_id,),
+            ).fetchone()
+        return int(row["id"])
+
     def events_since(
-        self, operation_id: str, after_id: int, limit: int
+        self,
+        operation_id: str,
+        after_id: int,
+        limit: int,
+        event_types: Collection[str] | None = None,
     ) -> list[tuple[int, str, dict[str, Any]]]:
-        """Forward page of the journal: the event feed's only buffer."""
+        """Forward page of the journal; filters run in SQLite before JSON decode."""
+        parameters: list[object] = [operation_id, after_id]
+        filter_sql = ""
+        if event_types is not None:
+            types = tuple(event_types)
+            if not types:
+                return []
+            placeholders = ",".join("?" for _ in types)
+            filter_sql = f"AND event_type IN ({placeholders})"
+            parameters.extend(types)
+        parameters.append(limit)
         with self.database.connect() as connection:
             rows = connection.execute(
-                """
+                f"""
                 SELECT id, event_type, payload
                 FROM operation_events
                 WHERE operation_id = ? AND id > ?
+                {filter_sql}
                 ORDER BY id
                 LIMIT ?
                 """,
-                (operation_id, after_id, limit),
+                parameters,
             ).fetchall()
         return [(row["id"], row["event_type"], json.loads(row["payload"])) for row in rows]
 

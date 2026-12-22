@@ -88,6 +88,11 @@ RUNTIME_STATE_NAMES = frozenset(
         "_engine_stop_event",
         "_engine_wake_event",
         "_domain_revision",
+        "_activity_cursor",
+        "_activity_filter",
+        "_activity_records",
+        "_activity_statuses",
+        "_hypothesis_page",
         "_engine_swarm_cache",
         "_engine_progress",
         "_steer_queue",
@@ -557,8 +562,7 @@ class OperationRuntime(ChatController, SessionController):
         if self._thinking_timer is not None:
             self._thinking_timer.stop()
             self._thinking_timer = None
-        if self.is_active:
-            self.query_one("#thinking", Static).display = False
+        self.app._sync_thinking()
 
     def _try_begin_main_turn(self) -> bool:
         if self.app._try_begin_main_turn(self):

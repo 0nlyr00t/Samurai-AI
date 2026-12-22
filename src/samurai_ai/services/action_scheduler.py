@@ -183,7 +183,7 @@ class ActionScheduler:
         coverage_state = getattr(coverage, "state", None)
         if coverage_state is not None and coverage_state.value not in {"pending", "covered"}:
             eligible = False
-            reasons.append(f"coverage={coverage_state.value.value}")
+            reasons.append(f"coverage={coverage_state.value}")
         if budget.exhausted:
             eligible = False
             reasons.extend(f"budget={reason}" for reason in budget.exhausted_reasons)

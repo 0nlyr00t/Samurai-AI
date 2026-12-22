@@ -32,9 +32,21 @@ from samurai_ai.domain.exploration import (
     intent_semantic_key_from_item,
     new_round_id,
  )
-from samurai_ai.domain.graph import MAX_OPEN_INTENTS, GraphError, GraphInvariantError
+from samurai_ai.domain.graph import (
+    MAX_OPEN_INTENTS,
+    GraphError,
+    GraphInvariantError,
+    GraphNode,
+    NodeKind,
+)
 from samurai_ai.domain.models import CapabilityError, ModelRoutingError
 from samurai_ai.domain.operations import OperationEvent
+from samurai_ai.domain.scheduling import HypothesisBudget
+from samurai_ai.domain.time_governance import (
+    TimeActionKind,
+    TimePolicy,
+    TimeState,
+)
 from samurai_ai.services.graph import GraphService
 from samurai_ai.services.operations import OperationService
 from samurai_ai.services.planning_context import (
@@ -42,6 +54,7 @@ from samurai_ai.services.planning_context import (
     PlanningSnapshot,
     validate_snapshot_wait,
 )
+from samurai_ai.services.time_governor import TimeGovernor
 from samurai_ai.storage.planning_progress import (
     PlanningConflictError,
     PlanningProgressRepository,
@@ -53,6 +66,7 @@ BoundedError = Annotated[str, StringConstraints(strip_whitespace=True, max_lengt
 
 
 class WakeReason(StrEnum):
+    TIME_REVIEW = "time_review"
     OBSERVATION = "observation"
     FACT = "fact"
     FINDING = "finding"
@@ -537,6 +551,35 @@ class ExplorationEngine:
             raise errors[0]
         return response
 
+    def _bind_root_intents(
+        self, operation_id: str, decision: MasterDecision
+    ) -> MasterDecision:
+        """An omitted parent means a root direction anchored at the task origin."""
+        if all(draft.parent_fact_ids for draft in decision.intents):
+            return decision
+        origins: dict[str, str | None] = {}
+        intents: list[IntentDraft] = []
+        for draft in decision.intents:
+            if draft.parent_fact_ids:
+                intents.append(draft)
+                continue
+            if draft.task_id not in origins:
+                origins[draft.task_id] = next(
+                    (
+                        node.id
+                        for node in self.graph.for_task(draft.task_id, operation_id)
+                        if node.kind is NodeKind.ORIGIN
+                    ),
+                    None,
+                )
+            origin_id = origins[draft.task_id]
+            intents.append(
+                draft
+                if origin_id is None
+                else draft.model_copy(update={"parent_fact_ids": (origin_id,)})
+            )
+        return decision.model_copy(update={"intents": tuple(intents)})
+
     def _apply(
         self,
         mode: ExplorationMode,
@@ -545,6 +588,7 @@ class ExplorationEngine:
         decision: MasterDecision,
         now: datetime,
     ) -> _Application:
+        decision = self._bind_root_intents(before.operation_id, decision)
         if mode is ExplorationMode.SHADOW:
             return self._validate_shadow(before, decision, now)
         return self._apply_engine(current, before, decision, now)
@@ -553,6 +597,7 @@ class ExplorationEngine:
         self, before: PlanningSnapshot, decision: MasterDecision, now: datetime
     ) -> _Application:
         errors: list[str] = list(_hypothesis_close_errors(before, decision))
+        errors.extend(self._time_action_errors(before, decision, now))
         by_id = {item.id: item for item in before.intents}
         facts = {item.id: item for item in before.facts}
         unique_intents, rejected_intents = _dedupe_intent_drafts(
@@ -622,6 +667,98 @@ class ExplorationEngine:
             rejected_intents=tuple(rejected_intents[:MAX_ROUND_ERRORS]),
         )
 
+    @staticmethod
+    def _time_policy(intent: GraphNode) -> TimePolicy:
+        budget = HypothesisBudget.from_payload(intent.payload)
+        return TimePolicy(
+            review_seconds=max(1, round(budget.review_seconds)),
+            idle_seconds=(
+                max(1, round(budget.idle_seconds))
+                if budget.idle_seconds is not None
+                else None
+            ),
+            max_extensions=budget.max_extensions,
+        )
+
+    def _time_action_errors(
+        self, before: PlanningSnapshot, decision: MasterDecision, now: datetime
+    ) -> tuple[str, ...]:
+        errors: list[str] = []
+        assessments = {item.intent_id: item.assessment for item in before.time_assessments}
+        confirmed_facts = {
+            item.id for item in before.facts if item.state == "confirmed"
+        }
+        events = self.operations.events(before.operation_id) if decision.time_actions else []
+        for action in decision.time_actions:
+            assessment = assessments.get(action.intent_id)
+            if assessment is None:
+                errors.append(f"unknown or inactive time action target: {action.intent_id}")
+                continue
+            if assessment.state is TimeState.ACTIVE:
+                errors.append(f"time action is not due: {action.intent_id}")
+                continue
+            if action.action is not TimeActionKind.EXTEND:
+                continue
+            if any(
+                evidence_id not in confirmed_facts for evidence_id in action.evidence_ids
+            ):
+                errors.append(f"unconfirmed extension evidence: {action.intent_id}")
+                continue
+            if assessment.state is TimeState.EXPIRED:
+                errors.append(f"hard-expired intent cannot extend: {action.intent_id}")
+                continue
+            intent = self.graph.get(action.intent_id)
+            try:
+                TimeGovernor.extend(
+                    self._time_policy(intent),
+                    TimeGovernor.signals_for(intent, events),
+                    now,
+                    action.reason,
+                    action.evidence_ids,
+                )
+            except ValueError as exc:
+                errors.append(f"invalid time extension {action.intent_id}: {exc}")
+        return tuple(errors[:MAX_ROUND_ERRORS])
+
+    def _apply_time_actions(
+        self, before: PlanningSnapshot, decision: MasterDecision, now: datetime
+    ) -> None:
+        events = self.operations.events(before.operation_id) if decision.time_actions else []
+        for action in decision.time_actions:
+            intent = self.graph.get(action.intent_id)
+            payload = dict(intent.payload)
+            if action.action is TimeActionKind.EXTEND:
+                signals = TimeGovernor.extend(
+                    self._time_policy(intent),
+                    TimeGovernor.signals_for(intent, events),
+                    now,
+                    action.reason,
+                    action.evidence_ids,
+                )
+                payload["time_extensions_used"] = signals.extensions_used
+                payload["time_review_started_at"] = now.isoformat()
+                event_type = "intent.time.extended"
+            else:
+                payload["cancel_requested"] = True
+                payload["cancel_requested_at"] = now.isoformat()
+                payload["cancel_reason"] = action.reason
+                payload["cancel_action"] = action.action.value
+                event_type = "intent.time.cancel-requested"
+            self.graph.graph.set_payload(intent.id, payload, now=now.isoformat())
+            self.operations.repository.append_event(
+                OperationEvent(
+                    operation_id=before.operation_id,
+                    event_type=event_type,
+                    payload={
+                        "intent_id": intent.id,
+                        "action": action.action.value,
+                        "reason": action.reason,
+                        "evidence_ids": list(action.evidence_ids),
+                    },
+                    created_at=now,
+                )
+            )
+
     def _apply_engine(
         self,
         current: PlanningProgress,
@@ -635,9 +772,12 @@ class ExplorationEngine:
         moment = self._fresh(now)
         prepared, coverage_errors = _prepare_engine_intents(before, decision)
         close_errors = _hypothesis_close_errors(before, decision)
-        if coverage_errors or close_errors:
+        time_errors = self._time_action_errors(before, decision, now)
+        if coverage_errors or close_errors or time_errors:
             return _Application(
-                errors=tuple((*coverage_errors, *close_errors)[:MAX_ROUND_ERRORS])
+                errors=tuple(
+                    (*coverage_errors, *close_errors, *time_errors)[:MAX_ROUND_ERRORS]
+                )
             )
         prepared, rejected_intents = _dedupe_intent_drafts(before, prepared)
         try:
@@ -653,6 +793,7 @@ class ExplorationEngine:
                 if live.fingerprint != before.fingerprint:
                     return _Application(fingerprint_changed=True)
                 closed_hypotheses = self._close_hypotheses(before, decision)
+                self._apply_time_actions(before, decision, moment)
                 created: list[str] = []
                 deferred: list[str] = []
                 open_counts: dict[str, int] = {}

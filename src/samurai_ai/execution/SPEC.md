@@ -45,6 +45,17 @@ scope до соответствующего request. Request/response каждо
 Open credentials и fill values требуют точный vault placeholder до resolution.
 DOM/text, links, forms, artifacts и reports redact-ят credentials/cookies.
 
+`web.differential` — sequential R3 adapter над тем же WebSessionService. По
+structured ProbeSpec он выполняет baseline/control/mutation, измеряет elapsed,
+сохраняет content_type и Observation; scope проверяется и центрально, и в adapter.
+Response является candidate signal, не finding.
+
+Per-intent `timeout_seconds`/`idle_seconds` передаются как internal execution
+limits: provider HTTP request timeout и streaming should_stop, process timeout и
+per-run stall watchdog, HTTP/WebSession request timeout. ProcessManager завершает
+process group; caller-only thread timeout не используется, потому что он оставил
+бы side effects работать после ошибки.
+
 RequestTemplate versioned/redacted; secret-bearing template требует новый explicit
 request вместо replay с потерянным секретом. Optional expected template_version
 отклоняет replay после замены template. Open сохраняет bounded identity_id для

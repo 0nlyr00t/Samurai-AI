@@ -18,6 +18,7 @@ import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 from xml.sax.saxutils import escape, quoteattr
@@ -581,6 +582,7 @@ class ChatController:
         def _actor(self) -> str: ...
         def _write_dim(self, text: str, *, process: bool = True) -> None: ...
         def _close_process_block(self) -> None: ...
+        def _record_activity(self, event_type: str, line: str) -> None: ...
         def refresh_hunt(self) -> None: ...
         def _write_user_message(self, text: str) -> None: ...
         def _write_ai_message(self, response: Any) -> None: ...
@@ -1683,6 +1685,18 @@ class ChatController:
             self._cache_share = hit
             self._write_dim(self.translator.t("chat.cache-hit", share=f"{hit:.0%}"), process=False)
 
+    def _count_engine_usage(self, payload: dict[str, Any]) -> None:
+        """The autonomous loop has no ChatResponse; consume its audited usage."""
+        route = payload.get("route") or {}
+        if isinstance(route, dict) and route.get("task_kind") == "summary":
+            return
+        prompt = int(payload.get("prompt_tokens") or 0)
+        completion = int(payload.get("completion_tokens") or 0)
+        self._count_usage(
+            SimpleNamespace(prompt_tokens=prompt, completion_tokens=completion, cache_hit=0.0)
+        )
+        self._run_tokens += prompt + completion
+
     def _note_stagnation(self) -> None:
         """Tell the model and the operator about a direction that stopped paying."""
         shape = self._progress.last_stuck
@@ -2762,14 +2776,33 @@ class ChatController:
         if self._thinking_timer is None:
             self._thinking_frame = 0
             self._thinking_tick()
-            self._thinking_timer = self.set_interval(0.12, self._thinking_tick)
+            if getattr(self.app, "_motion_enabled", True):
+                self._thinking_timer = self.set_interval(0.12, self._thinking_tick)
 
     def _thinking_tick(self) -> None:
-        """A turning glyph whose colour drifts: no words, no timer."""
+        """A turning glyph, the current action and a theme-colour drift."""
         widget = self.query_one("#thinking", Static)
+        activity = (
+            self._process_block[-1]
+            if self._process_block
+            else self._current_tool or self.translator.t("chat.working")
+        )
+        if not getattr(self.app, "_motion_enabled", True):
+            widget.update(
+                Text.assemble(
+                    ("◌ ", self.paint("bold $accent")),
+                    (activity[:96], self.paint("dim $text-dim")),
+                )
+            )
+            return
         frame = self._THINKING_FRAMES[self._thinking_frame % len(self._THINKING_FRAMES)]
         token = self._THINKING_RAMP[(self._thinking_frame // 3) % len(self._THINKING_RAMP)]
-        widget.update(Text(frame, style=self.paint(f"bold {token}")))
+        widget.update(
+            Text.assemble(
+                (frame + " ", self.paint(f"bold {token}")),
+                (activity[:96], self.paint("dim $text-dim")),
+            )
+        )
         self._thinking_frame += 1
 
     def _thinking_stop(self) -> None:
@@ -2872,7 +2905,13 @@ class ChatController:
         )
         try:
             answer = await self._request_chat_completion(
-                operation_id, fast, None, (), max_tokens=24, messages=messages
+                operation_id,
+                fast,
+                "low",
+                (),
+                max_tokens=96,
+                messages=messages,
+                silent=True,
             )
         except Exception:  # noqa: BLE001 - a tab name must never break a turn
             return
@@ -3189,6 +3228,8 @@ class ChatController:
         generation = getattr(self, "generation", 0)
         self._engine_stop_event = stop_event
         self._engine_wake_event = wake_event
+        self._activity_cursor = self.service.repository.latest_event_id(operation_id)
+        next_activity_poll = 0.0
         if self._stop_requested:
             stop_event.set()
 
@@ -3230,6 +3271,11 @@ class ChatController:
                 while not task.done():
                     await asyncio.wait({task}, timeout=0.05)
                     self._fold_engine_steers(operation_id)
+                    now = time.monotonic()
+                    if now >= next_activity_poll:
+                        self._drain_engine_activity(operation_id)
+                        next_activity_poll = now + 0.25
+                self._drain_engine_activity(operation_id)
                 result = await task
                 if not self._callback_current(operation_id, generation):
                     return TerminalReason.HALTED
@@ -3498,6 +3544,33 @@ class ChatController:
             ),
             on_progress=progress_changed,
         )
+
+    def _drain_engine_activity(self, operation_id: str) -> None:
+        """Project new domain events on the UI loop, never from worker threads."""
+        from samurai_ai.tui.activity import ACTIVITY_EVENT_TYPES, activity_line
+
+        events = self.service.repository.events_since(
+            operation_id,
+            getattr(self, "_activity_cursor", 0),
+            200,
+            ACTIVITY_EVENT_TYPES,
+        )
+        for event_id, event_type, payload in events:
+            self._activity_cursor = event_id
+            intent_title = ""
+            intent_id = str(payload.get("intent_id") or "")
+            if intent_id:
+                try:
+                    intent_title = self.graph.get(intent_id).text()
+                except Exception:  # noqa: BLE001 - an intent may already be pruned
+                    pass
+            if event_type == "model.call":
+                self._count_engine_usage(payload)
+            line = activity_line(event_type, payload, intent_title=intent_title)
+            if line:
+                self._record_activity(event_type, line)
+        if events:
+            self.invalidate("chrome", "view", "strip")
 
     def _engine_projection_changed(
         self,

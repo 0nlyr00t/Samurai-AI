@@ -404,6 +404,7 @@ class ModelService:
         extra_payload: dict[str, Any] | None = None,
         on_token: Callable[[str], None] | None = None,
         should_stop: Callable[[], bool] | None = None,
+        timeout_seconds: float | None = None,
         task_kind: ModelTaskKind | None = None,
         route_features: RouteFeatures | None = None,
     ) -> ChatResponse:
@@ -420,6 +421,9 @@ class ModelService:
             fallbacks=fallbacks,
             router=router,
             extra_payload=extra_payload,
+            on_token=on_token,
+            should_stop=should_stop,
+            timeout_seconds=timeout_seconds,
             task_kind=task_kind,
             route_features=route_features,
         )
@@ -445,6 +449,7 @@ class ModelService:
         on_token: Callable[[str], None] | None = None,
         should_stop: Callable[[], bool] | None = None,
         should_cancel: Callable[[], bool] | None = None,
+        timeout_seconds: float | None = None,
         on_tool_delta: Callable[[ToolCallDelta], None] | None = None,
         task_kind: ModelTaskKind | None = None,
         route_features: RouteFeatures | None = None,
@@ -564,6 +569,7 @@ class ModelService:
             reasoning_effort=reasoning_effort or self.default_reasoning_effort(model.id),
             seed=seed if seed is not None else self.default_seed(model.id),
             response_format=response_format,
+            timeout_seconds=timeout_seconds,
         )
 
         #: which credential each candidate ran on, for the bill (never the value)
@@ -591,6 +597,7 @@ class ModelService:
                         reasoning_effort=request.reasoning_effort,
                         seed=request.seed,
                         response_format=request.response_format,
+                        timeout_seconds=request.timeout_seconds,
                     ),
                     on_token=on_token,
                     should_stop=should_stop,

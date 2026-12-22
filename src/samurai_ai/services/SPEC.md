@@ -48,6 +48,21 @@ technique получают новый fingerprint. ToolRun имеет optional i
 восстанавливается из SQLite. Exhaustion возвращает typed budget/replan refusal до
 adapter/approval/ToolRun creation и не закрывает hypothesis автоматически.
 
+`TimeGovernor` добавляет `review_seconds`, optional `idle_seconds` и
+`max_extensions` к существующему `HypothesisBudget.max_seconds`. PlanningSnapshot
+содержит только running-intent assessments из persisted heartbeat/activity/progress
+events; heartbeat не является прогрессом. `TIME_REVIEW` будит Master без повторного
+dispatch. `IntentTimeAction` разрешает extend/replan/expire только для due intents;
+extension требует confirmed evidence и новый progress, expire/replan сохраняют
+checkpoint и ставят persisted cancellation request. Операторский global deadline,
+scope и approvals выше решений Master.
+
+Adaptive Differential Probes используют structured `ProbeSpec` в IntentDraft и
+`web.differential` adapter: baseline/control/mutation выполняются в одном governed
+R3 ToolRun, оцениваются status/content/timing, возвращают candidate signal и
+Observation, но никогда не создают finding автоматически. Нестабильная пара
+baseline/control даёт inconclusive; timing — только сигнал для повторной проверки.
+
 Shadow mode журналирует recommended, legacy и actual intent, score components,
 provenance и regret; production selection остаётся прежним. Telemetry failure
 создаёт sanitized shadow-error и не меняет старый plan. Aggregate metrics считают

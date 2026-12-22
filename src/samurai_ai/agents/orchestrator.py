@@ -109,7 +109,12 @@ from samurai_ai.domain.observations import ObservationQuery
 from samurai_ai.domain.operations import OperationEvent
 from samurai_ai.domain.permission import command_signature
 from samurai_ai.domain.retrieval import RetrievalQuery
-from samurai_ai.domain.scheduling import ScheduledJob, resource_key, semantic_action
+from samurai_ai.domain.scheduling import (
+    HypothesisBudget,
+    ScheduledJob,
+    resource_key,
+    semantic_action,
+)
 from samurai_ai.domain.swarm import AgentSpecialization
 from samurai_ai.domain.traffic import TrafficError
 from samurai_ai.domain.verification import (
@@ -143,6 +148,12 @@ from samurai_ai.storage.agents import AgentRunRepository, RunCheckpointRepositor
 from samurai_ai.storage.goals import GoalRepository
 
 _T = TypeVar("_T")
+
+def _seconds_remaining(deadline: float | None) -> float | None:
+    if deadline is None:
+        return None
+    return max(0.1, deadline - time.monotonic())
+
 
 DEFAULT_MAX_STEPS = 32
 DEFAULT_MAX_DEPTH = 2
@@ -334,6 +345,7 @@ class _IntentWorker:
     checkpoint: IntentCheckpoint | None
     completed_work: list[str] = field(default_factory=list)
     turns: int = 0
+    wall_deadline: float | None = None
 
     @classmethod
     def from_claim(cls, claim: IntentClaim) -> _IntentWorker:
@@ -687,6 +699,9 @@ class AgentOrchestrator:
         if not 1 <= lease_seconds <= 3600:
             raise AgentError("lease_seconds must be between 1 and 3600")
         worker = _IntentWorker.from_claim(claim)
+        worker.wall_deadline = wall_deadline
+        if worker.wall_deadline is None and max_wall_seconds is not None:
+            worker.wall_deadline = time.monotonic() + max_wall_seconds
         # The persisted claim is authoritative even for direct callers that
         # omit the scheduler's redundant read_only_only argument.
         read_only_only = read_only_only or claim.node.payload.get("read_only") is True
@@ -941,6 +956,8 @@ class AgentOrchestrator:
             if deadline_at is not None and time.monotonic() > deadline_at:
                 return "wall deadline reached"
             current = self.work.graph.get(worker.intent_id)
+            if current.payload.get("cancel_requested"):
+                return str(current.payload.get("cancel_reason") or "time governor stopped intent")
             if current.state is not NodeState.RUNNING:
                 return None
             if step_budget is not None:
@@ -1406,6 +1423,7 @@ class AgentOrchestrator:
             rebuild=build,
             intent_id=worker.intent_id,
             intent_lease=worker.lease,
+            wall_deadline=worker.wall_deadline,
         )
         _ensure_complete_tool_calls(commands, self._stop_reasons.get(run.id, ""))
         next_test = str(context.intent.payload.get("next_test") or context.intent.text())
@@ -1448,7 +1466,15 @@ class AgentOrchestrator:
             f"next_test: {payload.get('next_test', '')}\n"
             f"stop_condition: {payload.get('stop_condition', '')}\n"
             f"observation_scope: {json.dumps(payload.get('observation_scope'), sort_keys=True)}\n"
-            f"Parent facts:\n{nodes(context.parent_facts)}\n"
+            + (
+                "Differential probe: execute web.differential once with this structured spec; "
+                "baseline/control/mutation are evaluated together and a signal is not a finding:\n"
+                + json.dumps(payload.get("probe"), ensure_ascii=False, sort_keys=True)
+                + "\n"
+                if payload.get("probe")
+                else ""
+            )
+            + f"Parent facts:\n{nodes(context.parent_facts)}\n"
             f"Prerequisites:\n{nodes(context.prerequisites)}\n"
             f"Facts:\n{nodes(context.facts.items, max_items=limit)}\n"
             f"Findings:\n{nodes(context.findings.items, max_items=limit)}\n"
@@ -2274,6 +2300,7 @@ class AgentOrchestrator:
         rebuild: Callable[[int], str] | None = None,
         intent_id: str | None = None,
         intent_lease: IntentLease | None = None,
+        wall_deadline: float | None = None,
     ) -> _T:
         current = prompt
         level = 0
@@ -2303,6 +2330,7 @@ class AgentOrchestrator:
                     task_kind=task_kind,
                     intent_id=intent_id,
                     intent_lease=intent_lease,
+                    wall_deadline=wall_deadline,
                 )
             except ContextOverflowError as exc:
                 # shrinking beats dying: fewer blackboard entries, no optional blocks,
@@ -2341,6 +2369,19 @@ class AgentOrchestrator:
                 current = corrective_prompt(prompt, exc)
         raise AgentOutputError("unreachable parser retry state")
 
+    def _intent_time_limits(
+        self, intent_id: str, wall_deadline: float | None
+    ) -> tuple[float, float | None]:
+        intent = self.work.graph.get(intent_id)
+        budget = HypothesisBudget.from_payload(intent.payload)
+        usage = self.execution.action_scheduler.budget_usage(intent)
+        remaining = max(0.0, budget.max_seconds - usage.elapsed_seconds)
+        if wall_deadline is not None:
+            remaining = min(remaining, max(0.0, wall_deadline - time.monotonic()))
+        if remaining <= 0:
+            raise AgentError(f"intent {intent_id} hard deadline reached")
+        return remaining, budget.idle_seconds
+
     def _complete(
         self,
         operation_id: str,
@@ -2354,8 +2395,26 @@ class AgentOrchestrator:
         task_kind: ModelTaskKind = ModelTaskKind.MECHANICAL_PROBE,
         intent_id: str | None = None,
         intent_lease: IntentLease | None = None,
+        wall_deadline: float | None = None,
     ) -> Any:
+        def cancelled() -> bool:
+            if stop_event is not None and stop_event.is_set():
+                return True
+            if wall_deadline is not None and time.monotonic() >= wall_deadline:
+                return True
+            return bool(
+                intent_lease is not None
+                and self.work.graph.get(intent_lease.intent_id).payload.get("cancel_requested")
+            )
+
+        timeout_seconds = _seconds_remaining(wall_deadline)
+        if intent_lease is not None:
+            timeout_seconds, _ = self._intent_time_limits(
+                intent_lease.intent_id, wall_deadline
+            )
         while True:
+            if cancelled():
+                raise AgentError("intent cancelled or its hard deadline expired")
             if approval_id is None and model_approvals:
                 approval_id = model_approvals.get("id")
             try:
@@ -2372,6 +2431,8 @@ class AgentOrchestrator:
                     approval_id=approval_id,
                     extra_payload=extra_payload,
                     task_kind=task_kind,
+                    should_stop=cancelled,
+                    timeout_seconds=timeout_seconds,
                 )
             except ModelError as exc:
                 if is_context_overflow(str(exc)):
@@ -2549,6 +2610,7 @@ class AgentOrchestrator:
                     intent_id=worker.intent_id,
                     lease=worker.lease,
                     guard_unobserved_repeat=True,
+                    wall_deadline=worker.wall_deadline,
                 )
             elif isinstance(command, NoteCommand):
                 try:
@@ -2881,6 +2943,7 @@ class AgentOrchestrator:
         intent_id: str | None = None,
         lease: IntentLease | None = None,
         guard_unobserved_repeat: bool = False,
+        wall_deadline: float | None = None,
     ) -> None:
         self.execution.registry.get(command.tool_id)
         active = (
@@ -2900,6 +2963,14 @@ class AgentOrchestrator:
                     f"{previous.status.value}; reconcile the target before repeating "
                     "identical parameters"
                 )
+        timeout_seconds = _seconds_remaining(wall_deadline)
+        stall_seconds = None
+        if lease is not None:
+            timeout_seconds, stall_seconds = self._intent_time_limits(
+                lease.intent_id, wall_deadline
+            )
+            if self.work.graph.get(lease.intent_id).payload.get("cancel_requested"):
+                raise AgentError(f"intent {lease.intent_id} cancelled by time governor")
         try:
             if lease is not None:
                 self._assert_intent_lease(lease)
@@ -2910,6 +2981,8 @@ class AgentOrchestrator:
                 task_id=run.task_id,
                 intent_id=attributed_intent,
                 approval_resolver=approval_resolver,
+                timeout_seconds=timeout_seconds,
+                stall_seconds=stall_seconds,
             )
         except MissingBinaryError as exc:
             # the one deterministic reason to install: a typed miss of *this*

@@ -380,7 +380,9 @@ class AnthropicProvider:
         _, model_name = parse_model_id(request.model_id)
         payload = build_messages_payload(model_name, request)
         started = time.monotonic()
-        response = await asyncio.to_thread(self._post_json, "/messages", payload)
+        response = await asyncio.to_thread(
+            self._post_json, "/messages", payload, request.timeout_seconds
+        )
         latency_ms = int((time.monotonic() - started) * 1000)
         return parse_messages_response(
             request.model_id, self.provider.id, response, latency_ms
@@ -416,7 +418,7 @@ class AnthropicProvider:
                     f"{self.provider.base_url}/messages",
                     body=json.dumps(payload).encode("utf-8"),
                     headers=self._headers(),
-                    timeout=self.timeout,
+                    timeout=request.timeout_seconds or self.timeout,
                 ),
                 emit,
                 should_stop,
@@ -489,14 +491,16 @@ class AnthropicProvider:
             response.status, response.body, getattr(response, "retry_after", "")
         )
 
-    def _post_json(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+    def _post_json(
+        self, path: str, payload: dict[str, Any], timeout_seconds: float | None = None
+    ) -> dict[str, Any]:
         try:
             response = self.broker.fetch(
                 f"{self.provider.base_url}{path}",
                 method="POST",
                 body=json.dumps(payload).encode("utf-8"),
                 headers=self._headers(),
-                timeout=self.timeout,
+                timeout=timeout_seconds or self.timeout,
                 max_bytes=8 << 20,
             )
         except ToolExecutionError as exc:

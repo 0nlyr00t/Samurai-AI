@@ -488,13 +488,22 @@ class ShellExecTool:
                 "autonomous production requires shell sandbox mode write|strict "
                 "and at least one trusted root"
             )
+        timeout = command_window(command)
+        requested_timeout = params.get("_timeout_seconds")
+        if requested_timeout is not None:
+            timeout = min(timeout, float(requested_timeout))
         result = asyncio.run(
             self.manager.run(
                 argv,
                 # a live sweep gets minutes, a banner grab seconds: one flat 120 s
                 # window killed every `nmap -p-` while stalling every `curl`
-                timeout_seconds=command_window(command),
+                timeout_seconds=timeout,
                 cwd=self.working_directory,
+                stall_seconds=(
+                    float(params["_stall_seconds"])
+                    if params.get("_stall_seconds") is not None
+                    else None
+                ),
             )
         )
         if "error while loading shared libraries" in result.stderr:
@@ -550,7 +559,10 @@ class HttpFetchTool:
 
         broker = self._broker_factory(scope)
         started = time.monotonic()
-        deadline = started + max(0.1, float(self._definition.timeout_seconds))
+        timeout_limit = float(self._definition.timeout_seconds)
+        if params.get("_timeout_seconds") is not None:
+            timeout_limit = min(timeout_limit, float(params["_timeout_seconds"]))
+        deadline = started + max(0.1, timeout_limit)
         attempts = 0
         retries = 0
         while True:
@@ -559,7 +571,7 @@ class HttpFetchTool:
             response = broker.fetch(
                 str(params["url"]),
                 method=str(params.get("method", "GET")),
-                timeout=min(float(self._definition.timeout_seconds), remaining),
+                timeout=min(timeout_limit, remaining),
                 max_bytes=self._definition.output_limit_bytes,
             )
             if response.status != 429 or attempts >= 3:
@@ -693,6 +705,7 @@ def _manifest_tools() -> tuple[Any, ...]:
 def default_registry(dynamic_resolver: DynamicToolResolver | None = None) -> ToolRegistry:
     from samurai_ai.execution.binary_fuzzing import BinaryFuzzTool
     from samurai_ai.execution.catalog import CatalogListTool, CatalogSchemaTool
+    from samurai_ai.execution.differential import DifferentialProbeTool
     from samurai_ai.execution.exploits import (
         ExploitAnalyzeTool,
         ExploitBuildTool,
@@ -761,6 +774,7 @@ def default_registry(dynamic_resolver: DynamicToolResolver | None = None) -> Too
             ExploitBuildTool(),
             ExploitRunTool(),
             ExploitCleanupTool(),
+            DifferentialProbeTool(),
             WebSessionTool(),
             *_manifest_tools(),
         ),

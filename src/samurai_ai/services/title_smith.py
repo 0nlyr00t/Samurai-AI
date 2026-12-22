@@ -30,9 +30,10 @@ def clean(answer: str, *, limit: int = MAX_TITLE_CHARS) -> str:
     if not stripped:
         return ""
     line = stripped.splitlines()[0].strip()
-    # the model sometimes echoes a "Title:" label or wraps the answer in quotes
-    if ":" in line[:8]:
-        line = line.split(":", 1)[1].strip()
+    # Strip only an echoed label; a target such as "HTB: Root the box" is a title.
+    label, separator, value = line.partition(":")
+    if separator and label.strip().casefold() in {"title", "name", "название", "имя"}:
+        line = value.strip()
     line = line.strip("\"'`").strip()
     line = line.rstrip(".,;:!").strip()
     if len(line) > limit:

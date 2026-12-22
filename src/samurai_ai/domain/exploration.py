@@ -26,8 +26,10 @@ from pydantic import (
     model_validator,
 )
 
+from samurai_ai.domain.differential import ProbeSpec
 from samurai_ai.domain.graph import GraphNode
 from samurai_ai.domain.scheduling import HypothesisBudget, SchedulerMode
+from samurai_ai.domain.time_governance import IntentTimeAction
 
 MAX_DECISION_INTENTS = 4
 MAX_REFERENCE_IDS = 64
@@ -180,6 +182,7 @@ class IntentDraft(StrictModel):
     not_before: AwareDatetime | None = None
     kind: IntentKind = IntentKind.EXPLORATION
     finding_id: BoundedId | None = None
+    probe: ProbeSpec | None = None
 
     @model_validator(mode="after")
     def validate_kind(self) -> IntentDraft:
@@ -230,6 +233,9 @@ class MasterDecision(StrictModel):
     intents: Annotated[
         tuple[IntentDraft, ...], Field(max_length=MAX_DECISION_INTENTS)
     ] = ()
+    time_actions: Annotated[
+        tuple[IntentTimeAction, ...], Field(max_length=MAX_DECISION_INTENTS)
+    ] = ()
     wait: PlanningWait | None = None
     close_hypotheses: ReferenceIds = ()
     reopen_hypotheses: Annotated[
@@ -239,7 +245,10 @@ class MasterDecision(StrictModel):
     @model_validator(mode="after")
     def wait_is_exclusive(self) -> MasterDecision:
         if self.wait is not None and (
-            self.intents or self.close_hypotheses or self.reopen_hypotheses
+            self.intents
+            or self.time_actions
+            or self.close_hypotheses
+            or self.reopen_hypotheses
         ):
             raise ValueError("a planning wait cannot be combined with mutations")
         return self

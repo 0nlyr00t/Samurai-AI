@@ -22,6 +22,7 @@ from samurai_ai.domain.execution import (
     ToolRun,
     ToolRunStatus,
     ToolStateError,
+    ToolValidationError,
     failure_class_for_exception,
     recovery_for,
     redact_failure_detail,
@@ -255,9 +256,23 @@ class ToolExecutionService:
         tool_version: int | None = None,
         approval_resolver: Callable[[str], bool] | None = None,
         on_started: Callable[[str], None] | None = None,
+        timeout_seconds: float | None = None,
+        stall_seconds: float | None = None,
     ) -> ToolResult:
+        if timeout_seconds is not None and timeout_seconds <= 0:
+            raise ToolValidationError("timeout_seconds must be positive")
+        if stall_seconds is not None and stall_seconds <= 0:
+            raise ToolValidationError("stall_seconds must be positive")
         override_factory = getattr(self, "_run_tool_override", None)
         override = override_factory() if override_factory is not None else None
+        limits = {
+            key: value
+            for key, value in {
+                "timeout_seconds": timeout_seconds,
+                "stall_seconds": stall_seconds,
+            }.items()
+            if value is not None
+        }
         if override is not None:
             return cast(
                 ToolResult,
@@ -271,6 +286,7 @@ class ToolExecutionService:
                     tool_version=tool_version,
                     approval_resolver=approval_resolver,
                     on_started=on_started,
+                    **limits,
                 ),
             )
         operation = self.operations.get(operation_id)
@@ -441,6 +457,7 @@ class ToolExecutionService:
             resolved["_run_id"] = run.id
             resolved["_operation_id"] = operation_id
             resolved["_task_id"] = task_id
+            resolved.update(limits)
             if getattr(adapter, "artifact_native", False):
                 resolved["_exploit_store"] = ExploitArtifactStore(self.kernel, self.runs)
             if getattr(adapter, "web_session_native", False):

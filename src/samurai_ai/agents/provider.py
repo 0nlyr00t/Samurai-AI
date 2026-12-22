@@ -107,6 +107,7 @@ class ChatRequest(BaseModel):
     temperature: float | None = None
     reasoning_effort: str | None = None
     seed: int | None = None
+    timeout_seconds: float | None = Field(default=None, gt=0)
 
 
 class ChatResponse(BaseModel):

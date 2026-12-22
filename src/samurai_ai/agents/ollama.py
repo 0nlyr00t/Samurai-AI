@@ -247,24 +247,31 @@ class OllamaProvider:
         payload = build_chat_payload(model_name, request, self.num_ctx)
         started = time.monotonic()
         response = await asyncio.to_thread(
-            self._fetch, "/api/chat", json.dumps(payload).encode("utf-8")
+            self._fetch,
+            "/api/chat",
+            json.dumps(payload).encode("utf-8"),
+            request.timeout_seconds,
         )
         latency_ms = int((time.monotonic() - started) * 1000)
         decoded = self._decode(response.status, response.body)
         return parse_chat_response(request.model_id, decoded, latency_ms)
 
-    def _fetch(self, path: str, body: bytes | None) -> Any:
+    def _fetch(
+        self, path: str, body: bytes | None, timeout_seconds: float | None = None
+    ) -> Any:
         try:
             if body is None:
                 return self.broker.fetch(
-                    f"{self.provider.base_url}{path}", timeout=self.timeout, max_bytes=4 << 20
+                    f"{self.provider.base_url}{path}",
+                    timeout=timeout_seconds or self.timeout,
+                    max_bytes=4 << 20,
                 )
             return self.broker.fetch(
                 f"{self.provider.base_url}{path}",
                 method="POST",
                 body=body,
                 headers={"Content-Type": "application/json"},
-                timeout=self.timeout,
+                timeout=timeout_seconds or self.timeout,
                 max_bytes=8 << 20,
             )
         except ToolExecutionError as exc:

@@ -234,6 +234,9 @@ class HypothesisBudget(BaseModel):
 
     max_attempts: int = Field(default=8, ge=1, le=1000)
     max_seconds: float = Field(default=900.0, gt=0.0, le=86400.0)
+    review_seconds: float = Field(default=300.0, gt=0.0, le=86400.0)
+    idle_seconds: float | None = Field(default=None, gt=0.0, le=86400.0)
+    max_extensions: int = Field(default=1, ge=0, le=100)
     max_cost_units: float = Field(default=20.0, gt=0.0, le=10000.0)
     max_requests: int = Field(default=8, ge=1, le=1000)
     stop_condition: str = Field(default="Replan after budget exhaustion.", max_length=500)
@@ -251,6 +254,9 @@ class HypothesisBudget(BaseModel):
         values: dict[str, object] = {
             "max_attempts": payload.get("max_attempts", attempts),
             "max_seconds": payload.get("max_seconds", 900.0),
+            "review_seconds": payload.get("review_seconds", 300.0),
+            "idle_seconds": payload.get("idle_seconds"),
+            "max_extensions": payload.get("max_extensions", 1),
             "max_cost_units": payload.get("max_cost_units", 20.0),
             "max_requests": payload.get("max_requests", attempts),
             "stop_condition": payload.get("stop_condition", "Replan after budget exhaustion."),

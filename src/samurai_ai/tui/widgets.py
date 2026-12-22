@@ -1,5 +1,6 @@
 """Reusable widgets: selection-aware journal log, tabs, history input."""
 
+from rich.cells import cell_len
 from rich.segment import Segment
 from rich.text import Text
 from textual import events
@@ -8,6 +9,12 @@ from textual.events import Mount
 from textual.selection import Selection
 from textual.strip import Strip
 from textual.widgets import Input, OptionList, RichLog, Static, Tabs
+
+
+def _app_action(widget: Static, name: str) -> None:
+    handler = getattr(widget.app, name, None)
+    if handler is not None:
+        handler()
 
 
 class SelectableRichLog(RichLog, can_focus=False):
@@ -72,6 +79,51 @@ class StripItem(Static):
             opener(self.target)
 
 
+class ActivityBar(Static):
+    """Mouse-accessible activity filters plus a real tool-outcome sparkline."""
+
+    FILTERS = ("all", "tools", "model", "facts", "errors")
+
+    def __init__(self, *args, **kwargs) -> None:  # type: ignore[no-untyped-def]
+        super().__init__(*args, **kwargs)
+        self.labels: dict[str, str] = {value: value for value in self.FILTERS}
+        self.selected = "all"
+        self.summary = ""
+        self._regions: list[tuple[int, int, str]] = []
+
+    def set_state(
+        self, labels: dict[str, str], selected: str, summary: str
+    ) -> None:
+        self.labels = labels
+        self.selected = selected
+        self.summary = summary
+        content = Text()
+        self._regions.clear()
+        paint = getattr(self.app, "paint", lambda style: style)
+        selected_style = paint("bold $selection-text on $selection")
+        muted_style = paint("dim $text-dim")
+        for value in self.FILTERS:
+            label = f" {labels.get(value, value)} "
+            start = cell_len(content.plain)
+            content.append(label, style=selected_style if value == selected else muted_style)
+            self._regions.append((start, start + cell_len(label), value))
+        if summary:
+            content.append("  " + summary, style=muted_style)
+        self.update(content)
+
+    def on_click(self, event: events.Click) -> None:
+        offset = event.get_content_offset(self)
+        if offset is None:
+            return
+        for start, end, value in self._regions:
+            if start <= offset.x < end:
+                setter = getattr(self.app, "_set_activity_filter", None)
+                if setter is not None:
+                    setter(value)
+                event.stop()
+                return
+
+
 class SideBlock(Static):
     """A side-panel list (SCOPE, LOOT); a click opens the row or the full list.
 
@@ -91,6 +143,12 @@ class SideBlock(Static):
         self.row_ids: list[str] = []
 
     def on_click(self, event) -> None:  # type: ignore[no-untyped-def]
+        compact = bool(getattr(self.app, "_rail_compact", False))
+        if compact or self.target == "swarm":
+            full = getattr(self.app, "_show_side_list", None)
+            if full is not None and self.entries:
+                full(self.target, self.entries)
+            return
         index = int(getattr(event, "y", 0)) - self._header_lines()
         visible = 0 <= index < min(len(self.row_ids), self.LIMIT)
         if visible and self.row_ids[index]:
@@ -229,10 +287,13 @@ class ScopeList(OptionList):
             return ""
         return str(getattr(self.get_option_at_index(index), "id", "") or "")
 
-    def action_scope_toggle(self) -> None:
-        handler = getattr(self.app, "_toggle_scope_rule", None)
+    def _scope_action(self, name: str) -> None:
+        handler = getattr(self.app, name, None)
         if handler is not None:
             handler(self._selected_rule())
+
+    def action_scope_toggle(self) -> None:
+        self._scope_action("_toggle_scope_rule")
 
     def action_scope_edit(self) -> None:
         rule = self._selected_rule()
@@ -246,9 +307,7 @@ class ScopeList(OptionList):
             self.app.run_worker(adder(), exclusive=False)
 
     def action_scope_remove(self) -> None:
-        handler = getattr(self.app, "_remove_scope_rule", None)
-        if handler is not None:
-            handler(self._selected_rule())
+        self._scope_action("_remove_scope_rule")
 
     def on_key(self, event: events.Key) -> None:
         actions = {
@@ -333,18 +392,14 @@ class NextActionButton(Static):
     """A read-only drill-down to the currently selected operator action."""
 
     def on_click(self) -> None:
-        handler = getattr(self.app, "_open_next_action", None)
-        if handler is not None:
-            handler()
+        _app_action(self, "_open_next_action")
 
 
 class PlusButton(Static):
     """Clickable '+' in the operations strip — opens the new-operation dialog."""
 
     def on_click(self) -> None:
-        handler = getattr(self.app, "_show_new_operation", None)
-        if handler is not None:
-            handler()
+        _app_action(self, "_show_new_operation")
 
 
 class OperationOverflow(Static):
@@ -353,9 +408,7 @@ class OperationOverflow(Static):
     operation_id = ""
 
     def on_click(self) -> None:
-        handler = getattr(self.app, "_show_operations", None)
-        if handler is not None:
-            handler()
+        _app_action(self, "_show_operations")
 
 
 class ViewTabs(Tabs):
