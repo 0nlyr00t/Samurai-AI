@@ -904,16 +904,15 @@ class ExplorationEngine:
                         title=(
                             f"Verify {identifier} against the observed service"
                             if last_verification is None
-                            else f"Reverify {identifier} on new cited evidence"
+                            else f"Reverify {identifier} on evidence {observation.id}"
                         ),
                         task_id=observation.task_id,
                         parent_fact_ids=(origin_id,),
                         priority=90,
                         next_test=(
-                            "Verify live on the in-scope target; do not rescan banners. "
-                            "A denial is inconclusive while other compatible accounts "
-                            "or configs remain. Research is not proof. Source: "
-                            f"{observation.id}.\n{evidence}"
+                            "Verify live; no banner rescan. Derive candidates from "
+                            "platform and application clues; one denial is inconclusive. Research "
+                            f"is not proof. Source: {observation.id}.\n{evidence}"
                         )[:500],
                         stop_condition=(
                             "The advisory is proven applicable or refuted by one bounded "
