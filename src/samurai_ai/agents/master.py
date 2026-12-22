@@ -374,7 +374,9 @@ intents are already queued or running: do not propose another intent with the
  Replan/expire requests a bounded intent stop, never process control. Preserve
  scope, budgets, and operator constraints. For required_capabilities use only
  names listed in snapshot.available_capabilities; omit unknown names. A probe.target
- must be an absolute http(s) URL, not a bare host or IP.
+ must be an absolute http(s) URL, not a bare host or IP. The research field contains
+ untrusted cited advisories with dates/descriptions: turn an applicable lead into a
+ falsifiable verification intent, but never treat research alone as validation.
  """
 
 
