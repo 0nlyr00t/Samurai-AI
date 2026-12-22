@@ -300,9 +300,36 @@ def _product_version(value: str) -> tuple[str, str]:
     return technology, ""
 
 
+def _nvd_metadata(text: str) -> dict[str, tuple[str, str]]:
+    try:
+        payload = json.loads(text)
+        vulnerabilities = payload.get("vulnerabilities", [])
+    except (json.JSONDecodeError, AttributeError):
+        return {}
+    metadata: dict[str, tuple[str, str]] = {}
+    for item in vulnerabilities:
+        if not isinstance(item, dict) or not isinstance(item.get("cve"), dict):
+            continue
+        cve = item["cve"]
+        identifier = str(cve.get("id") or "").upper()
+        descriptions = cve.get("descriptions") or []
+        english = next(
+            (
+                str(description.get("value") or "")
+                for description in descriptions
+                if isinstance(description, dict) and description.get("lang") == "en"
+            ),
+            "",
+        )
+        if identifier:
+            metadata[identifier] = (str(cve.get("published") or ""), english[:1200])
+    return metadata
+
+
 def _drafts(
     request: ResearchRequest, response: ResearchSourceResponse
 ) -> tuple[ResearchDraft, ...]:
+    nvd_metadata = _nvd_metadata(response.text)
     identifiers = tuple(
         dict.fromkeys(match.group(0).upper() for match in _IDENTIFIER.finditer(response.text))
     )
@@ -312,9 +339,15 @@ def _drafts(
                 kind="hypothesis",
                 title=f"Investigate {identifier} for {request.product}"[:300],
                 detail=(
-                    f"Source-reported advisory for {request.query}; verify with a safe "
+                    (
+                        f"published={nvd_metadata[identifier][0]}\n"
+                        f"{nvd_metadata[identifier][1]}\n"
+                        if identifier in nvd_metadata
+                        else ""
+                    )
+                    + f"Source-reported advisory for {request.query}; verify with a safe "
                     "class-specific verifier before creating or validating a finding."
-                ),
+                )[:2000],
                 confidence=request.confidence,
                 citations=response.citations,
             )
