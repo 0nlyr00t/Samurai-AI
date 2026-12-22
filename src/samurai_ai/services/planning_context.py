@@ -21,6 +21,7 @@ from samurai_ai.domain.exploration import (
 )
 from samurai_ai.domain.goal import MAX_OBJECTIVE, Goal
 from samurai_ai.domain.graph import MAX_OPEN_INTENTS, GraphNode, NodeKind, NodeState
+from samurai_ai.domain.observations import ObservationKind
 from samurai_ai.domain.operations import OperationStatus
 from samurai_ai.domain.time_governance import IntentTimeAssessment
 from samurai_ai.services.completion import CompletionPolicy
@@ -30,6 +31,7 @@ from samurai_ai.services.goals import GoalService
 from samurai_ai.services.graph import GraphService
 from samurai_ai.services.operations import OperationService
 from samurai_ai.services.time_governor import TimeGovernor
+from samurai_ai.storage.observations import ObservationRepository
 
 MAX_CONTEXT_ITEMS = 32
 MAX_COVERAGE_DRAFTS = 16
@@ -163,6 +165,12 @@ class CoverageContextItem(StrictModel):
     risk: ShortText
 
 
+class ResearchContextItem(StrictModel):
+    id: BoundedId
+    value: LongText
+    created_at: AwareDatetime
+
+
 class PlanningSnapshot(StrictModel):
     operation_id: BoundedId
     objective: ShortText = ""
@@ -190,6 +198,9 @@ class PlanningSnapshot(StrictModel):
         tuple[CoverageContextItem, ...], Field(max_length=MAX_COVERAGE_DRAFTS)
     ] = ()
     coverage_gap_ids: ReferenceIds = ()
+    research: Annotated[
+        tuple[ResearchContextItem, ...], Field(max_length=16)
+    ] = ()
     prerequisite_ids: ReferenceIds = ()
     time_assessments: Annotated[
         tuple[IntentTimeAssessment, ...], Field(max_length=MAX_CONTEXT_ITEMS)
@@ -233,6 +244,7 @@ class PlanningContextService:
         self.coverage = coverage
         self.completion = completion
         self.ctf = ctf
+        self.observations = ObservationRepository(operations.repository.database)
 
     def load(
         self,
@@ -350,6 +362,13 @@ class PlanningContextService:
         fact_items = tuple(
             self._fact(node, nodes) for node in facts[-MAX_CONTEXT_ITEMS:]
         )
+        research = tuple(
+            ResearchContextItem(
+                id=item.id, value=item.value, created_at=item.created_at
+            )
+            for item in self.observations.for_operation(operation_id)
+            if item.kind is ObservationKind.RESEARCH
+        )[-16:]
         finding_items = tuple(
             FindingContextItem(
                 node_id=node.id,
@@ -427,6 +446,7 @@ class PlanningContextService:
                 for draft in drafts[:MAX_COVERAGE_DRAFTS]
             ),
             coverage_gap_ids=coverage_snapshot.unresolved_ids[:64],
+            research=research,
             prerequisite_ids=prerequisite_ids,
             time_assessments=time_assessments,
             max_observation_id=latest_observation,
