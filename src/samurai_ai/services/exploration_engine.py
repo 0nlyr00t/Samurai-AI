@@ -908,7 +908,7 @@ class ExplorationEngine:
                         ),
                         task_id=observation.task_id,
                         parent_fact_ids=(origin_id,),
-                        priority=90,
+                        priority=100,
                         next_test=(
                             "Verify live; no banner rescan. Derive candidates from "
                             "platform and application clues; one denial is inconclusive. Research "
