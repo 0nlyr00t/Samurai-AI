@@ -48,7 +48,7 @@ with open(path, "w") as handle:
 os.chmod(path, 0o600)
 os.environ["TERM"] = "dumb"
 argv = [
-    "ssh", "-i", path, "-p", endpoint.rsplit(":", 1)[1],
+    "ssh", "-F", "/dev/null", "-i", path, "-p", endpoint.rsplit(":", 1)[1],
     "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
     "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-T",
     "%s@%s" % (user, endpoint.rsplit(":", 1)[0]), command,
@@ -75,7 +75,7 @@ env["SSH_ASKPASS"] = askpass
 env["SSH_ASKPASS_REQUIRE"] = "force"
 env["TERM"] = "dumb"
 argv = [
-    "ssh", "-p", port,
+    "ssh", "-F", "/dev/null", "-p", port,
     "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
     "-o", "PubkeyAuthentication=no",
     "-o", "PreferredAuthentications=password,keyboard-interactive",
