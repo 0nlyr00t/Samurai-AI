@@ -167,6 +167,7 @@ class CoverageContextItem(StrictModel):
 
 class ResearchContextItem(StrictModel):
     id: BoundedId
+    task_id: BoundedId | None = None
     value: LongText
     created_at: AwareDatetime
 
@@ -364,7 +365,10 @@ class PlanningContextService:
         )
         research = tuple(
             ResearchContextItem(
-                id=item.id, value=item.value, created_at=item.created_at
+                id=item.id,
+                task_id=item.task_id,
+                value=item.value,
+                created_at=item.created_at,
             )
             for item in self.observations.for_operation(operation_id)
             if item.kind is ObservationKind.RESEARCH

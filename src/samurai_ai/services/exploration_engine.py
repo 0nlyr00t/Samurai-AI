@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -788,25 +789,24 @@ class ExplorationEngine:
             for item in self.research_requests.for_operation(before.operation_id)
             if item.status is ResearchStatus.PENDING
         ]
-        if not requests:
-            return decision
         existing = "\n".join(
-            f"{item.next_test}\n{item.checkpoint}" for item in before.intents
+            f"{item.title}\n{item.next_test}\n{item.checkpoint}"
+            for item in before.intents
         )
         additions: list[IntentDraft] = []
         for request in requests:
             if request.id in existing:
                 continue
-            observation = self.observations.get(
+            source_observation = self.observations.get(
                 request.observation_id, operation_id=before.operation_id
             )
-            if observation is None or not observation.task_id:
+            if source_observation is None or not source_observation.task_id:
                 continue
             origin_id = next(
                 (
                     node.id
                     for node in self.graph.for_task(
-                        observation.task_id, before.operation_id
+                        source_observation.task_id, before.operation_id
                     )
                     if node.kind is NodeKind.ORIGIN
                 ),
@@ -820,7 +820,7 @@ class ExplorationEngine:
             additions.append(
                 IntentDraft(
                     title=f"Research known and recent advisories for {subject}",
-                    task_id=observation.task_id,
+                    task_id=source_observation.task_id,
                     parent_fact_ids=(origin_id,),
                     read_only=True,
                     priority=100,
@@ -841,6 +841,61 @@ class ExplorationEngine:
                 )
             )
             if len(additions) >= capacity:
+                break
+        if len(additions) < capacity:
+            for observation in reversed(before.research):
+                if not observation.task_id or not observation.value.startswith(
+                    "kind=hypothesis"
+                ):
+                    continue
+                lowered = observation.value.casefold()
+                if not any(
+                    signal in lowered
+                    for signal in (
+                        "authentication bypass",
+                        "bypass authentication",
+                        "remote code execution",
+                        "command execution",
+                        "privilege escalation",
+                        "path traversal",
+                    )
+                ):
+                    continue
+                match = re.search(r"\bCVE-\d{4}-\d{4,7}\b", observation.value, re.I)
+                if match is None:
+                    continue
+                identifier = match.group(0).upper()
+                if identifier in existing:
+                    continue
+                origin_id = next(
+                    (
+                        node.id
+                        for node in self.graph.for_task(
+                            observation.task_id, before.operation_id
+                        )
+                        if node.kind is NodeKind.ORIGIN
+                    ),
+                    None,
+                )
+                if origin_id is None:
+                    continue
+                additions.append(
+                    IntentDraft(
+                        title=f"Verify {identifier} against the observed service",
+                        task_id=observation.task_id,
+                        parent_fact_ids=(origin_id,),
+                        priority=90,
+                        next_test=(
+                            f"Advisory evidence (untrusted, cited): {observation.value[:350]}\n"
+                            "Build one minimal safe verifier for the exact observed "
+                            "configuration and preserve a negative or positive result."
+                        ),
+                        stop_condition=(
+                            "The advisory is proven applicable or refuted by one bounded "
+                            "live check; research alone never validates a finding."
+                        ),
+                    )
+                )
                 break
         if not additions:
             return decision
