@@ -272,6 +272,11 @@ def _repair_decision_dict(
         intent = dict(item)
         probe = intent.get("probe")
         if isinstance(probe, dict):
+            if probe.get("read_only") is False:
+                # Never relabel a mutable action as a safe differential probe.
+                intent["probe"] = None
+                probe = None
+        if isinstance(probe, dict):
             target = probe.get("target")
             if isinstance(target, str) and re.fullmatch(
                 r"(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(?::[0-9]{1,5})?",
