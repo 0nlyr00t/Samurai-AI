@@ -47,6 +47,18 @@ class HttpIntelAdapter:
             headers=target.headers,
             max_bytes=policy.max_response_bytes,
         )
+        if (
+            self.source is ResearchSource.CVE
+            and request.version
+            and response.status == 200
+            and not response.truncated
+            and _empty_nvd(response.body)
+        ):
+            # NVD keyword text often has no exact version string; broaden once.
+            response = broker.fetch(
+                _source_target(self.source, request.product).url,
+                max_bytes=policy.max_response_bytes,
+            )
         if response.status == 429:
             raise ToolExecutionError(
                 "research source rate limited the lookup",
@@ -70,6 +82,8 @@ class HttpIntelAdapter:
             text = response.body.decode("utf-8", errors="replace")
         if self.source is ResearchSource.KEV:
             text = _matching_kev(text, request.query)
+        elif self.source is ResearchSource.CVE:
+            text = _newest_cves(text)
         elif self.source is ResearchSource.EXPLOIT_DB:
             text = _matching_lines(text, request.query)
         text = text[:20000]
@@ -139,6 +153,33 @@ def _source_target(source: ResearchSource, query: str) -> _SourceTarget:
     if source is ResearchSource.WEB:
         return _SourceTarget("html.duckduckgo.com", "https://html.duckduckgo.com/html/?" + encoded)
     raise ValueError(f"unsupported research source {source}")
+
+
+def _empty_nvd(body: bytes) -> bool:
+    try:
+        payload = json.loads(body)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return False
+    return isinstance(payload, dict) and (
+        payload.get("totalResults") == 0 or payload.get("vulnerabilities") == []
+    )
+
+
+def _newest_cves(text: str) -> str:
+    try:
+        payload = json.loads(text)
+        vulnerabilities = payload.get("vulnerabilities")
+    except (json.JSONDecodeError, AttributeError):
+        return text
+    if not isinstance(vulnerabilities, list):
+        return text
+    vulnerabilities.sort(
+        key=lambda item: str(item.get("cve", {}).get("published") or "")
+        if isinstance(item, dict)
+        else "",
+        reverse=True,
+    )
+    return json.dumps(payload)
 
 
 def _matching_kev(text: str, query: str) -> str:
