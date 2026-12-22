@@ -3279,6 +3279,14 @@ class ChatController:
                 result = await task
                 if not self._callback_current(operation_id, generation):
                     return TerminalReason.HALTED
+                if (
+                    result.state is PlanningState.ACTIVE
+                    and result.reason
+                    in {"engine step limit exhausted", "engine wall-time limit exhausted"}
+                    and not self._stop_requested
+                ):
+                    # A drive window bounds one batch, not the operator's goal.
+                    continue
                 if not self._fold_engine_steers(operation_id):
                     break
         except Exception as exc:  # noqa: BLE001 - engine failure is a terminal result

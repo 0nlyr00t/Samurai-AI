@@ -112,7 +112,7 @@ class ResearcherService:
         request = self.repository.get(operation_id, request_id)
         if request is None:
             raise ValueError("research request is missing or belongs to another operation")
-        selected = source or ResearchSource.OSV
+        selected = source or ResearchSource.CVE
         operation = self.operations.get(operation_id)
         cached = self.repository.cache_get(operation_id, request.fingerprint, selected)
         if (

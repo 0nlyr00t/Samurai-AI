@@ -438,7 +438,10 @@ adapter metadata не выводится из свободного stderr. Rejec
 в already-run digest как event citations и не выдаются за выполненные вызовы.
 
 `ResearcherService` — post-commit Observation listener для service/product/
-version/technology. Он создаёт UNIQUE(operation,fingerprint) queue entries с
+version/technology. Для generic `shell.exec`/`process.exec` явные `Server`,
+`X-Powered-By` и SSH protocol banners тоже становятся VERSION observations,
+поэтому shell-обход dedicated adapter не отключает research queue. Он создаёт
+UNIQUE(operation,fingerprint) queue entries с
 per-operation budget и не выполняет сеть/model work в listener. Exact version
 сохраняет adapter confidence, product/banner-only понижен до 0.4. Queue и
 per-source citation cache принадлежат migration 40; cache freshness проверяется

@@ -24,7 +24,7 @@ import xml.etree.ElementTree as ElementTree
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 from uuid import uuid4
 
 from samurai_ai.domain.execution import (
@@ -1332,12 +1332,16 @@ with Camoufox(**opts) as browser:
 """
 )
 
+def _research_search_url(query: str) -> str:
+    return "https://html.duckduckgo.com/html/?" + urlencode({"q": query})
+
+
 _SEARCH_SCRIPT = (
     _PROXY_BOOTSTRAP
     + """
 query, count = sys.argv[1], int(sys.argv[2])
 profile, user_agent = sys.argv[3], sys.argv[4]
-search_url = "https://html.duckduckgo.com/html/?q=" + query.replace(" ", "+")
+search_url = sys.argv[5]
 results = []
 with Camoufox(**opts) as browser:
     page_args = {"user_agent": user_agent} if user_agent else {}
@@ -1514,7 +1518,7 @@ class ResearchSearchTool(_ScopedSandboxTool):
     profile_id = "sandbox.camoufox@v1"
     executable = "python3"
     max_targets = 1
-    scope_exempt = ("user_agent_profile",)
+    scope_exempt = ("user_agent_profile", "query")
 
     def __init__(self, runner: DockerSandboxRunner | None = None) -> None:
         super().__init__(runner)
@@ -1568,7 +1572,15 @@ class ResearchSearchTool(_ScopedSandboxTool):
         if not 1 <= count <= 20:
             raise ToolValidationError(f"{self.definition.id}: count must be 1..20, got {count}")
         profile, user_agent = _research_user_agent(params, self.definition.id)
-        return ["-c", _SEARCH_SCRIPT, str(query), str(count), profile, user_agent]
+        return [
+            "-c",
+            _SEARCH_SCRIPT,
+            str(query),
+            str(count),
+            profile,
+            user_agent,
+            _research_search_url(str(query)),
+        ]
 
     def annotate_stdout(self, stdout: str) -> str:
         return _annotate_research_stdout(stdout)
