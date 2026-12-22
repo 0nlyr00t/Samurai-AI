@@ -1684,19 +1684,75 @@ class ResearchSearchTool(_ScopedSandboxTool):
                 "research search response was truncated",
                 failure_class=FailureClass.PARSER,
             )
+        traffic = [
+            {
+                "method": "GET",
+                "url": response.url,
+                "status": response.status,
+                "response_body": response.body.decode("utf-8", errors="replace")[:4000],
+            }
+        ]
+        backend = "direct-http"
+        if response.status == 202:
+            # DDG uses 202 for a bot challenge. Query a distinct public source,
+            # preserving the same network identity and the original evidence.
+            response = HttpEgressBroker(ScopeContract(includes=("www.bing.com",))).fetch(
+                "https://www.bing.com/search?"
+                + urlencode({"q": query, "format": "rss", "count": count}),
+                max_bytes=self.definition.output_limit_bytes,
+            )
+            backend = "bing-rss"
+            traffic.append(
+                {
+                    "method": "GET",
+                    "url": response.url,
+                    "status": response.status,
+                    "response_body": response.body.decode("utf-8", errors="replace")[:4000],
+                }
+            )
+        if response.status >= 400:
+            raise ToolExecutionError(
+                f"research search returned HTTP {response.status}",
+                failure_class=FailureClass.TARGET_UNREACHABLE,
+            )
+        if response.truncated:
+            raise ToolExecutionError(
+                "research search response was truncated",
+                failure_class=FailureClass.PARSER,
+            )
         text = response.body.decode("utf-8", errors="replace")
-        parsed = _SearchHTMLParser()
-        parsed.feed(text)
+        if backend == "bing-rss":
+            try:
+                items = ElementTree.fromstring(text).findall("./channel/item")[:count]
+            except ElementTree.ParseError as exc:
+                raise ToolExecutionError(
+                    "Bing RSS response is invalid", failure_class=FailureClass.PARSER
+                ) from exc
+            results = [
+                {
+                    "title": (item.findtext("title") or "").strip()[:160],
+                    "url": (item.findtext("link") or "").strip(),
+                }
+                for item in items
+            ]
+            title = "Bing RSS"
+            text = " ".join((item.findtext("description") or "") for item in items)[:4000]
+        else:
+            parsed = _SearchHTMLParser()
+            parsed.feed(text)
+            results = parsed.results[:count]
+            title = " ".join(parsed.title_parts)[:200]
+            text = " ".join(parsed.text_parts)[:4000]
         payload = {
             "query": query,
             "search_url": response.url,
             "status": response.status,
-            "title": " ".join(parsed.title_parts)[:200],
-            "text": " ".join(parsed.text_parts)[:4000],
-            "results": parsed.results[:count],
+            "title": title,
+            "text": text,
+            "results": results,
             "user_agent_profile": "stdlib",
             "user_agent": "",
-            "backend": "direct-http",
+            "backend": backend,
         }
         stdout = json.dumps(payload)
         prompt_output = "# summary\n" + "\n".join(self.summarize(stdout)) + "\n\n# raw\n" + stdout
@@ -1704,14 +1760,7 @@ class ResearchSearchTool(_ScopedSandboxTool):
             stdout=prompt_output,
             stderr="",
             exit_code=0,
-            traffic=(
-                {
-                    "method": "GET",
-                    "url": response.url,
-                    "status": response.status,
-                    "response_body": payload["text"],
-                },
-            ),
+            traffic=tuple(traffic),
             observations=self.observation_drafts(stdout, params),
         )
 

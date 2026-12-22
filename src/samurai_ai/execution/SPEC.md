@@ -294,7 +294,9 @@ scope/argv входом. Профиль и фактический UA сохра�
 Если browser preflight возвращает TOOL_MISSING, `research.search` использует
 stdlib HTTP fallback только для фиксированного DuckDuckGo host: чужой JS не
 исполняется, query percent-encode-ится заранее, run/traffic/Observation границы
-сохраняются, а `backend=direct-http` явно виден. Ошибки, truncation и остальные
+сохраняются, а `backend=direct-http` явно виден. При DDG HTTP 202 challenge
+один дополнительный запрос идёт в фиксированный Bing RSS endpoint с тем же
+network identity; обе traffic pairs сохраняются. Ошибки, truncation и остальные
 failure classes не переводятся в мнимый успех.
 Адаптер аннотирует ответ `access_block=waf|suspected_ip`: 403/challenge означает
 WAF-сигнал, а 429 или явный IP-block маркер — лишь подозрение на IP-блок, не
