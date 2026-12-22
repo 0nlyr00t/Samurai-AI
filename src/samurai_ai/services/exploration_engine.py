@@ -827,9 +827,12 @@ class ExplorationEngine:
                     next_test=(
                         "Call request_tool_run tool_id=research.lookup with "
                         f'params={{"request_id": "{request.id}", "source": "cve"}}. '
-                        "Review every cited CVE/advisory for version applicability; "
-                        "use research.lookup source=ghsa or research.search for an "
-                        "explicit unanswered exploit question."
+                        "Review every cited CVE/advisory for version applicability. "
+                        "For each applicable lead call propose_hypothesis with the CVE "
+                        "in the title and citation IDs/source URL in notes; never mark "
+                        "it validated from research alone. Use research.lookup "
+                        "source=ghsa or research.search for an explicit unanswered "
+                        "exploit question."
                     ),
                     stop_condition=(
                         "The lookup result and applicable cited advisories are recorded; "
