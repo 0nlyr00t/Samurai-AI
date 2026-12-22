@@ -823,6 +823,7 @@ class ExplorationEngine:
                     task_id=observation.task_id,
                     parent_fact_ids=(origin_id,),
                     read_only=True,
+                    priority=100,
                     next_test=(
                         "Call request_tool_run tool_id=research.lookup with "
                         f'params={{"request_id": "{request.id}", "source": "cve"}}. '
