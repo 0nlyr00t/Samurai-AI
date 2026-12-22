@@ -443,7 +443,11 @@ version/technology. Для generic `shell.exec`/`process.exec` явные `Serve
 поэтому shell-обход dedicated adapter не отключает research queue. При первом
 planning round после restart один backfill покрывает уже сохранённые generic
 observations; pending request превращается ровно в один read-only intent, чей
-next_test содержит точный request_id и NVD source. Он создаёт
+next_test содержит точный request_id и NVD source. Последние 16 cited research
+observations входят в PlanningSnapshot. Если Master не назначил проверку, один
+high-signal advisory (auth bypass/RCE/privesc/traversal) получает один bounded
+verification intent с priority 90; research само по себе validation не создаёт.
+Он создаёт
 UNIQUE(operation,fingerprint) queue entries с
 per-operation budget и не выполняет сеть/model work в listener. Exact version
 сохраняет adapter confidence, product/banner-only понижен до 0.4. Queue и
