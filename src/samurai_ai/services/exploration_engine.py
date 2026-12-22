@@ -31,7 +31,7 @@ from samurai_ai.domain.exploration import (
     intent_semantic_key,
     intent_semantic_key_from_item,
     new_round_id,
- )
+)
 from samurai_ai.domain.graph import (
     MAX_OPEN_INTENTS,
     GraphError,

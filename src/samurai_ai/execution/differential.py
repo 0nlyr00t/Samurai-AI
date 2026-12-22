@@ -18,6 +18,7 @@ from samurai_ai.domain.kernel import RiskClass
 from samurai_ai.domain.observations import ObservationDraft, ObservationKind
 from samurai_ai.domain.scope import ScopeContract
 from samurai_ai.execution.registry import ToolOutput
+from samurai_ai.services.differential_probes import assess_probe, build_probe_requests
 from samurai_ai.services.web_sessions import WebSessionService
 
 

@@ -152,6 +152,7 @@ from samurai_ai.tui.killchain import EvidenceSummary, LootEntry, PhaseState, tas
 from samurai_ai.tui.next_action import NextAction, choose_next_action
 from samurai_ai.tui.palette import CommandProvider
 from samurai_ai.tui.perf import TuiPerfMetrics
+from samurai_ai.tui.presentation import format_tokens, status_mark
 from samurai_ai.tui.progress import Stagnation, TerminalReason
 from samurai_ai.tui.runtime import RUNTIME_STATE_NAMES, OperationRuntime
 from samurai_ai.tui.screens import (

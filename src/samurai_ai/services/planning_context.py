@@ -22,6 +22,7 @@ from samurai_ai.domain.exploration import (
 from samurai_ai.domain.goal import MAX_OBJECTIVE, Goal
 from samurai_ai.domain.graph import MAX_OPEN_INTENTS, GraphNode, NodeKind, NodeState
 from samurai_ai.domain.operations import OperationStatus
+from samurai_ai.domain.time_governance import IntentTimeAssessment
 from samurai_ai.services.completion import CompletionPolicy
 from samurai_ai.services.coverage import CoverageService
 from samurai_ai.services.ctf import CtfService
