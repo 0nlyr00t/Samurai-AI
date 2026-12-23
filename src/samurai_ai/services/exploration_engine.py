@@ -154,7 +154,7 @@ class ExplorationEngine:
         self.researcher = ResearcherService(
             operations, self.research_requests, adapters={}
         )
-        self._research_backfilled: set[str] = set()
+        self._research_backfilled: set[str] = set()  # observation IDs already inspected
         self.owner_id = owner_id.strip() or f"master_{uuid4().hex[:12]}"
         self.round_lease_seconds = round_lease_seconds
         self.available_capabilities = available_capabilities
@@ -780,11 +780,17 @@ class ExplorationEngine:
         capacity = MAX_DECISION_INTENTS - len(decision.intents)
         if capacity <= 0:
             return decision
-        if before.operation_id not in self._research_backfilled:
-            self.researcher.backfill(
-                self.observations.for_operation(before.operation_id)
+        observations = self.observations.for_operation(before.operation_id)
+        unprocessed = [
+            observation
+            for observation in observations
+            if observation.id not in self._research_backfilled
+        ]
+        if unprocessed:
+            self.researcher.backfill(unprocessed)
+            self._research_backfilled.update(
+                observation.id for observation in unprocessed
             )
-            self._research_backfilled.add(before.operation_id)
         all_requests = self.research_requests.for_operation(before.operation_id)
         requests = [
             item for item in all_requests if item.status is ResearchStatus.PENDING
