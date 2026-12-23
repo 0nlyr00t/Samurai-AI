@@ -73,7 +73,12 @@ class ActionScheduler:
         self.coverage = CoverageService(operations, kernel, surfaces, graph)
 
     def rank(
-        self, operation_id: str, task_id: str, *, now: datetime | None = None
+        self,
+        operation_id: str,
+        task_id: str,
+        *,
+        now: datetime | None = None,
+        candidates: Sequence[GraphNode] | None = None,
     ) -> ScheduleSnapshot:
         self.operations.get(operation_id)
         moment = now or datetime.now(UTC)
@@ -81,14 +86,12 @@ class ActionScheduler:
         by_intent = {
             intent_id: item for item in coverage.items for intent_id in item.linked_intent_ids
         }
-        intents = [
-            node
-            for node in self.graph.for_task(task_id, operation_id)
-            if node.kind is NodeKind.INTENT
-        ]
+        nodes = self.graph.for_task(task_id, operation_id) if candidates is None else candidates
+        intents = [node for node in nodes if node.kind is NodeKind.INTENT]
         all_runs = self.runs.list_runs(operation_id)
+        achieved = self._achieved_capabilities(operation_id, intents)
         actions = [
-            self._rank_intent(intent, by_intent.get(intent.id), all_runs, moment)
+            self._rank_intent(intent, by_intent.get(intent.id), all_runs, moment, achieved)
             for intent in intents
         ]
         actions.sort(
@@ -106,6 +109,7 @@ class ActionScheduler:
         coverage: object | None,
         all_runs: list[ToolRun],
         now: datetime,
+        achieved: tuple[dict[str, object], ...],
     ) -> RankedAction:
         runs = [run for run in all_runs if run.intent_id == intent.id]
         facts = self.graph.targets(intent.id, "yields")
@@ -187,7 +191,7 @@ class ActionScheduler:
         if budget.exhausted:
             eligible = False
             reasons.extend(f"budget={reason}" for reason in budget.exhausted_reasons)
-        missing_capabilities = self._missing_capabilities(intent)
+        missing_capabilities = self._missing_capabilities(intent, achieved)
         if missing_capabilities:
             eligible = False
             reasons.append(f"missing-capabilities={missing_capabilities}")
@@ -221,9 +225,10 @@ class ActionScheduler:
             intent_id: item for item in coverage.items for intent_id in item.linked_intent_ids
         }
         all_runs = self.runs.list_runs(operation_id)
+        achieved = self._achieved_capabilities(operation_id, candidates)
         original = {node.id: index for index, node in enumerate(candidates)}
         ranked = [
-            (node, self._rank_intent(node, by_intent.get(node.id), all_runs, moment))
+            (node, self._rank_intent(node, by_intent.get(node.id), all_runs, moment, achieved))
             for node in candidates
         ]
         ranked.sort(
@@ -454,15 +459,23 @@ class ActionScheduler:
             )
         return action, usage
 
-    def _missing_capabilities(self, intent: GraphNode) -> int:
+    def _achieved_capabilities(
+        self, operation_id: str, intents: Sequence[GraphNode]
+    ) -> tuple[dict[str, object], ...]:
+        if not any(intent.payload.get("required_capabilities") for intent in intents):
+            return ()
+        return tuple(
+            event.payload
+            for event in self.operations.events(operation_id)
+            if event.event_type == "capability.achieved"
+        )
+
+    def _missing_capabilities(
+        self, intent: GraphNode, achieved: tuple[dict[str, object], ...]
+    ) -> int:
         required = intent.payload.get("required_capabilities", ())
         if not isinstance(required, list | tuple):
             return 1
-        achieved = [
-            event.payload
-            for event in self.operations.events(intent.operation_id)
-            if event.event_type == "capability.achieved"
-        ]
         missing = 0
         for item in required:
             kind, separator, subject = str(item).partition(":")

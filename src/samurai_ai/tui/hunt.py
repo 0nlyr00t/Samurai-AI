@@ -251,8 +251,15 @@ class HuntController:
             )
 
         by_intent = {}
-        for task_id in sorted({intent.task_id for intent in intents}):
-            snapshot = self.execution.action_scheduler.rank(self.operation.id, task_id)
+        live_intents = [intent for intent in intents if intent.state.value in live]
+        for task_id in sorted({intent.task_id for intent in live_intents}):
+            snapshot = self.execution.action_scheduler.rank(
+                self.operation.id,
+                task_id,
+                candidates=[
+                    intent for intent in live_intents if intent.task_id == task_id
+                ],
+            )
             by_intent.update({action.intent_id: action for action in snapshot.actions})
         intents.sort(
             key=lambda node: (
