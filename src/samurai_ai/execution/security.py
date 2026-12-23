@@ -917,7 +917,7 @@ class NmapScanTool(_ScopedSandboxTool):
                         "enum": list(self._PROFILE_FLAGS),
                     },
                     "ports": {"type": "string", "minLength": 1},
-                    "service_detection": {"type": "boolean", "default": False},
+                    "service_detection": {"type": "boolean", "default": True},
                 },
                 "required": ["targets"],
                 "additionalProperties": False,
@@ -972,7 +972,7 @@ class NmapScanTool(_ScopedSandboxTool):
             "-oX",
             "-",
         ]
-        if params.get("service_detection"):
+        if params.get("service_detection", True):
             args += ["-sV", "--version-light"]
         args += [str(target) for target in params["targets"]]
         return args
