@@ -41,6 +41,7 @@ from samurai_ai.domain.graph import (
     GraphInvariantError,
     GraphNode,
     NodeKind,
+    NodeState,
     open_intent_limit,
 )
 from samurai_ai.domain.models import CapabilityError, ModelRoutingError
@@ -931,6 +932,10 @@ class ExplorationEngine:
                     )
                 )
                 break
+        if len(additions) < capacity:
+            access = _confirmed_access_intent(before, existing)
+            if access is not None:
+                additions.append(access)
         if (
             len(additions) < capacity
             and "htb" in before.objective.casefold()
@@ -1583,6 +1588,51 @@ def _utc(value: datetime) -> datetime:
     if value.tzinfo is None:
         raise ValueError("engine timestamps must be timezone-aware")
     return value.astimezone(UTC)
+
+
+def _confirmed_access_intent(
+    before: PlanningSnapshot, existing: str
+) -> IntentDraft | None:
+    """Turn independently proven SSH access into immediate goal-directed work."""
+    for fact in reversed(before.facts):
+        if fact.state != NodeState.CONFIRMED.value:
+            continue
+        summary = fact.summary
+        if "remote.ssh-pass" not in summary or not re.search(
+            r"\bsucceeded\b|\buid=\d+\b", summary, re.IGNORECASE
+        ):
+            continue
+        account = re.search(
+            r"\b(?:as|account)\s+([a-z_][a-z0-9_-]{0,63})\b",
+            summary,
+            re.IGNORECASE,
+        )
+        if account is None:
+            continue
+        user = account.group(1).lower()
+        title = f"Authenticated {user} flag capture and lateral-movement enumeration"
+        if title in existing:
+            continue
+        return IntentDraft(
+            title=title,
+            task_id=fact.task_id,
+            parent_fact_ids=(fact.id,),
+            priority=100,
+            next_test=(
+                f"Use the proven remote.ssh-pass access as {user}; reuse the exact "
+                "password length and two-prompt parameters from the proving run. "
+                "Run id and pwd, list the current home and other home directories, "
+                "read every permitted user.txt, and inspect readable browser, "
+                "application and configuration artifacts for lateral credentials. "
+                "If root, read root.txt. Record flags or the concrete access boundary; "
+                "do not restart generic reconnaissance."
+            ),
+            stop_condition=(
+                "A permitted flag is captured, or authenticated enumeration records "
+                "the concrete credential/access boundary for the next chain step."
+            ),
+        )
+    return None
 
 
 def _advisory_conditions(text: str) -> str:
