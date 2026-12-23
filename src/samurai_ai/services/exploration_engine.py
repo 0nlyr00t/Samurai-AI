@@ -916,9 +916,11 @@ class ExplorationEngine:
                         parent_fact_ids=(origin_id,),
                         priority=100,
                         next_test=(
-                            "Verify live; no banner rescan. Derive candidates from "
-                            "platform and application clues; one denial is inconclusive. Research "
-                            f"is not proof. Source: {observation.id}.\n{evidence}"
+                            "Verify live; no banner rescan. Use remote.ssh-pass for SSH "
+                            "password checks; shell SSH clients must disable host SSH config "
+                            "via -F. "
+                            "Derive candidates from platform and application clues; one denial "
+                            f"is inconclusive. Source: {observation.id}.\n{evidence}"
                         )[:500],
                         stop_condition=(
                             "The advisory is proven applicable or refuted by one bounded "
