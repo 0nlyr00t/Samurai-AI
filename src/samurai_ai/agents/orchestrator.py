@@ -814,6 +814,8 @@ class AgentOrchestrator:
                     wall_deadline=wall_deadline,
                 )
             current = self.work.graph.get(worker.intent_id)
+            self._expire_intent_if_requested(worker, reason)
+            current = self.work.graph.get(worker.intent_id)
             if current.state is NodeState.DONE:
                 # Intent success is deliberately not task/goal success and does
                 # not feed legacy skill extraction or graph-outcome learning.
@@ -1507,6 +1509,19 @@ class AgentOrchestrator:
                 worker, self._intent_checkpoint_text(worker, f"worker stopped: {reason}")
             )
 
+    def _expire_intent_if_requested(self, worker: _IntentWorker, reason: str | None) -> None:
+        intent = self.work.graph.get(worker.intent_id)
+        if (
+            intent.state is NodeState.RUNNING
+            and intent.payload.get("cancel_action") == "expire"
+        ):
+            self.work.graph.close_intent(
+                worker.intent_id,
+                NodeState.EXHAUSTED.value,
+                reason or "expired by the time governor",
+                lease=worker.lease,
+            )
+
     def _finish_intent_after_error(
         self,
         run: AgentRun,
@@ -1516,6 +1531,7 @@ class AgentOrchestrator:
     ) -> None:
         try:
             self._checkpoint_intent_failure(worker, reason)
+            self._expire_intent_if_requested(worker, reason)
         except GraphConflictError as fence_error:
             self._finish_intent_run(
                 run,
