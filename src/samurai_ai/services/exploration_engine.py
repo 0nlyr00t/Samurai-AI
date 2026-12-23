@@ -906,6 +906,7 @@ class ExplorationEngine:
                     for line in observation.value.splitlines()
                     if not line.startswith(("kind=", "citations=", "published="))
                 )
+                conditions = _advisory_conditions(observation.value)
                 additions.append(
                     IntentDraft(
                         title=(
@@ -921,7 +922,7 @@ class ExplorationEngine:
                             "password checks; shell SSH clients must disable host SSH config "
                             "via -F. "
                             "Derive candidates from platform and application clues; one denial "
-                            f"is inconclusive. Source: {observation.id}.\n{evidence}"
+                            f"is inconclusive. {conditions} Source: {observation.id}.\n{evidence}"
                         )[:500],
                         stop_condition=(
                             "The advisory is proven applicable or refuted by one bounded "
@@ -1582,6 +1583,27 @@ def _utc(value: datetime) -> datetime:
     if value.tzinfo is None:
         raise ValueError("engine timestamps must be timezone-aware")
     return value.astimezone(UTC)
+
+
+def _advisory_conditions(text: str) -> str:
+    """Materialize exploit preconditions that a generic verifier must not drop."""
+    conditions: list[str] = []
+    password = re.search(
+        r"\bpassword\b.*?\bbetween\s+(\d+)\s+and\s+(\d+)\s+characters\b",
+        text,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if password is not None:
+        low, high = int(password.group(1)), int(password.group(2))
+        if 0 < low <= high:
+            midpoint = (low + high) // 2
+            conditions.append(
+                f"Use exactly one {midpoint}-character password; shorter inputs "
+                "do not test the advisory."
+            )
+    if re.search(r"\bAlpine(?:\s+Linux)?\b", text, re.IGNORECASE):
+        conditions.append("Include the platform account alpine explicitly.")
+    return " ".join(conditions)
 
 
 def _error_reason(error: Exception) -> str:
