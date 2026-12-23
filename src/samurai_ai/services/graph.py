@@ -54,6 +54,7 @@ from samurai_ai.domain.graph import (
     GraphNotFoundError,
     NodeKind,
     NodeState,
+    open_intent_limit,
 )
 from samurai_ai.domain.kernel import Finding, FindingStatus, TaskStatus
 from samurai_ai.domain.operations import OperationEvent
@@ -489,8 +490,9 @@ class GraphService:
                 raise GraphLimitError(
                     f"task {draft.task_id} already holds {MAX_INTENTS_PER_TASK} intents"
                 )
-            if self.graph.count_open_intents(draft.task_id, operation_id) >= MAX_OPEN_INTENTS:
-                raise GraphLimitError(f"task {draft.task_id} already has {MAX_OPEN_INTENTS} open")
+            limit = open_intent_limit(draft.priority)
+            if self.graph.count_open_intents(draft.task_id, operation_id) >= limit:
+                raise GraphLimitError(f"task {draft.task_id} already has {limit} open")
             node = GraphNode(
                 operation_id=operation_id,
                 task_id=draft.task_id,

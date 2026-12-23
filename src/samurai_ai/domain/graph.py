@@ -25,6 +25,13 @@ HINT_TEXT_MAX = 500
 MAX_ARTIFACT_REFS = 8
 MAX_INTENTS_PER_TASK = 200
 MAX_OPEN_INTENTS = 8
+
+
+def open_intent_limit(priority: int) -> int:
+    """Reserve one bounded slot for high-signal verification above ordinary work."""
+    return MAX_OPEN_INTENTS + (1 if priority >= 100 else 0)
+
+
 #: The prompt block budget for the whole frontier.
 FRONTIER_MAX_CHARS = 1200
 
