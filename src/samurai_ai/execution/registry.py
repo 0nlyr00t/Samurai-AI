@@ -430,7 +430,8 @@ class ShellExecTool:
                 "stdin is closed and there is no terminal, so a command that waits for "
                 "input or a slow connection is killed at the timeout — pass non-interactive "
                 "flags (--batch, -y, ssh -o BatchMode=yes -o ConnectTimeout=5) and avoid "
-                "pagers or prompts"
+                "pagers or prompts. For ssh/sshpass include ssh -F /dev/null so host-level "
+                "SSH config cannot alter or block a governed check"
             ),
             risk_class=RiskClass.R3,
             network=NetworkAccess.NONE,
