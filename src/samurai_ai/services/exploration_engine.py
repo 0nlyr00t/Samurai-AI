@@ -1598,8 +1598,9 @@ def _advisory_conditions(text: str) -> str:
         if 0 < low <= high:
             midpoint = (low + high) // 2
             conditions.append(
-                f"Use exactly one {midpoint}-character password; shorter inputs "
-                "do not test the advisory."
+                f"Use exactly one {midpoint}-character password twice per account; "
+                "remote.ssh-pass requires password_prompts=2. Shorter or "
+                "single-prompt inputs do not test the advisory."
             )
     if re.search(r"\bAlpine(?:\s+Linux)?\b", text, re.IGNORECASE):
         conditions.append("Include the platform account alpine explicitly.")

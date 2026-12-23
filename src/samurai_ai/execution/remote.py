@@ -59,7 +59,7 @@ raise SystemExit(subprocess.call(argv))
 
 _SSH_PASS_DRIVER = r"""
 import os, subprocess, sys
-user, command, endpoint = sys.argv[1:4]
+user, command, prompts, endpoint = sys.argv[1:5]
 host, port = endpoint.rsplit(":", 1)
 # the password arrives in the environment (SAMURAI_SSH_PASS), never on argv, so
 # it is not visible in the process list. ssh never takes a password on argv or
@@ -79,7 +79,7 @@ argv = [
     "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
     "-o", "PubkeyAuthentication=no",
     "-o", "PreferredAuthentications=password,keyboard-interactive",
-    "-o", "NumberOfPasswordPrompts=1", "-o", "ConnectTimeout=15", "-T",
+    "-o", "NumberOfPasswordPrompts=" + str(int(prompts)), "-o", "ConnectTimeout=15", "-T",
     "%s@%s" % (user, host), command,
 ]
 raise SystemExit(subprocess.call(argv, env=env))
@@ -316,6 +316,12 @@ class SshPassExecTool(_RemoteTool):
                     "user": {"type": "string", "minLength": 1, "maxLength": 64},
                     "command": {"type": "string", "minLength": 1, "maxLength": 4000},
                     "password": {"type": "string", "minLength": 1, "maxLength": 1024},
+                    "password_prompts": {
+                        "type": "integer",
+                        "default": 1,
+                        "minimum": 1,
+                        "maximum": 3,
+                    },
                 },
                 "required": ["host", "user", "command", "password"],
                 "additionalProperties": False,
@@ -343,6 +349,7 @@ class SshPassExecTool(_RemoteTool):
                 _SSH_PASS_DRIVER,
                 str(params["user"]),
                 str(params["command"]),
+                str(int(params.get("password_prompts", 1))),
             ],
             params,
             scope,
