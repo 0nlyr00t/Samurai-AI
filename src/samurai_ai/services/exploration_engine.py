@@ -41,6 +41,7 @@ from samurai_ai.domain.graph import (
     GraphInvariantError,
     GraphNode,
     NodeKind,
+    open_intent_limit,
 )
 from samurai_ai.domain.models import CapabilityError, ModelRoutingError
 from samurai_ai.domain.operations import OperationEvent
@@ -1041,7 +1042,7 @@ class ExplorationEngine:
                             for node in self.graph.for_task(task, before.operation_id)
                             if node.open
                         )
-                    if open_counts[task] >= MAX_OPEN_INTENTS:
+                    if open_counts[task] >= open_intent_limit(draft.priority):
                         rejected_intents.append(
                             f"open intent cap reached for task {task}: {draft.title}"
                         )
